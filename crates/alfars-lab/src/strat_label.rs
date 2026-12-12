@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::Sha256Hasher;
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
@@ -20,7 +21,6 @@ use alfars_expr::eval::{EvalEngine, ExprInput, Participation, PreparedEvalReques
 use alfars_expr::parser::{CheckedLabelExpr, parse_checked_label_expression};
 use alfars_expr::{CheckedExpr, FactorError, OperatorRegistry};
 use alfars_strat::{FactorPanelView, StratError, compute_fwd_ret_plane};
-use sha2::{Digest, Sha256};
 
 use super::records::FactorValueRecord;
 use super::scheduler::{LabDataEnv, assemble_factor_label_source, research_panel_query};
@@ -195,9 +195,7 @@ pub struct EvaluatedStratLabel {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    Sha256Hasher::digest_hex(bytes)
 }
 
 pub(crate) fn build_label_free_evidence(

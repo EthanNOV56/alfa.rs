@@ -5,8 +5,9 @@ use std::sync::Arc;
 use super::super::records::FactorValueRecord;
 use super::super::strat_lgbm_research::{StratResearchWindow, check_label_version, declaration};
 use super::super::{AlfarsLab, LabError, StratLgbmResearch, StratLibrarySelection, StratPreview};
-use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
+use super::parallel::{FeatureJob, feature_batch, feature_stream};
 use super::{FittedScores, PREDICTION_ROWS};
+use crate::parallel::{ResearchPool, Workers};
 use crate::strat_feature_columns::FeatureColumns;
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::domain_ids::expr::FactorDirection;
@@ -21,10 +22,6 @@ use alfars_expr::eval::{EvalEngine, ExprInput, PreparedEvalRequest, ScalarPartit
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_expr::{OperatorRegistry, parse_checked_program};
 use alfars_strat::{fit_native_columns, native_lightgbm_parameters};
-
-#[cfg(test)]
-#[path = "strat_fitted_scores_real.rs"]
-mod fitted_real;
 
 #[path = "strat_research_allocation.rs"]
 mod allocation;
@@ -227,11 +224,13 @@ pub(crate) fn factor_cache_unit(
             direction,
             1_u8,
         ),
-        job.compatibility,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test helper matching library feature signature"
+)]
 #[cfg(test)]
 pub(crate) fn calculate_library_feature(
     candidate: &super::super::factor_research::FactorCandidateSpec,
@@ -245,7 +244,6 @@ pub(crate) fn calculate_library_feature(
     allocation_cap: u64,
 ) -> Result<FactorValueRecord, LabError> {
     calculate_library_feature_bound(
-        None,
         candidate,
         reservation,
         release,
@@ -259,9 +257,11 @@ pub(crate) fn calculate_library_feature(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "bounded library feature evaluation inputs"
+)]
 pub(crate) fn calculate_library_feature_bound(
-    compatibility: Option<&super::super::research_stage_cache::Compatibility>,
     candidate: &super::super::factor_research::FactorCandidateSpec,
     reservation: &alfars_expr::legacy::registry::FactorReservation,
     release: &alfars_expr::legacy::factor_warehouse::FactorRelease,
@@ -300,7 +300,6 @@ pub(crate) fn calculate_library_feature_bound(
     )?;
     let cache = factor_cache_unit(
         &FeatureJob {
-            compatibility,
             candidate,
             reservation,
             release,
@@ -666,7 +665,6 @@ struct PreparedLibraryResearch {
     max_task_allocation_bytes: usize,
     workers: Workers,
     features: usize,
-    compatibility: Option<super::super::research_stage_cache::Compatibility>,
     operators: OperatorRegistry,
     declarations: Vec<(
         super::super::factor_research::FactorCandidateSpec,
@@ -866,7 +864,6 @@ impl AlfarsLab {
             ));
         }
         let frozen = selection.inputs();
-        let compatibility = super::super::research_stage_cache::Compatibility::for_inputs(frozen);
         let universe = &frozen.coverage().universe;
         self.universe_define(
             &universe.name,
@@ -1083,7 +1080,6 @@ impl AlfarsLab {
             max_task_allocation_bytes,
             workers,
             features,
-            compatibility,
             operators,
             declarations,
             required,
@@ -1143,7 +1139,6 @@ impl AlfarsLab {
             max_task_allocation_bytes,
             workers,
             features,
-            compatibility,
             operators,
             declarations,
             required,
@@ -1251,7 +1246,6 @@ impl AlfarsLab {
                     .stable_input_for_local(&reservation.local_factor_id)
                     .ok_or_else(|| invalid("reserved factor lost its stable binding"))?;
                 Ok(FeatureJob {
-                    compatibility: compatibility.as_ref(),
                     candidate,
                     reservation,
                     release: &release.release,
@@ -1432,16 +1426,6 @@ impl AlfarsLab {
             .as_ref()
             .map(super::super::research_stage_cache::key)
             .transpose()?;
-        let previous_fit_context = compatibility
-            .as_ref()
-            .map(|permit| {
-                fit_context_inputs
-                    .as_ref()
-                    .map(|value| permit.key(value))
-                    .transpose()
-            })
-            .transpose()?
-            .flatten();
         // Preserve full evidence on a held private file and retain only member
         // targets across Dataset construction. Keep f64 until the original
         // per-window predicate/cast, including its failure timing.
@@ -1494,18 +1478,6 @@ impl AlfarsLab {
                     &y,
                     (day_offsets[start], day_offsets[end]),
                 ),
-                compatibility
-                    .as_ref()
-                    .map(|_| {
-                        (
-                            &previous_fit_context,
-                            &training_rows,
-                            &y,
-                            (day_offsets[start], day_offsets[end]),
-                        )
-                    })
-                    .as_ref(),
-                compatibility.as_ref(),
                 day_offsets[end] - day_offsets[start],
                 features,
                 || {

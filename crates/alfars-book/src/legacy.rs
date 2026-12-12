@@ -5,4 +5,3 @@
 //! `lib.rs` must never re-export symbols from this subtree.
 
 pub mod neutral_qp;
-pub mod optimizer;

@@ -35,7 +35,7 @@ fn json_encoded_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<usize, La
     Ok(writer.len)
 }
 
-use sha2::{Digest, Sha256};
+use crate::Sha256Hasher;
 
 use alfars_audit::{
     FactorDecisionEvent, FactorDecisionInput, FactorDecisionKind, FamilyDecisionEvent,
@@ -3625,7 +3625,7 @@ fn owner_stage_expectation(
             &[
                 owner_id,
                 owner_fingerprint,
-                &format!("{:x}", Sha256::digest(payload)),
+                &Sha256Hasher::digest_hex(payload),
             ],
         )
         .map_err(|error| owner_error("W2 replay owner receipt", format!("{error:?}")))?,
@@ -7522,7 +7522,7 @@ fn hash_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, LabError
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256Hasher::digest_hex(bytes)
 }
 
 fn owner_error(owner: &str, detail: impl Into<String>) -> LabError {

@@ -28,15 +28,6 @@ pub enum PreemptionPolicy {
     NoPreempt,
 }
 
-/// Cascade recomputation storm guard (B41); B4 keeps the declaration type;
-/// enforcement lands with the B5 wiring batch.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CascadeControl {
-    pub max_recompute: usize,
-    pub storm_guard: bool,
-    pub at: alfars_core::time::Timestamp,
-}
-
 /// Convenience constructor used by tests and bindings.
 impl ResearchBatch {
     pub fn new(batch_id: impl Into<String>, tasks: Vec<TaskSpec>) -> Self {

@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{Datelike, NaiveDate, Utc};
-use sha2::{Digest, Sha256};
+
+use crate::Sha256Hasher;
 
 use alfars_core::time::{Date, DateRange, Frequency, ResearchCutoff, Timestamp, TradingDate};
 use alfars_executor::FeeSchedule;
@@ -37,7 +38,6 @@ use super::t2_weights::{
 };
 use super::trial_ledger::{FactorTrialRecord, TrialLedgerMode, TrialScopeKey, TrialSplitRole};
 
-#[path = "declarative_warehouse_diag.rs"]
 mod diag;
 
 fn normalize_opt_text(raw: &Option<String>) -> Option<String> {
@@ -48,12 +48,7 @@ fn normalize_opt_text(raw: &Option<String>) -> Option<String> {
 }
 
 fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    Sha256Hasher::digest_hex(input.as_bytes())
 }
 
 fn now_micros() -> u64 {

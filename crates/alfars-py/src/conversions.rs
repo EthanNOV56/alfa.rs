@@ -199,43 +199,18 @@ pub(super) fn lab_err(e: impl Into<LabError>) -> PyErr {
             PyValueError::new_err(format!("unsupported Strat format {found}"))
         }
         LabError::Strat(error) => PyRuntimeError::new_err(format!("{error:?}")),
-        LabError::Portfolio(error) => match error {
-            alfars_portfolio::legacy::t4::T4PortfolioError::ConservationViolated { detail }
-            | alfars_portfolio::legacy::t4::T4PortfolioError::BudgetMismatch { detail }
-            | alfars_portfolio::legacy::t4::T4PortfolioError::InvalidRequest { detail }
-            | alfars_portfolio::legacy::t4::T4PortfolioError::SourceMismatch { detail } => {
-                PyValueError::new_err(detail)
+        LabError::Portfolio { kind, detail } => match kind {
+            alfars_lab::LabPortfolioErrorKind::InvalidRequest => PyValueError::new_err(detail),
+            alfars_lab::LabPortfolioErrorKind::UnsupportedFormat => {
+                PyValueError::new_err(format!("unsupported Portfolio format {detail}"))
             }
-            alfars_portfolio::legacy::t4::T4PortfolioError::AlignmentInvalid { book, reason } => {
-                PyValueError::new_err(format!("{book}: {reason}"))
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::MergeConflict { instrument } => {
-                PyValueError::new_err(format!("merge conflict for {instrument:?}"))
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::PriceUnavailable { reason } => {
-                PyValueError::new_err(reason)
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::SemanticsUndefined { instrument } => {
-                PyValueError::new_err(format!("undefined semantics for {instrument:?}"))
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat { found } => {
-                PyValueError::new_err(format!("unsupported Portfolio format {found}"))
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::MissingOwner { id } => {
-                PyKeyError::new_err(id)
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedCapability { detail } => {
+            alfars_lab::LabPortfolioErrorKind::MissingOwner => PyKeyError::new_err(detail),
+            alfars_lab::LabPortfolioErrorKind::UnsupportedCapability => {
                 PyNotImplementedError::new_err(detail)
             }
-            alfars_portfolio::legacy::t4::T4PortfolioError::ResourceLimit { detail } => {
-                PyMemoryError::new_err(detail)
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::OwnerConflict { detail } => {
-                PyRuntimeError::new_err(detail)
-            }
-            alfars_portfolio::legacy::t4::T4PortfolioError::Internal { reason } => {
-                PyRuntimeError::new_err(reason)
-            }
+            alfars_lab::LabPortfolioErrorKind::ResourceLimit => PyMemoryError::new_err(detail),
+            alfars_lab::LabPortfolioErrorKind::OwnerConflict
+            | alfars_lab::LabPortfolioErrorKind::Internal => PyRuntimeError::new_err(detail),
         },
         LabError::ResearchBundle(error) => match error {
             alfars_lab::ResearchBundleError::InvalidRequest { detail }
@@ -349,7 +324,7 @@ pub(super) fn research_bundle_limits_from_py(
 }
 
 pub(super) fn portfolio_err(error: alfars_portfolio::legacy::t4::T4PortfolioError) -> PyErr {
-    lab_err(LabError::Portfolio(error))
+    lab_err(LabError::from(error))
 }
 
 pub(super) fn core_portfolio_err(error: alfars_portfolio::PortfolioError) -> PyErr {

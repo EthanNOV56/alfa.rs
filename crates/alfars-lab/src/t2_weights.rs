@@ -10,9 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::Sha256Hasher as Sha256;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use alfars_book::heuristic::{
     HeuristicWeights, SignalAllocation, SignalMatrixView, signal_to_weights,
@@ -3042,7 +3042,7 @@ fn run_quantile_backtest_with_market(
     retained_pool_bytes: u64,
     max_threads_override: Option<usize>,
 ) -> Result<QuantileBacktestReport, LabError> {
-    use super::strat_lgbm_research::parallel::{ResearchPool, Workers};
+    use crate::parallel::{ResearchPool, Workers};
 
     let t_total = Instant::now();
     let (n_dates, n_assets, cells) = validate_quantile_request(req)?;
@@ -4124,7 +4124,7 @@ pub fn run_quantile_backtest_many_ext(
     max_threads: Option<usize>,
     ignore_failures: bool,
 ) -> Result<QuantileBatchOutcome, LabError> {
-    use super::strat_lgbm_research::parallel::Workers;
+    use crate::parallel::Workers;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

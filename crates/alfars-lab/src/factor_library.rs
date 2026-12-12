@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+use crate::Sha256Hasher;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::factor_research::FactorCandidateSpec;
 use super::{AlfarsLab, LabError};
@@ -302,7 +302,7 @@ fn load_library() -> Result<Library, String> {
                 &warmup,
             ))
             .map_err(|e| e.to_string())?;
-            let id = format!("daily-v1-{:x}", Sha256::digest(canonical_identity));
+            let id = format!("daily-v1-{}", Sha256Hasher::digest_hex(canonical_identity));
             ids.insert(id.clone());
             let reference = LibraryReference {
                 source_id: source.source_id.clone(),
@@ -1306,7 +1306,7 @@ mod tests {
             .unwrap();
         assert_eq!(original_policy, "source_original_no_added_epsilon");
         assert_eq!(
-            format!("{:x}", Sha256::digest(original_source.as_bytes())),
+            Sha256Hasher::digest_hex(original_source.as_bytes()),
             "5dc08baca3fccb749fa9497ce81ae4edbb3e4cc8c46a518420bb90487735a9ad"
         );
         assert_eq!(raw.numerical_policy, "alpha190_nonpositive_log_missing_v1");
@@ -1346,7 +1346,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            format!("daily-v1-{:x}", Sha256::digest(original_identity)),
+            format!("daily-v1-{}", Sha256Hasher::digest_hex(original_identity)),
             OLD_ID
         );
 

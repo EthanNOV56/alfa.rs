@@ -6,11 +6,10 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt;
 use std::path::Path;
 
+use crate::Sha256Hasher as Sha256;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::domain_ids::opt::OptRunId;
 use alfars_core::codec::canonical_json::{CanonicalJsonError, canonical_json_to_vec_bounded};
@@ -21,6 +20,7 @@ use alfars_persistence::{Checkpoint, PersistenceError};
 use alfars_strat::legacy::factor_warehouse::StratRecord;
 
 use super::{AlfarsLab, LabError, OptRunRecord};
+pub use crate::error::ResearchBundleError;
 
 pub const RESEARCH_BUNDLE_FORMAT: &str = "alfars-research-bundle";
 pub const RESEARCH_BUNDLE_FORMAT_VERSION: u16 = 1;
@@ -3116,48 +3116,6 @@ pub struct ResearchBundleImportReceipt {
     pub verified_blobs: u64,
     pub payload_bytes: u64,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResearchBundleError {
-    InvalidRequest {
-        detail: String,
-    },
-    UnsupportedFormat {
-        found: String,
-    },
-    PlatformIncompatible {
-        found: String,
-    },
-    Integrity {
-        detail: String,
-    },
-    Conflict {
-        detail: String,
-    },
-    SourceNotFound,
-    MissingOwner {
-        id: String,
-    },
-    ResourceLimit {
-        stage: String,
-        requested: u64,
-        limit: u64,
-    },
-    Io {
-        detail: String,
-    },
-    RecoveryRequired {
-        detail: String,
-    },
-}
-
-impl fmt::Display for ResearchBundleError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
-impl std::error::Error for ResearchBundleError {}
 
 fn checkpoint_error(error: PersistenceError, missing_id: &str) -> LabError {
     match error {

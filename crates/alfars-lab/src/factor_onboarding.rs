@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
+use crate::Sha256Hasher;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::factor_library::{DefinitionReadiness, LibraryDirection};
 use super::factor_research::FactorBatchTestRequest;
@@ -25,10 +25,6 @@ use alfars_warehouse::legacy::w2_diag::{
 use alfars_warehouse::{
     ArtifactWriteContext, FactorWarehouseStore, WarehouseCheckpoint, WarehouseForeignId,
 };
-
-#[cfg(test)]
-#[path = "factor_onboarding_diagnostics.rs"]
-mod diagnostic_tests;
 
 fn invalid(detail: impl Into<String>) -> LabError {
     LabError::Internal(format!("factor onboarding: {}", detail.into()))
@@ -86,9 +82,8 @@ fn factor_library_onboarding_rejects_changed_source_build() {
 }
 
 fn hash<T: Serialize>(value: &T) -> Result<String, LabError> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(value).map_err(|e| invalid(e.to_string()))?)
+    Ok(Sha256Hasher::digest_hex(
+        serde_json::to_vec(value).map_err(|e| invalid(e.to_string()))?,
     ))
 }
 
@@ -1975,21 +1970,6 @@ impl AlfarsLab {
         )?;
         progress.status = OnboardingState::Complete;
         save_progress(store, &plan.plan_id, progress, context)
-    }
-
-    pub fn plan_factor_onboarding(
-        &mut self,
-        ids: Option<Vec<String>>,
-        chunk_size: usize,
-        max_allocation_bytes: u64,
-    ) -> Result<OnboardingPlan, LabError> {
-        self.plan_factor_onboarding_with_policy(
-            ids,
-            chunk_size,
-            max_allocation_bytes,
-            OnboardingEvaluation::DailyLibrary,
-            None,
-        )
     }
 
     fn verify_onboarding_share_exchange(

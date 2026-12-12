@@ -1,14 +1,12 @@
 //! Pure-Rust Stage-1 `DataSpec` + `ForeignAsset` orchestration and direct in-memory
 //! `AlfarsLab` construction (L3, zero PyO3, zero temporary Parquet/TOML files).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use ahash::AHashMap;
 use arrow::array::Array;
 use chrono::NaiveDate;
-use regex::Regex;
 
 use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
@@ -29,14 +27,37 @@ use alfars_persistence::PersistenceStore;
 use crate::ephemeral_eval::{EphemeralUniverseSpec, eval_and_project_ephemeral_with_calendar};
 use crate::{AlfarsLab, LabError};
 
-fn cs_op_regex() -> Result<&'static Regex, LabError> {
-    static CS_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
-    CS_RE
-        .get_or_init(|| {
-            Regex::new(r"\b(?:cs_|group_)[a-zA-Z0-9_]*\s*\(").map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| LabError::Internal(format!("invalid cs_op regex: {e}")))
+/// Zero-dependency ASCII byte scanner equivalent to `\b(?:cs_|group_)[a-zA-Z0-9_]*\s*\(`.
+fn has_cs_or_group_op(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !is_ident(bytes[i - 1]);
+        if at_word_start {
+            let prefix_len = if bytes[i..].starts_with(b"cs_") {
+                3
+            } else if bytes[i..].starts_with(b"group_") {
+                6
+            } else {
+                0
+            };
+            if prefix_len > 0 {
+                let mut j = i + prefix_len;
+                while j < bytes.len() && is_ident(bytes[j]) {
+                    j += 1;
+                }
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn data_err(e: DataError) -> LabError {
@@ -135,7 +156,7 @@ fn run_ephemeral_tier(
         &row_date_idx_owned
     };
 
-    let mut sym_to_idx: AHashMap<&str, i32> = AHashMap::with_capacity(symbols.len());
+    let mut sym_to_idx: HashMap<&str, i32> = HashMap::with_capacity(symbols.len());
     for (i, s) in symbols.iter().enumerate() {
         sym_to_idx.insert(s.as_str(), i as i32);
     }
@@ -253,7 +274,7 @@ fn run_ephemeral_tier(
                     }
                 }
                 let labels: Vec<String> = uniq.into_iter().map(str::to_string).collect();
-                let mut lbl_map: AHashMap<&str, i32> = AHashMap::with_capacity(labels.len());
+                let mut lbl_map: HashMap<&str, i32> = HashMap::with_capacity(labels.len());
                 for (idx, l) in labels.iter().enumerate() {
                     lbl_map.insert(l.as_str(), idx as i32);
                 }
@@ -368,8 +389,6 @@ pub fn evaluate_and_project_foreign_assets(
         .filter_map(|(&d, &m)| (m != 0).then_some(d))
         .min()
         .and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date);
-
-    let cs_re = cs_op_regex()?;
 
     for (ns, fa) in foreign_assets {
         let fk_col = &fa.foreign_key;
@@ -506,12 +525,12 @@ pub fn evaluate_and_project_foreign_assets(
         let all_fields: Vec<(String, String)> = fa.project_fields.clone().unwrap_or_default();
         let cs_fields: Vec<(String, String)> = all_fields
             .iter()
-            .filter(|(_, e)| cs_re.is_match(e))
+            .filter(|(_, e)| has_cs_or_group_op(e))
             .cloned()
             .collect();
         let ts_fields: Vec<(String, String)> = all_fields
             .iter()
-            .filter(|(_, e)| !cs_re.is_match(e))
+            .filter(|(_, e)| !has_cs_or_group_op(e))
             .cloned()
             .collect();
         let req_univs: Vec<String> = fa.project_universes.clone().unwrap_or_default();
@@ -1256,5 +1275,23 @@ impl AlfarsLab {
         }
 
         Ok((built, avail_dates, avail_symbols, cache_hit))
+    }
+}
+
+#[cfg(test)]
+mod cs_op_scanner_tests {
+    use super::has_cs_or_group_op;
+
+    #[test]
+    fn ascii_scanner_matches_cs_and_group_ops_identically_to_regex() {
+        assert!(has_cs_or_group_op("cs_rank(close)"));
+        assert!(has_cs_or_group_op("1.0 + group_zscore (ret, sector)"));
+        assert!(has_cs_or_group_op("cs_(x)"));
+        assert!(has_cs_or_group_op("group_neutralize_v2\t(x)"));
+        assert!(!has_cs_or_group_op("my_cs_rank(close)"));
+        assert!(!has_cs_or_group_op("subgroup_zscore(x)"));
+        assert!(!has_cs_or_group_op("cs_rank"));
+        assert!(!has_cs_or_group_op("group_mean + 1"));
+        assert!(!has_cs_or_group_op("ts_mean(close, 20)"));
     }
 }

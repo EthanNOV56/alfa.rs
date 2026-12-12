@@ -198,9 +198,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert not any(
         k.startswith("alfars_risk::legacy") for k in cfg["architecture"]["legacy_quarantine"]
     )
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::optimizer"] == [
-        "alfars-lab",
-    ]
+    # ADR-020 Stage 1a domino deletion: alfars_book::legacy::optimizer retired workspace-wide.
+    assert "alfars_book::legacy::optimizer" not in cfg["architecture"]["legacy_quarantine"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [
         "alfars",
         "alfars-lab",
@@ -263,7 +262,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
     ]
     for prefix in (
-        "alfars_book::legacy::optimizer",
         "alfars_book::legacy::neutral_qp",
         "alfars_portfolio::legacy::t4",
         "alfars_executor::legacy::matching",
@@ -514,13 +512,11 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_persistence::legacy::worker_protocol"
     ] == ["alfars-distributed"]
-    assert cfg["architecture"]["legacy_quarantine"][
-        "alfars_persistence::legacy::lab_compat"
-    ] == ["alfars-lab"]
+    # ADR-020 Stage 1a domino deletion: alfars_persistence::legacy::lab_compat retired workspace-wide.
+    assert "alfars_persistence::legacy::lab_compat" not in cfg["architecture"]["legacy_quarantine"]
     for prefix in (
         "alfars_persistence::legacy::research_transfer",
         "alfars_persistence::legacy::worker_protocol",
-        "alfars_persistence::legacy::lab_compat",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
     for core_type in (

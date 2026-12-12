@@ -126,29 +126,6 @@ impl FittedScores {
         })
     }
 
-    // Only the private, never-exposed native research driver uses this bound.
-    // Public replay continues to reserve the independently retained projections.
-    #[cfg(test)]
-    pub(super) fn native_retained_bytes(&self) -> Result<usize, LabError> {
-        let planes = [
-            (self.values.capacity(), size_of::<f64>()),
-            (self.missing.capacity(), size_of::<Option<MissingReason>>()),
-            (self.dates.capacity(), size_of::<TradingDate>()),
-        ]
-        .into_iter()
-        .try_fold(0usize, |total, (capacity, size)| {
-            capacity
-                .checked_mul(size)
-                .and_then(|bytes| total.checked_add(bytes))
-                .ok_or_else(|| resource("native fitted retained planes overflow"))
-        })?;
-        alfars_core::codec::canonical_json::canonical_json_exact_len(&self.summary)
-            .map_err(resource)?
-            .checked_mul(8)
-            .and_then(|bytes| bytes.checked_add(planes))
-            .ok_or_else(|| resource("native fitted retained metadata overflow"))
-    }
-
     pub(super) fn retained_bytes(&self) -> Result<usize, LabError> {
         let planes = self
             .values

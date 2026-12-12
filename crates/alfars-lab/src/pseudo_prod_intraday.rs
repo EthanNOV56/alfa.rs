@@ -1617,12 +1617,3 @@ pub fn execute_intraday_rebalance_step_with_options(
     alfars_executor::execute_intraday_rebalance_step_with_options(index, req, opts)
         .map_err(|e| map_intraday_exec_error(e, Some(exec_date), index.cutoff_ymd()))
 }
-
-/// Multi-day intraday replay engine delegating strictly to L2 `alfars_executor::run_intraday_replay`.
-pub fn run_intraday_replay(
-    index: &IntradayMatchIndex,
-    cfg: &IntradayReplayConfig<'_>,
-) -> Result<IntradayReplayResult, LabError> {
-    alfars_executor::run_intraday_replay(index, cfg)
-        .map_err(|e| map_intraday_exec_error(e, None, index.cutoff_ymd()))
-}

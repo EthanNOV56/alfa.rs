@@ -11,10 +11,16 @@ struct FixtureTempDir(std::path::PathBuf);
 
 impl FixtureTempDir {
     fn new() -> std::io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "alfars-real-opt-fixture-{}-{}",
+            "alfars-real-opt-fixture-{}-{}-{nanos}",
             std::process::id(),
-            uuid::Uuid::new_v4()
+            seq,
         ));
         std::fs::create_dir(&path)?;
         Ok(Self(path))

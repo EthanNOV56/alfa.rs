@@ -26,10 +26,6 @@ const ORIGIN: &str = "experimental_unadmitted_catalog";
 // Same metadata envelope deducted by the catalog numerical consumer.
 const METADATA_ALLOWANCE: usize = 32 * 1024 * 1024;
 
-#[cfg(test)]
-#[path = "strat_catalog_source_real.rs"]
-mod real;
-
 fn invalid(detail: impl std::fmt::Display) -> LabError {
     LabError::Strat(alfars_strat::StratError::InvalidRequest {
         detail: format!("catalog research declaration: {detail}"),

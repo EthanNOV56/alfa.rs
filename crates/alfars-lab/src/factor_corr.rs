@@ -16,7 +16,7 @@ use super::AlfarsLab;
 use super::error::LabError;
 use super::factor_postprocess::PostprocessMask;
 use super::records::FactorValueRecord;
-use super::strat_lgbm_research::parallel::Workers;
+use crate::parallel::Workers;
 
 /// Correlation estimator used per cross-sectional trade date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

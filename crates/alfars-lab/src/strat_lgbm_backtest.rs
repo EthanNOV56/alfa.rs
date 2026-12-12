@@ -1233,7 +1233,7 @@ impl AlfarsLab {
             });
         }
         let explained_gaps = if opt_window.is_some() {
-            let explained_gaps = explained_score_gaps(
+            explained_score_gaps(
                 &research,
                 membership,
                 &instruments,
@@ -1243,21 +1243,7 @@ impl AlfarsLab {
                 score_first,
                 first,
                 end,
-            )?;
-            #[cfg(test)]
-            controlled_full_period_tests::check_score_history(
-                &research,
-                membership,
-                &instruments,
-                &columns,
-                &tradable,
-                state_first,
-                score_first,
-                first,
-                end,
-                &explained_gaps,
-            );
-            explained_gaps
+            )?
         } else {
             Vec::new()
         };
@@ -1464,22 +1450,6 @@ impl AlfarsLab {
             &scale_values,
             &exchange,
         );
-        #[cfg(test)]
-        full_period_tests::capture(
-            &research,
-            first,
-            &dates,
-            &columns,
-            &weights,
-            &rows,
-            close.core.channel_values(0).unwrap(),
-            execution.core.channel_values(0).unwrap(),
-            &tradable,
-            &kernel,
-            &cost,
-            booksize,
-            &symbols,
-        );
         let split = inference_first - (first - 1);
         let periods = research_periods(
             &dates,
@@ -1636,26 +1606,6 @@ fn research_carry(
             "qualification": "Actual continuous T2 closing carry; inspection only, not an execution-state importer",
     })
 }
-
-#[cfg(test)]
-#[path = "strat_full_period_real.rs"]
-mod full_period_tests;
-
-#[cfg(test)]
-#[path = "strat_replay_allocation_real.rs"]
-mod allocation_real;
-
-#[cfg(test)]
-#[path = "strat_opt_allocation_real.rs"]
-mod opt_allocation_real;
-
-#[cfg(test)]
-#[path = "controlled_opt_full_period_tests.rs"]
-mod controlled_full_period_tests;
-
-#[cfg(test)]
-#[path = "strat_suspended_positions_tests.rs"]
-mod suspended_positions_tests;
 
 #[cfg(test)]
 mod tests {

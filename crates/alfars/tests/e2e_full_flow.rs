@@ -2,20 +2,21 @@
 //! BookRun -> BacktestRun (ResearchMode) -> BacktestRunRecord.
 //! Gate: cargo test --test e2e_full_flow; missing real data = hard fail (panic naming the
 //! anchor + the data source, cr-057alpha T-1 / cr-057beta batch 6 — never a silent skip).
+use std::io::Write as _;
+
 use alfars::audit::{AuditEngine, SignerHandle};
 use alfars::lab::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
 use alfars::persistence::PersistenceStore;
 use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
+use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec};
 use alfars_core::ids::StorageHandle;
 use parquet::file::reader::FileReader;
-use serde_json::json;
 
 /// Same digest as lab artifact hashing (sha256 truncated to u64, decimal).
 fn simple_hash(s: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(s.as_bytes());
-    let digest = hasher.finalize();
+    let mut sink = Sha256Sink::new();
+    sink.write_all(s.as_bytes()).expect("sha256 sink write");
+    let (_, digest) = sink.finish();
     u64::from_be_bytes(digest[..8].try_into().unwrap()).to_string()
 }
 
@@ -65,30 +66,17 @@ fn graph(id: &str, kind: TaskKind, inputs: Vec<&str>) -> TaskGraph {
 
 fn data_refs_json(close: &[f64], rows: &[u64]) -> String {
     let n = rows.len();
-    let missing: Vec<Option<String>> = vec![None; n];
-    json!({
-        "data_version": {
-            "dataset": 1,
-            "schema_major": 1,
-            "schema_minor": 0,
-            "fingerprint": "e2e-tick-v1",
-            "created_at": 0,
-            "supersedes": null,
-        },
-        "inputs": [{
-            "dataset": 1,
-            "window_start": 1,
-            "window_end": n as u32,
-            "rows": rows,
-            "columns": [
-                {"name": "close", "values": close, "missing": missing},
-                {"name": "return", "values": vec![0.0; n], "missing": missing},
-                {"name": "volume", "values": vec![1e9; n], "missing": missing},
-            ],
-            "version": null,
-        }],
-    })
-    .to_string()
+    let missing: Vec<Option<&str>> = vec![None; n];
+    let zeros = vec![0.0_f64; n];
+    let vols = vec![1e9_f64; n];
+    let close_j = String::from_utf8(canonical_json_to_vec(&close).unwrap()).unwrap();
+    let rows_j = String::from_utf8(canonical_json_to_vec(&rows).unwrap()).unwrap();
+    let missing_j = String::from_utf8(canonical_json_to_vec(&missing).unwrap()).unwrap();
+    let zeros_j = String::from_utf8(canonical_json_to_vec(&zeros).unwrap()).unwrap();
+    let vols_j = String::from_utf8(canonical_json_to_vec(&vols).unwrap()).unwrap();
+    format!(
+        r#"{{"data_version":{{"dataset":1,"schema_major":1,"schema_minor":0,"fingerprint":"e2e-tick-v1","created_at":0,"supersedes":null}},"inputs":[{{"dataset":1,"window_start":1,"window_end":{n},"rows":{rows_j},"columns":[{{"name":"close","values":{close_j},"missing":{missing_j}}},{{"name":"return","values":{zeros_j},"missing":{missing_j}}},{{"name":"volume","values":{vols_j},"missing":{missing_j}}}],"version":null}}]}}"#
+    )
 }
 
 #[test]
@@ -136,26 +124,14 @@ fn e2e_full_flow_real_data() {
     )
     .unwrap();
 
-    // 1) FactorRegister
-    let evidence = json!({
-        "definition_doc": "docs/factor-def.md",
-        "inspection_report": "docs/inspect.md",
-        "code_id": "src/expr/registry.rs",
-        "dependency_data": [1],
-        "version": "v1",
-        "author": "e2e",
-    })
-    .to_string();
+    // 1) FactorReserve
+    let candidate = r#"{"name":"close","expression":"close","direction":"Long","market":"cn","evidence":{"definition_doc":"docs/factor-def.md","inspection_report":"docs/inspect.md","code_id":"src/expr/registry.rs","dependency_data":[1],"version":"v1","author":"e2e"}}"#;
     let rid = lab
-        .submit(&graph(
-            "reg",
-            TaskKind::FactorRegister,
-            vec!["close", &evidence, "cn"],
-        ))
+        .submit(&graph("reg", TaskKind::FactorReserve, vec![candidate]))
         .unwrap();
     let fid = match lab.result(&rid).unwrap() {
-        alfars::lab::Report::Register(r) => r.factor_id,
-        other => panic!("expected RegisterReport, got {other:?}"),
+        alfars::lab::Report::Reservation(r) => r.local_factor_id.as_u64().to_string(),
+        other => panic!("expected Reservation, got {other:?}"),
     };
 
     // 2) FactorRun (real slice, through EvalEngine)
@@ -224,18 +200,15 @@ fn e2e_full_flow_real_data() {
     //    artifact is consumed (BookRun genuinely validates the book pipeline; the weights
     //    artifact is a declarative payload consistent with cr-044 "station consumes artifact
     let weights: Vec<Vec<f64>> = vec![vec![0.5]];
-    let weights_json = serde_json::to_string(&weights).unwrap();
+    let weights_json = String::from_utf8(canonical_json_to_vec(&weights).unwrap()).unwrap();
     let weights_artifact = simple_hash(&weights_json);
-    let book_artifact = json!({
-        "format_version": "v1",
-        "fingerprint": book.fingerprint,
-        "rebalance_dates": book.rebalance_dates,
-        "assets": book.assets,
-        "source": "e2e",
-        "weights_artifact": weights_artifact,
-        "weights": weights,
-    })
-    .to_string();
+    let dates_json =
+        String::from_utf8(canonical_json_to_vec(&book.rebalance_dates).unwrap()).unwrap();
+    let assets_json = String::from_utf8(canonical_json_to_vec(&book.assets).unwrap()).unwrap();
+    let fp_json = String::from_utf8(canonical_json_to_vec(&book.fingerprint).unwrap()).unwrap();
+    let book_artifact = format!(
+        r#"{{"format_version":"v1","fingerprint":{fp_json},"rebalance_dates":{dates_json},"assets":{assets_json},"source":"e2e","weights_artifact":"{weights_artifact}","weights":{weights_json}}}"#
+    );
     let mut config = alfars::executor::legacy::research::ResearchConfig::raw().unwrap();
     config.bar_form = alfars::executor::legacy::research::BarComputeForm::Faithful;
     config.capital = 1_000_000_000.0;
@@ -246,8 +219,8 @@ fn e2e_full_flow_real_data() {
         Date::from_civil(1970, 1, (2 + n - 1) as u8).unwrap(),
     )
     .unwrap();
-    let config_json = serde_json::to_string(&config).unwrap();
-    let signals_json = json!({"rows":[1],"instruments":[1],"values":[1.0]}).to_string();
+    let config_json = String::from_utf8(canonical_json_to_vec(&config).unwrap()).unwrap();
+    let signals_json = r#"{"rows":[1],"instruments":[1],"values":[1.0]}"#.to_string();
 
     let run_backtest = |lab: &mut AlfarsLab, id: &str| {
         let graph = graph(
@@ -269,10 +242,7 @@ fn e2e_full_flow_real_data() {
     };
 
     let bt1 = run_backtest(&mut lab, "bt1");
-    assert_eq!(
-        bt1.book_fingerprint,
-        book_artifact_fingerprint(&book_artifact)
-    );
+    assert_eq!(bt1.book_fingerprint, book.fingerprint);
     assert!(bt1.fills_count >= 1, "faithful backtest must produce fills");
     assert_eq!(bt1.nav.len(), n);
     assert!(!bt1.deterministic_fingerprint.is_empty());
@@ -295,9 +265,4 @@ fn e2e_full_flow_real_data() {
         other => panic!("expected FactorRun, got {other:?}"),
     };
     assert_eq!(factor_record, factor_record2);
-}
-
-fn book_artifact_fingerprint(artifact: &str) -> String {
-    let v: serde_json::Value = serde_json::from_str(artifact).unwrap();
-    v["fingerprint"].as_str().unwrap().to_string()
 }

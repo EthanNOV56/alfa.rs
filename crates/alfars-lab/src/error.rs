@@ -1,8 +1,65 @@
-//! Lab-scoped errors (lab-surface §1.1; B4 finalizes payloads).
+//! Lab-scoped errors (ADR-020 Stratum-0 pure leaf: zero crate-internal or legacy imports).
 
 use std::fmt;
 
 use alfars_contracts::domain_ids::distributed::{DistributedIdError, DistributedResearchErrorCode};
+
+/// Stable domain category for legacy T4 portfolio errors, decoupling `error.rs`
+/// from the quarantined T4 portfolio error type while preserving exact
+/// Python exception classification in `crates/alfars-py/src/conversions.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabPortfolioErrorKind {
+    InvalidRequest,
+    UnsupportedFormat,
+    MissingOwner,
+    UnsupportedCapability,
+    ResourceLimit,
+    OwnerConflict,
+    Internal,
+}
+
+/// Durable Linux/CPU ResearchBundle request, transport, and reopen error domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResearchBundleError {
+    InvalidRequest {
+        detail: String,
+    },
+    UnsupportedFormat {
+        found: String,
+    },
+    PlatformIncompatible {
+        found: String,
+    },
+    Integrity {
+        detail: String,
+    },
+    Conflict {
+        detail: String,
+    },
+    SourceNotFound,
+    MissingOwner {
+        id: String,
+    },
+    ResourceLimit {
+        stage: String,
+        requested: u64,
+        limit: u64,
+    },
+    Io {
+        detail: String,
+    },
+    RecoveryRequired {
+        detail: String,
+    },
+}
+
+impl fmt::Display for ResearchBundleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
+}
+
+impl std::error::Error for ResearchBundleError {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LabError {
@@ -32,9 +89,12 @@ pub enum LabError {
     /// Owner-complete Strat request/training/artifact failure.
     Strat(alfars_strat::StratError),
     /// Durable Portfolio/T4 request, source, owner, or execution failure.
-    Portfolio(alfars_portfolio::legacy::t4::T4PortfolioError),
+    Portfolio {
+        kind: LabPortfolioErrorKind,
+        detail: String,
+    },
     /// Durable Linux/CPU ResearchBundle request, transport, or reopen failure.
-    ResearchBundle(super::ResearchBundleError),
+    ResearchBundle(ResearchBundleError),
     /// Distributed research coordination failure with a stable wire code.
     DistributedResearch {
         code: DistributedResearchErrorCode,

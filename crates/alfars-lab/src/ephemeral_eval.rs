@@ -35,43 +35,13 @@ pub struct EphemeralEvalResult {
 }
 
 /// Build an ephemeral `Panel` in memory, evaluate requested cascading universes
-/// and factor expressions via `EvalEngine`, and project directly onto parent rows.
-#[allow(clippy::too_many_arguments)]
-pub fn eval_and_project_ephemeral(
-    dates_days: &[i32],
-    symbols: &[String],
-    row_date_idx: &[i32],
-    row_sym_idx: &[i32],
-    channels: &[EphemeralChannel<'_>],
-    apply_cumulative_adj: bool,
-    market: &str,
-    universes: &[EphemeralUniverseSpec],
-    requested_universes: &[String],
-    fields: &[(String, String)],
-    parent_date_idx: &[i32],
-    parent_sym_idx: &[i32],
-) -> Result<EphemeralEvalResult, LabError> {
-    eval_and_project_ephemeral_with_calendar(
-        dates_days,
-        symbols,
-        row_date_idx,
-        row_sym_idx,
-        channels,
-        apply_cumulative_adj,
-        market,
-        universes,
-        requested_universes,
-        fields,
-        parent_date_idx,
-        parent_sym_idx,
-        None,
-    )
-}
-
-/// Same as [`eval_and_project_ephemeral`], attaching an optional full static
-/// exchange trading calendar (`Arc<[i32]>` epoch days) for `cal_trading_days_between`
-/// (AF-066).
-#[allow(clippy::too_many_arguments)]
+/// and factor expressions via `EvalEngine`, and project directly onto parent rows,
+/// attaching an optional full static exchange trading calendar (`Arc<[i32]>` epoch
+/// days) for `cal_trading_days_between` (AF-066).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "ephemeral panel evaluation inputs"
+)]
 pub fn eval_and_project_ephemeral_with_calendar(
     dates_days: &[i32],
     symbols: &[String],

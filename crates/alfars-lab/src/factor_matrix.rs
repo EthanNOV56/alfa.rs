@@ -36,7 +36,7 @@ use super::error::LabError;
 use super::factor_cache;
 use super::records::FactorValueRecord;
 use super::scheduler;
-use super::strat_lgbm_research::parallel::{ResearchPool, Workers};
+use crate::parallel::{ResearchPool, Workers};
 
 /// One expression in a matrix request. `factor_id` is the process-local
 /// reservation id when the driver reserved the candidate; it never enters a
@@ -2185,8 +2185,8 @@ fn participation_from_dense_mask(
     mask_expr: &str,
     prev: Option<&Participation>,
 ) -> Participation {
+    use crate::Sha256Hasher;
     use rayon::prelude::*;
-    use sha2::{Digest, Sha256};
 
     let n_dates = dates.len();
     let n_instr = instruments.len();
@@ -2216,7 +2216,7 @@ fn participation_from_dense_mask(
                 .collect()
         };
 
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Hasher::new();
     hasher.update(b"alfars.dynamic-mask.v2\0");
     hasher.update(label.as_bytes());
     hasher.update(b"\0");
@@ -2237,11 +2237,7 @@ fn participation_from_dense_mask(
             }
         }
     }
-    let fingerprint: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let fingerprint: String = hasher.finalize_hex();
     Participation {
         members,
         min_count: prev.map_or(0, |p| p.min_count),
@@ -3251,7 +3247,7 @@ fn matrix_value_fingerprint(
     direction: &str,
     market: &str,
 ) -> Result<String, LabError> {
-    use sha2::{Digest, Sha256};
+    use crate::Sha256Hasher;
 
     let expression_fields: BTreeSet<String> =
         candidate_fields.iter().map(union_field_name).collect();
@@ -3298,7 +3294,7 @@ fn matrix_value_fingerprint(
             "factor matrix value identity encode failed: {error}"
         ))
     })?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    Ok(Sha256Hasher::digest_hex(&bytes))
 }
 
 fn union_field_name_count(fields: &[FieldName]) -> usize {
@@ -3340,7 +3336,7 @@ mod research_driver {
     use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
 
-    use sha2::{Digest, Sha256};
+    use crate::Sha256Hasher;
 
     use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_contracts::market::missing::MissingReason;
@@ -3504,7 +3500,7 @@ mod research_driver {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        Sha256Hasher::digest_hex(bytes)
     }
 
     fn parse_cutoff(spec: &CutoffSpec) -> Result<Timestamp, LabError> {

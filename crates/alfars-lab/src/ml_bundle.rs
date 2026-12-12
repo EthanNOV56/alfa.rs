@@ -17,9 +17,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use crate::Sha256Hasher;
 use crate::error::LabError;
+use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 
 const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
 const BUNDLE_ID_DOMAIN: &[u8] = b"alfars.desensitized-bundle.v1\0";
@@ -223,97 +224,36 @@ fn ensure_key_outside_bundle_dir(bundle_dir: &Path, key_path: &Path) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// Causal cross-sectional transforms (L0 alfars-finmath inverse normal CDF)
+// Causal cross-sectional transforms (delegated to L2 alfars_expr::kernels::cs)
 // ---------------------------------------------------------------------------
 
 /// Apply causal cross-sectional transform in place over finite entries of `slice`.
 fn transform_cs_slice(slice: &mut [f64], transform: BundleTransform) {
     match transform {
-        BundleTransform::CsRank | BundleTransform::CsRankGauss => {
-            let mut order: Vec<(f64, usize)> = slice
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &v)| v.is_finite().then_some((if v == 0.0 { 0.0 } else { v }, i)))
-                .collect();
-            let k = order.len();
-            if k == 0 {
-                return;
-            }
-            if let [(_, idx0)] = order.as_slice() {
-                if let Some(slot) = slice.get_mut(*idx0) {
-                    *slot = 0.0;
-                }
-                return;
-            }
-            order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut i = 0usize;
-            while let Some(&(val_i, _)) = order.get(i) {
-                let bits_i = val_i.to_bits();
-                let mut j = i + 1;
-                while order.get(j).is_some_and(|&(vj, _)| vj.to_bits() == bits_i) {
-                    j += 1;
-                }
-                let val = if transform == BundleTransform::CsRank {
-                    // Centered average rank in [-1.0, 1.0].
-                    let avg_rank0 = 0.5 * ((i + j - 1) as f64);
-                    2.0 * (avg_rank0 / ((k - 1) as f64)) - 1.0
-                } else {
-                    // Van der Waerden probability p = avg_rank_1based / (k + 1) in (0, 1).
-                    let avg_rank1 = 0.5 * ((i + 1 + j) as f64);
-                    let p = avg_rank1 / ((k + 1) as f64);
-                    alfars_finmath::norm_inv_scalar(p.clamp(1e-12, 1.0 - 1e-12))
-                };
-                for &(_, idx) in order.get(i..j).unwrap_or_default() {
-                    if let Some(slot) = slice.get_mut(idx) {
-                        *slot = val;
-                    }
-                }
-                i = j;
-            }
-        }
-        BundleTransform::CsZscore => {
-            let mut sum = 0.0_f64;
-            let mut cnt = 0usize;
-            for &v in slice.iter() {
-                if v.is_finite() {
-                    sum += v;
-                    cnt += 1;
-                }
-            }
-            if cnt == 0 {
-                return;
-            }
-            if cnt == 1 {
-                for v in slice.iter_mut() {
-                    if v.is_finite() {
-                        *v = 0.0;
-                    }
-                }
-                return;
-            }
-            let mean = sum / (cnt as f64);
-            let mut ss = 0.0_f64;
-            for &v in slice.iter() {
-                if v.is_finite() {
-                    let d = v - mean;
-                    ss += d * d;
-                }
-            }
-            let std = (ss / ((cnt - 1) as f64)).sqrt();
-            if std <= 1e-12 || !std.is_finite() {
-                for v in slice.iter_mut() {
-                    if v.is_finite() {
-                        *v = 0.0;
-                    }
-                }
-            } else {
-                for v in slice.iter_mut() {
-                    if v.is_finite() {
-                        *v = (*v - mean) / std;
-                    }
-                }
-            }
-        }
+        BundleTransform::CsRank => standardize_row_in_place(
+            slice,
+            CsStandardizeMode::Rank {
+                lo: -1.0,
+                hi: 1.0,
+                singleton_zero: true,
+            },
+            None,
+        ),
+        BundleTransform::CsRankGauss => standardize_row_in_place(
+            slice,
+            CsStandardizeMode::RankGaussVanDerWaerden {
+                singleton_zero: true,
+            },
+            None,
+        ),
+        BundleTransform::CsZscore => standardize_row_in_place(
+            slice,
+            CsStandardizeMode::ZScore {
+                relative_floor: Some(1e-12),
+                singleton_zero: true,
+            },
+            Some(1.0),
+        ),
     }
 }
 
@@ -562,8 +502,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    bytes_to_hex(digest.as_slice())
+    Sha256Hasher::digest_hex(bytes)
 }
 
 fn compute_bundle_id(
@@ -575,7 +514,7 @@ fn compute_bundle_id(
     mask_npy: &[u8],
 ) -> String {
     let [n_dates, n_assets, n_features] = shape;
-    let mut id_hasher = Sha256::new();
+    let mut id_hasher = Sha256Hasher::new();
     id_hasher.update(BUNDLE_ID_DOMAIN);
     id_hasher.update((n_dates as u64).to_le_bytes());
     id_hasher.update((n_assets as u64).to_le_bytes());
@@ -595,7 +534,7 @@ fn compute_bundle_id(
     id_hasher.update((mask_npy.len() as u64).to_le_bytes());
     id_hasher.update(mask_npy);
     let id_digest = id_hasher.finalize();
-    bytes_to_hex(id_digest.as_slice().get(..16).unwrap_or_default())
+    bytes_to_hex(id_digest.get(..16).unwrap_or_default())
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,13 +1247,14 @@ mod tests {
     }
 
     #[test]
-    fn cs_rank_gauss_uses_l0_norm_inv_symmetrically() {
+    fn cs_rank_gauss_uses_l2_van_der_waerden_symmetrically() {
         let mut slice = [1.0, 2.0, 3.0, 4.0, 5.0];
         transform_cs_slice(&mut slice, BundleTransform::CsRankGauss);
         assert!(slice[2].abs() < 1e-14);
         assert!((slice[0] + slice[4]).abs() < 1e-14);
         assert!((slice[1] + slice[3]).abs() < 1e-14);
-        assert!((slice[4] - alfars_finmath::norm_inv_scalar(5.0 / 6.0)).abs() < 1e-14);
+        // Phi^{-1}(5/6) = 0.967421566101701 (exact Van der Waerden quantile).
+        assert!((slice[4] - 0.967421566101701_f64).abs() < 1e-14);
     }
 
     #[test]

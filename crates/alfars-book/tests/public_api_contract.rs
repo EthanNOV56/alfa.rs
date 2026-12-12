@@ -13,28 +13,20 @@ use alfars_book::legacy::neutral_qp::{
     NeutralObjectiveDeclaration, NeutralOptInput, NeutralityInputs, OptResourceUsage,
     OptRunRequest, derive_weight_artifact_id, optimize_neutral, preflight_neutral_resource_plan,
 };
-use alfars_book::legacy::optimizer::{
-    ConstraintDecl, ConstraintKind, CovTreatment, ObjectiveForm, ObjectiveFunction, ObjectiveParam,
-    ObjectiveParamKey, Optimizer, ParamClass, PortfolioBudget, Regularization, RelaxLadder,
-    SolverDecl, assemble,
-};
 use alfars_book::{
     AlphaTransform, AssetBoxInputs, Book, BookId, BookSource, ClarabelSolverDeclaration,
     ConstraintDeclId, DisqualifiedPolicy, FeasibilityError, GroupRiskBudgetSpec, HeuristicWeights,
     KktSolveParams, LongOnlyControls, NumericalQualityMarkers, PortfolioMode, PreparedSection,
-    ProjectedLongOnlyControlInput, RebalanceHysteresisInput, RelaxCategory, RelaxStep,
-    ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, SectionPrepInput, SignalAllocation,
-    SignalMatrixView, SolveStatus, adjust_turnover_cap_for_feasibility,
-    apply_off_rebalance_hard_exits, drift_weights_causal, effective_max_weights,
-    group_labels_row_from_ids, min_feasible_turnover, pinned_disqualified_weight, prepare_section,
-    resolve_group_risk_budgets, should_rebalance_hysteresis, signal_to_weights, solve_kkt_section,
-    solve_l1_capped_simplex, solve_projected_long_only_controls, solve_research_qp,
-    solve_risk_budget, tie_break_hash, transform_alpha,
+    ProjectedLongOnlyControlInput, RebalanceHysteresisInput, ResearchQpCovariance, ResearchQpMode,
+    ResearchQpProblem, SectionPrepInput, SignalAllocation, SignalMatrixView, SolveStatus,
+    adjust_turnover_cap_for_feasibility, apply_off_rebalance_hard_exits, drift_weights_causal,
+    effective_max_weights, group_labels_row_from_ids, min_feasible_turnover,
+    pinned_disqualified_weight, prepare_section, resolve_group_risk_budgets,
+    should_rebalance_hysteresis, signal_to_weights, solve_kkt_section, solve_l1_capped_simplex,
+    solve_projected_long_only_controls, solve_research_qp, solve_risk_budget, tie_break_hash,
+    transform_alpha,
 };
-use alfars_contracts::alpha::signal::{
-    InfoSet, MappingShape, SignConvention, Signal, SignalArtifactRef, SignalCtx, SignalError,
-    SignalHealth, SignalMapping, SignalValues,
-};
+use alfars_contracts::alpha::signal::{SignalArtifactRef, SignalValues};
 use alfars_contracts::domain_ids::expr::FactorReleaseId;
 use alfars_contracts::domain_ids::opt::WeightArtifactId;
 use alfars_contracts::market::data_views::{
@@ -619,118 +611,11 @@ fn book_verified_metadata_explicit_market_tz_contract() {
 }
 
 #[test]
-fn legacy_optimizer_and_neutral_qp_smoke_contract() {
+fn legacy_neutral_qp_smoke_contract() {
     let at = Timestamp::from_civil_utc(2025, 4, 2, 7, 0, 0, 0).unwrap();
     let day = at.trading_date_in(MarketTz::AsiaShanghai).unwrap();
 
-    // 1. Legacy stateful Optimizer smoke contract.
-    let mut opt = Optimizer::new();
-    let objective = ObjectiveFunction {
-        form: ObjectiveForm::MeanVariance,
-        params: vec![ObjectiveParam {
-            key: ObjectiveParamKey::RiskAversion,
-            semantics: "risk aversion".into(),
-            value: 1.0,
-            range: (0.0, 10.0),
-            calibration_basis: None,
-            class: ParamClass::Strategy,
-        }],
-    };
-    let ladder = RelaxLadder {
-        steps: vec![RelaxStep {
-            category: RelaxCategory::PositionCap,
-            upper_limit: 0.9,
-            requires_approval: false,
-        }],
-        max_levels: 1,
-    };
-    let solver_decl = SolverDecl {
-        tolerance: 1e-6,
-        max_iterations: 500,
-        covariance_treatment: CovTreatment::Shared,
-        regularization: Regularization { l1: 0.0, l2: 1e-4 },
-    };
-    opt.declare_objective(&objective).unwrap();
-    opt.declare_relax_ladder(&ladder).unwrap();
-    opt.declare_solver(&solver_decl).unwrap();
-
-    let budget = PortfolioBudget {
-        total: 1.0,
-        allocations: Vec::new(),
-        leverage_limit: None,
-        turnover_limit: None,
-        version: "v1".into(),
-    };
-    let decls = vec![ConstraintDecl {
-        id: ConstraintDeclId::new(1),
-        name: "max_pos".into(),
-        kind: ConstraintKind::MaxPosition,
-        target: 0.5,
-        tolerance: Some(1e-6),
-        version: "v1".into(),
-        source: "contract".into(),
-        group: None,
-    }];
-    let assembled = assemble(&decls, &budget).unwrap();
-    let insts = vec![
-        InstrumentId::new(1),
-        InstrumentId::new(2),
-        InstrumentId::new(3),
-    ];
-    struct ContractSignal {
-        values: SignalValues,
-    }
-    impl Signal for ContractSignal {
-        fn evaluate(&self, _ctx: &SignalCtx) -> Result<SignalValues, SignalError> {
-            Ok(self.values.clone())
-        }
-        fn info_set(&self) -> InfoSet {
-            InfoSet::All
-        }
-        fn health(&self) -> SignalHealth {
-            SignalHealth::new(Some(Timestamp::from_micros(0)), 0.0)
-        }
-        fn version(&self) -> String {
-            "contract-v1".into()
-        }
-    }
-    let sig_vals =
-        SignalValues::new(vec![day], insts, vec![0.10, 0.05, 0.01], vec![None; 3]).unwrap();
-    let leg_signal = ContractSignal { values: sig_vals };
-    let cov3 = CovarianceView {
-        model: RiskModelId::new(1),
-        at,
-        covariance: CovarianceMatrix::try_new(
-            3,
-            vec![0.04, 0.005, 0.002, 0.005, 0.05, 0.003, 0.002, 0.003, 0.03],
-        )
-        .unwrap(),
-        version: sha256_tag("leg-opt-cov"),
-        asset_keys: vec![1, 2, 3],
-        declaration: LedoitWolfDeclaration {
-            lookback_sessions: 20,
-            minimum_observations: 10,
-        },
-        input_fingerprint: sha256_tag("leg-opt-ret"),
-        shrinkage: 0.0,
-        producer_code_hash: sha256_tag("leg-opt-prod"),
-    };
-    let mapping = SignalMapping::new(
-        MappingShape::Linear {
-            slope: 1.0,
-            intercept: 0.0,
-        },
-        None,
-        SignConvention::AsIs,
-    );
-    let (leg_book, leg_weights) = opt
-        .optimize(&leg_signal, &mapping, &assembled, &cov3)
-        .unwrap();
-    assert_eq!(leg_book.assets().len(), 3);
-    assert_eq!(leg_weights.len(), 1);
-    assert!((leg_weights[0].iter().sum::<f64>() - 1.0).abs() <= 1e-6);
-
-    // 2. Legacy CR-083 Neutral QP smoke contract.
+    // Legacy CR-083 Neutral QP smoke contract.
     let keys = vec![10, 20, 30, 40, 50, 60];
     let n = keys.len();
     let industries = ContractIndustries {

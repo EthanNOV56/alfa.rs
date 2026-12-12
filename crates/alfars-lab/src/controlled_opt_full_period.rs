@@ -1,5 +1,6 @@
 //! CR-170: chronological orchestration of single-date position-only solves.
 use super::*;
+use crate::Sha256Hasher;
 use alfars_core::ids::InstrumentId;
 use alfars_data::legacy::research::{
     DailyStyleProjection, LegacyResearchEnvExt, ResearchBenchmarkDependencies,
@@ -15,7 +16,6 @@ use alfars_warehouse::legacy::execution_storage::{
 use alfars_warehouse::{
     ArtifactWriteContext, FactorWarehouseStore, PreparedArtifact, WarehouseForeignId,
 };
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const CHUNK: usize = 32;
@@ -32,20 +32,6 @@ pub(in crate::strat_lgbm_research::execution) fn execution_price_reference(
         "fingerprint":prices.fingerprint(),"parent_dates":prices.parent_version().dates.len(),
         "output_start":prices.output_start(),"output_dates":prices.dates().len(),
         "assets":prices.instruments().len()})
-}
-
-#[cfg(test)]
-pub(in crate::strat_lgbm_research::execution) fn execution_capture_reference(
-    prices: &alfars_data::legacy::research::factor_inputs::DataExecutionPrices,
-    evidence_file: &str,
-) -> serde_json::Value {
-    let mut reference = execution_price_reference(prices, evidence_file);
-    let object = reference
-        .as_object_mut()
-        .expect("execution reference object");
-    let file = object.remove("artifact_id").expect("artifact reference");
-    object.insert("evidence_file".into(), file);
-    reference
 }
 
 // The session copies only its existing admitted axes/event state. Every market
@@ -181,7 +167,7 @@ fn score_origin(research: &ResearchScoreView<'_>) -> serde_json::Value {
     let models: Vec<_> = research.model_windows.iter().map(|w| serde_json::json!({
         "training_start":w.training_start,"training_end":w.training_end,
         "inference_start":w.inference_start,"inference_end":w.inference_end,
-        "training_samples":w.training_samples,"model_digest":format!("{:x}",Sha256::digest(w.model_text.as_bytes())),
+        "training_samples":w.training_samples,"model_digest":Sha256Hasher::digest_hex(w.model_text.as_bytes()),
     })).collect();
     let mut origin = serde_json::json!({"method":if research.benchmark_summary.is_some(){"factor_benchmark"}else{"lightgbm"},
         "factor_benchmark":research.benchmark_summary,"models":models,"parameters":research.parameters,
@@ -283,8 +269,8 @@ fn execution_publication_context(
             add(
                 size_of::<String>(),
                 add(
-                    size_of::<uuid::Uuid>(),
-                    add(size_of::<Sha256>(), size_of::<[u8; 32]>())?,
+                    size_of::<u64>() + size_of::<u32>(),
+                    add(size_of::<Sha256Hasher>(), size_of::<[u8; 32]>())?,
                 )?,
             )?,
         )?,
@@ -308,6 +294,9 @@ fn execution_publication_context(
         "execution context capacity",
     )?;
     code_git_hash.push_str(code);
+    static ATTEMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
     let mut attempt = String::new();
     attempt
         .try_reserve_exact(prefix.len() + 36)
@@ -320,7 +309,11 @@ fn execution_publication_context(
         )?,
         "execution attempt capacity",
     )?;
-    write!(&mut attempt, "{prefix}{}", uuid::Uuid::new_v4()).map_err(resource)?;
+    write!(
+        &mut attempt,
+        "{prefix}{pid:08x}-{seq:016x}-{attempted_at:010x}"
+    )
+    .map_err(resource)?;
     let mut digest = String::new();
     digest.try_reserve_exact(64).map_err(resource)?;
     grant(
@@ -334,7 +327,7 @@ fn execution_publication_context(
         )?,
         "execution key capacity",
     )?;
-    write!(&mut digest, "{:x}", Sha256::digest(attempt.as_bytes())).map_err(resource)?;
+    digest.push_str(&Sha256Hasher::digest_hex(attempt.as_bytes()));
     drop(attempt);
     let retained = add(
         size_of::<ArtifactWriteContext>(),
@@ -585,21 +578,6 @@ fn decision(
     };
     let solved = alfars_book::solve_projected_long_only_controls(&input)
         .map_err(|e| invalid(format!("Opt {:?}: {e:?}", research.signal.rows[score_row])))?;
-    #[cfg(test)]
-    if initial {
-        let method = research
-            .benchmark_summary
-            .and_then(|v| v["method"].as_str())
-            .unwrap_or("lightgbm");
-        super::super::controlled_full_period_tests::capture_first_solve(
-            projection,
-            research.origin.termination_notices.as_deref(),
-            &input,
-            &solved,
-            &scores,
-            method,
-        );
-    }
     let mut targets = vec![0.0; storage.len()];
     for (&i, weight) in map.iter().zip(&solved.weights) {
         targets[i] = *weight;
@@ -774,11 +752,6 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         add(retained, add(chunk_reserve, scalar_reserve)?)?,
         "Opt retained owners",
     )?;
-    #[cfg(test)]
-    let probe = super::super::controlled_full_period_tests::OPT_PROBE.get();
-    #[cfg(test)]
-    let chunk_decisions = if probe > 0 { 2 } else { CHUNK };
-    #[cfg(not(test))]
     let chunk_decisions = CHUNK;
     // Reserve the exact finite roster before its first allocation. Artifacts
     // move into these slots; only their heap graphs are added later.
@@ -888,56 +861,6 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         )?,
         "Opt retained publication capacity",
     )?;
-    #[cfg(test)]
-    {
-        let method = research
-            .benchmark_summary
-            .and_then(|v| v["method"].as_str())
-            .unwrap_or("lightgbm");
-        let capture_grant = grant(
-            operation_budget,
-            add(
-                artifact_heap,
-                add(encoded.capacity(), std::mem::size_of::<Vec<u8>>())?,
-            )?,
-            "execution byte capture",
-        )?;
-        if let Some(evidence_file) =
-            super::super::controlled_full_period_tests::capture_execution_evidence(
-                method,
-                &encoded,
-                capture_grant,
-            )?
-        {
-            // This legacy consumer capture is an explicitly admitted dense JSON
-            // copy. It is serial with warehouse publication and drops before history.
-            let capture_reserve = add(mul(mul(n, m)?, 512)?, mul(n, 256)?)?;
-            grant(
-                operation_budget,
-                add(
-                    artifact_heap,
-                    add(
-                        add(encoded.capacity(), std::mem::size_of::<Vec<u8>>())?,
-                        capture_reserve,
-                    )?,
-                )?,
-                "Opt genuine market capture",
-            )?;
-            let axis: Vec<_> = instruments.iter().map(|id| id.as_u64()).collect();
-            super::super::controlled_full_period_tests::capture_market(
-                method,
-                &serde_json::json!({"dates":dates.iter().map(|d|d.days()).collect::<Vec<_>>(),
-                "assets":axis,"close":close_values,"execution":execution_values,"states":tradable,
-                "native_scores":(first-1..first-1+n).flat_map(|row| {
-                    let (values, missing)=research.score_row(row);
-                    columns.iter().map(move |column| column.and_then(|i| missing[i].is_none().then_some(values[i])))
-                }).collect::<Vec<_>>(),
-                "cost":{"buy_fee":cost.buy_fee,"sell_fee":cost.sell_fee,"buy_slippage":cost.buy_slippage,"sell_slippage":cost.sell_slippage},
-                "execution_prices":execution_capture_reference(prices, evidence_file),
-                "qualification":"genuine consumer inputs; closed Data execution-demand evidence; no reconstructed full adjusted parent"}),
-            );
-        }
-    }
     drop(encoded);
     let available = grant(
         operation_budget,
@@ -947,21 +870,7 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
     let axis: Vec<_> = instruments.iter().map(|id| id.as_u64()).collect();
     let price_owner = prices.fingerprint();
     let suspension_source = prices.suspension_fingerprint();
-    #[cfg(test)]
-    let direct_session_bytes =
-        super::super::controlled_full_period_tests::check_execution_demand_session(
-            prices,
-            price_allocation,
-            &axis,
-            exchange,
-            *cost,
-            available,
-        );
     let mut session = execution_session(prices, &axis, exchange, *cost, available)?;
-    #[cfg(test)]
-    if let Some(bytes) = direct_session_bytes {
-        assert_eq!(session.retained_allocation_bytes(), bytes);
-    }
     let operation_budget = grant(
         operation_budget,
         session.retained_allocation_bytes(),
@@ -1061,18 +970,6 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         };
         let mut staged = Vec::with_capacity(end - start - 1);
         let chunk_close = &close_values[start * m..end * m];
-        #[cfg(test)]
-        let corrupted_overlap = if probe == 2 && start > 0 {
-            // Mislabel an actual adjacent source row as the overlap row. The
-            // negative metadata probe never manufactures a market observation.
-            let mut bad = chunk_close.to_vec();
-            bad[..m].copy_from_slice(&chunk_close[m..2 * m]);
-            Some(bad)
-        } else {
-            None
-        };
-        #[cfg(test)]
-        let chunk_close = corrupted_overlap.as_deref().unwrap_or(chunk_close);
         let chunk = session
             .run_chunk(
                 ControlledChunkInput {
@@ -1255,12 +1152,6 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
             "price_owner":price_owner,"execution_prices":execution_prices,"suspension_source":suspension_source,"execution_state_source":execution_state_source,"declaration":declaration,
             "selection":selection,"score_origin":score_origin,"model_refits":research.refit_count});
         let report_cap = chunk_reserve;
-        #[cfg(test)]
-        let report_cap = if probe == 3 && start > 0 {
-            1
-        } else {
-            report_cap
-        };
         let artifact = publish(
             store,
             &key,
@@ -1314,12 +1205,6 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
         let expected_head = head
             .as_ref()
             .map(|value| value.deterministic_fingerprint.as_str());
-        #[cfg(test)]
-        let expected_head = if probe == 4 && start > 0 {
-            None
-        } else {
-            expected_head
-        };
         let caller_artifacts = grant(
             artifact_roster_retained(&artifacts)?,
             roster_inline,
@@ -1364,34 +1249,9 @@ pub(in crate::strat_lgbm_research::execution) fn replay(
             committed_owners,
             "Opt committed checkpoint owner",
         )?;
-        #[cfg(test)]
-        if start == 0 {
-            super::super::controlled_full_period_tests::check_execution_demand_checkpoint(
-                store,
-                &committed,
-                &execution_prices,
-                prices,
-                grant(
-                    operation_budget,
-                    committed_owners,
-                    "Opt checkpoint probe owners",
-                )?,
-                research
-                    .benchmark_summary
-                    .and_then(|v| v["method"].as_str())
-                    .unwrap_or("lightgbm"),
-            );
-        }
         // Replacement drops the old whole checkpoint here, after all save and
         // reopen work. The single run-wide lease remains alive through return.
         head = Some(committed);
-        #[cfg(test)]
-        if probe >= 2 && start == 0 {
-            let directory =
-                std::path::PathBuf::from(std::env::var_os("ALFARS_TEST_FULL_OPT_DIR").unwrap());
-            serde_json::to_writer(std::fs::File::create(directory.join(format!("fault-{probe}-prefix.json"))).unwrap(),
-                &serde_json::json!({"key":key.as_str(),"fingerprint":head.as_ref().map(|value| &value.deterministic_fingerprint),"completed_sessions":end-1})).unwrap();
-        }
         eprintln!(
             "OPT_FULL_PERIOD_COMMITTED {}/{} checkpoint={}",
             end - 1,

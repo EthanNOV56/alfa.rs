@@ -12,45 +12,35 @@ gpu = ["alfars-executor/gpu"]
 test-support = ["alfars-data/test-support"]
 
 [dependencies]
-ahash.workspace = true
 alfars-audit.workspace = true
+alfars-book.workspace = true
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-diag.workspace = true
 alfars-executor.workspace = true
 alfars-expr.workspace = true
-alfars-finmath.workspace = true
 alfars-mine.workspace = true
-alfars-book.workspace = true
 alfars-persistence.workspace = true
 alfars-portfolio.workspace = true
 alfars-risk.workspace = true
 alfars-strat.workspace = true
 alfars-warehouse.workspace = true
-anyhow.workspace = true
 arrow.workspace = true
 chrono.workspace = true
-crc32fast.workspace = true
-csv.workspace = true
-ndarray.workspace = true
-parking_lot.workspace = true
-parquet.workspace = true
 rayon.workspace = true
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 toml.workspace = true
 tracing.workspace = true
-uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crc32fast.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
 alfars-data = { workspace = true, features = ["test-support"] }
-approx.workspace = true
-proptest.workspace = true
-rand_distr.workspace = true
+parquet.workspace = true
 tempfile.workspace = true
 
 [lints]

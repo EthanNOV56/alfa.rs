@@ -1,7 +1,7 @@
 //! Research package exchange types + validation (lab-surface §1.8 / §3.5-quin,
 //! persistence-surface §9-bis; algo lab-orchestration A-16/A-18, cr-046).
 
-use sha2::{Digest, Sha256};
+use crate::Sha256Hasher;
 
 use crate::error::LabError;
 use crate::records::PortfolioRecord;
@@ -126,12 +126,7 @@ pub fn content_fingerprint(pkg: &ResearchPackage) -> String {
     clone.content_fingerprint.clear();
     clone.metadata.package_fingerprint.clear();
     let json = serde_json::to_vec(&clone).expect("package serialize");
-    let digest = Sha256::digest(&json);
-    hex_lower(&digest)
-}
-
-fn hex_lower(d: &[u8]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+    Sha256Hasher::digest_hex(&json)
 }
 
 /// cr-046 N-1: zero data-backend references are explicitly forbidden.
@@ -555,7 +550,7 @@ mod lane6_tests {
     fn research_package_v1_wire_and_api_unchanged() {
         let package = sample_package(true);
         let encoded = serde_json::to_vec(&package).expect("encode frozen ResearchPackage v1");
-        let wire_sha256 = hex_lower(&Sha256::digest(&encoded));
+        let wire_sha256 = Sha256Hasher::digest_hex(&encoded);
         assert_eq!(
             wire_sha256,
             "9590a1787788481c9a7e37783b880d0368d580a2abdbf455bac85dfc9bd3eced"

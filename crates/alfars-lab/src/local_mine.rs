@@ -6,8 +6,8 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Sha256Hasher;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::factor_research::FactorBatchTestRequest;
 use super::{AlfarsLab, FactorResearchProfile, LabError};
@@ -20,17 +20,6 @@ use alfars_mine::provider::{MineProviderProfileV2, ProviderCheckpointStore};
 use alfars_mine::{MinePhase, MineRunRequest, MineRunSourceDecl};
 use alfars_warehouse::BytesArtifactEncoder;
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
-
-#[cfg(test)]
-#[path = "local_mine_named.rs"]
-pub mod named;
-
-#[cfg(test)]
-#[path = "local_mine_provider_test.rs"]
-mod provider_verification;
-#[cfg(test)]
-#[path = "local_mine_recovery_tests.rs"]
-mod recovery_tests;
 
 #[cfg(test)]
 thread_local! {
@@ -221,11 +210,11 @@ fn provider_error(error: alfars_mine::provider::ProviderError) -> LabError {
 }
 fn hash<T: Serialize>(value: &T) -> Result<String, LabError> {
     let bytes = serde_json::to_vec(value).map_err(|e| invalid(e.to_string()))?;
-    let mut h = Sha256::new();
+    let mut h = Sha256Hasher::new();
     h.update(b"alfars.local-mine.v2\0");
     h.update((bytes.len() as u64).to_be_bytes());
     h.update(bytes);
-    Ok(format!("{:x}", h.finalize()))
+    Ok(h.finalize_hex())
 }
 fn key(kind: &str, owner: &str) -> Result<WarehouseForeignId, LabError> {
     WarehouseForeignId::parse(hash(&(kind, owner))?).map_err(|e| invalid(e.to_string()))

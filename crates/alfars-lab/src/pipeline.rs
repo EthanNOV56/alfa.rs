@@ -3,16 +3,15 @@
 //! `TruncationAuditReport` data model + HTML/Arrow table builders (L3, zero PyO3).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::Sha256Hasher;
 use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::reports::{ExecutionSpec, html_escape};
 
@@ -110,12 +109,8 @@ pub fn canonical_json_string(value: &Value, indent: Option<usize>) -> String {
 /// First 16 lowercase hex chars of SHA-256 over the canonical compact JSON.
 pub fn canonical_sha256_prefix16(value: &Value) -> String {
     let canonical = canonical_json_string(value, None);
-    let digest = Sha256::digest(canonical.as_bytes());
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    let hex = Sha256Hasher::digest_hex(canonical.as_bytes());
+    hex[..16].to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -430,7 +425,7 @@ impl UniverseSpecDto {
 /// Deterministically hash an external pre-computed `Factor` tensor (`AF-126`) into a
 /// 64-char lowercase SHA-256 hex digest covering canonical dates, symbols, and NaN-normalized values.
 pub fn hash_external_factor_tensor(dates: &[String], symbols: &[String], values: &[f64]) -> String {
-    let mut h = Sha256::new();
+    let mut h = Sha256Hasher::new();
     h.update(b"alfars.external-factor-tensor.v1\0");
     h.update((dates.len() as u64).to_le_bytes());
     for d in dates {
@@ -453,12 +448,7 @@ pub fn hash_external_factor_tensor(dates: &[String], symbols: &[String], values:
         };
         h.update(bits.to_le_bytes());
     }
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in &digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    h.finalize_hex()
 }
 
 /// Pure-Rust declarative multi-stage research pipeline specification.

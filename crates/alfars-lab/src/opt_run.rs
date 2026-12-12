@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
+use crate::Sha256Hasher as Sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use alfars_book::legacy::neutral_qp::{
     NeutralOptInput, NeutralityInputs, OptProblemArtifact, OptResourcePlan, OptResourceUsage,
@@ -43,13 +43,7 @@ pub(super) const BOOK_CODEC: &str = "alfars-opt-book-v1";
 pub(super) const ACCOUNT_SOURCE_CODEC: &str = "alfars-opt-account-source-v1";
 
 fn finish(hash: Sha256) -> String {
-    use std::fmt::Write as _;
-    hash.finalize()
-        .iter()
-        .fold(String::with_capacity(64), |mut output, byte| {
-            write!(&mut output, "{byte:02x}").expect("write to String");
-            output
-        })
+    hash.finalize_hex()
 }
 
 fn push_str(hash: &mut Sha256, value: &str) {

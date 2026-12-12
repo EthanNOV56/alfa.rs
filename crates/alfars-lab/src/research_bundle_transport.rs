@@ -11,7 +11,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sha2::{Digest, Sha256};
+use crate::Sha256Hasher as Sha256;
 
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_persistence::fs::unix::{

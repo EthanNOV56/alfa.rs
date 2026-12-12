@@ -40,34 +40,18 @@ use fitted::{FittedScores, PREDICTION_ROWS};
 #[derive(Clone, Copy)]
 enum ResearchProjection {
     Public,
-    #[cfg(test)]
-    Native(execution::native_replay_real::NativeReplayPermit),
 }
 
 impl ResearchProjection {
     fn model(self, allocation: library::ResearchAllocation) -> library::ResearchAllocation {
         match self {
             Self::Public => allocation,
-            #[cfg(test)]
-            Self::Native(_) => {
-                let mut native = allocation;
-                // This already includes all native final prediction owners,
-                // label restoration, baseline, fitted/output planes and scratch.
-                native.projection = native.prediction;
-                native
-            }
         }
     }
 
     fn pair(self, allocation: library::BenchmarkAllocation) -> library::BenchmarkAllocation {
         match self {
             Self::Public => allocation,
-            #[cfg(test)]
-            Self::Native(_) => {
-                let mut native = allocation;
-                native.projection = native.finalization;
-                native
-            }
         }
     }
 
@@ -78,8 +62,6 @@ impl ResearchProjection {
     ) -> Result<usize, LabError> {
         match self {
             Self::Public => factor_benchmark_pair_retained_bytes(equal, ic),
-            #[cfg(test)]
-            Self::Native(_) => factor_benchmark_pair_native_retained_bytes(equal, ic),
         }
     }
 }
@@ -326,19 +308,6 @@ fn factor_benchmark_pair_retained_bytes(
         .retained_bytes()?
         .checked_add(ic.fitted.retained_bytes()?)
         .ok_or_else(|| resource("fitted pair retained allocation overflow"))?;
-    factor_benchmark_pair_owner_bytes(equal, ic, fitted_bytes)
-}
-
-#[cfg(test)]
-fn factor_benchmark_pair_native_retained_bytes(
-    equal: &StratFactorBenchmark,
-    ic: &StratFactorBenchmark,
-) -> Result<usize, LabError> {
-    let fitted_bytes = equal
-        .fitted
-        .native_retained_bytes()?
-        .checked_add(ic.fitted.native_retained_bytes()?)
-        .ok_or_else(|| resource("native fitted pair retained allocation overflow"))?;
     factor_benchmark_pair_owner_bytes(equal, ic, fitted_bytes)
 }
 
@@ -978,7 +947,7 @@ impl AlfarsLab {
         // Keep per-window LightGBM num_threads=1 when running multiple windows
         // concurrently to avoid thread oversubscription AND preserve deterministic=True!
         let requested_threads = options.max_threads.or_else(|| self.budget_max_threads());
-        let workers = parallel::Workers::resolve(requested_threads, true)?;
+        let workers = crate::parallel::Workers::resolve(requested_threads, true)?;
         let window_workers = workers.count().min(schedule.len().max(1)).max(1);
         if !explicit_lgbm_threads {
             if window_workers == 1 && workers.count() > 1 {
@@ -1233,7 +1202,7 @@ impl AlfarsLab {
         lgbm_params.validate().map_err(LabError::Strat)?;
         if !options.lgbm_params.contains_key("num_threads") {
             let requested_threads = options.max_threads.or_else(|| self.budget_max_threads());
-            let workers = parallel::Workers::resolve(requested_threads, true)?;
+            let workers = crate::parallel::Workers::resolve(requested_threads, true)?;
             lgbm_params.num_threads = workers.count().max(1);
         }
 

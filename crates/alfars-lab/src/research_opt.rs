@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
+use crate::Sha256Hasher;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use alfars_book::erc::{
     GroupRiskBudgetSpec, group_labels_row_from_ids, resolve_group_risk_budgets,
@@ -2297,7 +2297,7 @@ fn opt_result_fingerprint(
     values: &[f64],
     spec: &ResearchOptSpec,
 ) -> String {
-    let mut h = Sha256::new();
+    let mut h = Sha256Hasher::new();
     h.update(b"alfars.research-opt-result.v1\0");
     if let Ok(spec_json) = serde_json::to_vec(spec) {
         h.update((spec_json.len() as u64).to_le_bytes());
@@ -2312,7 +2312,7 @@ fn opt_result_fingerprint(
     for v in values {
         h.update(v.to_bits().to_le_bytes());
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    h.finalize_hex()
 }
 
 pub(crate) fn resolve_rebalance_anchor_from_dates(

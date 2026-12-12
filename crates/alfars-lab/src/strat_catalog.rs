@@ -9,10 +9,9 @@ use super::strat_catalog_source::{CatalogInputs, CatalogSource};
 use super::strat_feature_columns::FeatureColumns;
 use super::strat_lgbm_research::check_label_version;
 use super::strat_lgbm_research::library::{library_labels, preflight_library_features};
-use super::strat_lgbm_research::parallel::{
-    FeatureJob, ResearchPool, Workers, feature_batch, feature_stream,
-};
+use super::strat_lgbm_research::parallel::{FeatureJob, feature_batch, feature_stream};
 use super::{AlfarsLab, LabError};
+use crate::parallel::{ResearchPool, Workers};
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_core::time::{DateRange, TradingDate};
 use alfars_data::legacy::research::LegacyResearchEnvExt;
@@ -513,7 +512,6 @@ impl AlfarsLab {
             .ok_or_else(|| invalid("configured factor warehouse is required"))?;
         let source = CatalogSource::load(store, plan_id)?;
         let frozen = source.inputs();
-        let compatibility = super::research_stage_cache::Compatibility::for_inputs(frozen);
         let universe = &frozen.coverage().universe;
         self.universe_define(
             &universe.name,
@@ -725,7 +723,6 @@ impl AlfarsLab {
                     .stable_input_for_local(&reservation.local_factor_id)
                     .ok_or_else(|| invalid("reserved factor lost its stable binding"))?;
                 Ok(FeatureJob {
-                    compatibility: compatibility.as_ref(),
                     candidate: &frozen.specifications()[*index],
                     reservation,
                     release: &release.release,

@@ -156,16 +156,12 @@ fn canonical_roots_for_test(roots: &[ResearchBundleRoot]) -> Vec<ResearchBundleR
 }
 
 fn record_digest<T: serde::Serialize>(value: &T) -> String {
-    use sha2::{Digest as _, Sha256};
-
     let encoded = serde_json::to_vec(value).expect("serialize authentic root record");
-    format!("{:x}", Sha256::digest(encoded))
+    crate::Sha256Hasher::digest_hex(encoded)
 }
 
 fn record_sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-
-    format!("{:x}", Sha256::digest(bytes))
+    crate::Sha256Hasher::digest_hex(bytes)
 }
 
 fn test_le_u16(bytes: &[u8], offset: usize) -> u16 {

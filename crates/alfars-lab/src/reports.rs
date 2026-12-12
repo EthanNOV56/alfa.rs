@@ -7,8 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::Sha256Hasher;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 pub use alfars_diag::performance::compute_drawdown;
 use alfars_diag::performance::{
@@ -105,15 +105,11 @@ impl ExecutionSpec {
     /// Deterministic canonical SHA-256 fingerprint (16 hex chars, matching `Pipeline.fingerprint`) (`AF-099`).
     pub fn fingerprint(&self) -> String {
         let payload = serde_json::to_vec(self).unwrap_or_default();
-        let mut h = Sha256::new();
+        let mut h = Sha256Hasher::new();
         h.update(b"alfars.execution-spec.v1\0");
         h.update(&payload);
-        let digest = h.finalize();
-        let mut hex = String::with_capacity(16);
-        for b in digest.iter().take(8) {
-            hex.push_str(&format!("{b:02x}"));
-        }
-        hex
+        let hex = h.finalize_hex();
+        hex[..16].to_string()
     }
 }
 

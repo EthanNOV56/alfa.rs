@@ -75,9 +75,6 @@ time = ["alfars-cli"]
 "alfars_persistence::legacy::worker_protocol" = [
     "alfars-distributed",
 ]
-"alfars_persistence::legacy::lab_compat" = [
-    "alfars-lab",
-]
 "alfars_expr::legacy::factor_warehouse" = [
     "alfars-distributed",
     "alfars-lab",
@@ -97,9 +94,6 @@ time = ["alfars-cli"]
     "alfars",
     "alfars-lab",
     "alfars-py",
-]
-"alfars_book::legacy::optimizer" = [
-    "alfars-lab",
 ]
 "alfars_book::legacy::neutral_qp" = [
     "alfars",

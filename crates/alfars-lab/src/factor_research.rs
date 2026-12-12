@@ -1,5 +1,6 @@
 //! Typed Phase Two factor research runtime and query projections.
 
+use crate::Sha256Hasher;
 use alfars_audit::FactorDecisionKind;
 use alfars_contracts::domain_ids::audit::DecisionEventId;
 use alfars_contracts::domain_ids::expr::FactorId;
@@ -19,7 +20,6 @@ use alfars_warehouse::{
     HypothesisAttemptId, HypothesisFamilyId, MultipleTestingTrigger, OutOfSampleVerdict,
     PerformanceSnapshotId, PowerStatus, WarehouseBatchId,
 };
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1226,11 +1226,11 @@ impl FactorResearchProfile {
         unsigned.deterministic_fingerprint.clear();
         let bytes = serde_json::to_vec(&unsigned)
             .map_err(|error| profile_error(format!("profile encode failed: {error}")))?;
-        let mut digest = Sha256::new();
+        let mut digest = Sha256Hasher::new();
         digest.update(b"alfars.factor-research-profile\0");
         digest.update((bytes.len() as u64).to_be_bytes());
         digest.update(bytes);
-        Ok(format!("{:x}", digest.finalize()))
+        Ok(digest.finalize_hex())
     }
 
     pub fn validate(&self) -> Result<(), super::LabError> {
@@ -1374,12 +1374,12 @@ pub fn checkpoint_factor_batch_tasks(
         request.validate()?;
         let declaration = serde_json::to_vec(&request)
             .map_err(|error| profile_error(format!("batch request encode failed: {error}")))?;
-        let mut digest = Sha256::new();
+        let mut digest = Sha256Hasher::new();
         digest.update(b"alfars.factor-batch-submission\0");
         digest.update((declaration.len() as u64).to_be_bytes());
         digest.update(&declaration);
         digest.update(submitted_at_micros.to_be_bytes());
-        let submission_id = format!("{:x}", digest.finalize());
+        let submission_id = digest.finalize_hex();
         task.inputs.push(submitted_at_micros.to_string());
         task.inputs.push(submission_id);
     }

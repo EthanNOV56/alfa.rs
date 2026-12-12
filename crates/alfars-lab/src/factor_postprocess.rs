@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Sha256Hasher;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
@@ -38,8 +38,8 @@ use super::error::LabError;
 use super::factor_cache;
 use super::records::FactorValueRecord;
 use super::scheduler::{LabDataEnv, factor_market_role};
-use super::strat_lgbm_research::parallel::{ResearchPool, Workers};
 use super::t2_weights::resolve_symbols;
+use crate::parallel::{ResearchPool, Workers};
 
 const POSTPROCESS_FIXED_SLACK_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -234,7 +234,7 @@ fn cache_key(
     mv_field: Option<&str>,
     industry: Option<IndustrySpec>,
 ) -> String {
-    let mut h = Sha256::new();
+    let mut h = Sha256Hasher::new();
     h.update(b"alfars.postprocess-ctx.v1\0");
     h.update((dates.len() as u64).to_le_bytes());
     for d in dates {
@@ -253,7 +253,7 @@ fn cache_key(
         Some(IndustrySpec::SwL2) => "sw_l2",
     };
     h.update(ind_tag.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    h.finalize_hex()
 }
 
 fn checked_budget_headroom(cap: u64, live: u64, stage: &str) -> Result<u64, LabError> {

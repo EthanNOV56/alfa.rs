@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crate::Sha256Hasher;
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
@@ -19,7 +20,6 @@ use alfars_strat::legacy::factor_warehouse::{
     predict_lgbm_window, synthesize_owner_builtin, train_native_lightgbm_series,
 };
 use alfars_strat::{DateWalkForwardChunk, FactorPanelView, StratStage, walk_forward_windows};
-use sha2::{Digest, Sha256};
 
 use super::{AlfarsLab, LabError};
 
@@ -204,11 +204,11 @@ where
 fn committed_strat_signal_fingerprint(signal: &SignalValues) -> Result<String, LabError> {
     let bytes = serde_json::to_vec(signal)
         .map_err(|error| LabError::Internal(format!("Strat signal encode failed: {error}")))?;
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     hash.update(b"alfars.strat-signal\0");
     hash.update((bytes.len() as u64).to_be_bytes());
     hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize_hex())
 }
 
 fn committed_json_string_map_matches(

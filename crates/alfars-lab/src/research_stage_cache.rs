@@ -49,23 +49,6 @@ fn producer_key(producer: &str, value: &impl Serialize) -> Result<String, LabErr
     Ok(sink.finish().1.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Constructible only from a loaded, integrity-checked Research catalog.
-#[derive(Debug)]
-pub(super) struct Compatibility {
-    producer: &'static str,
-}
-
-impl Compatibility {
-    pub(super) fn for_inputs(
-        _inputs: super::strat_catalog_source::CatalogInputs<'_>,
-    ) -> Option<Self> {
-        None
-    }
-    pub(super) fn key(&self, value: &impl Serialize) -> Result<String, LabError> {
-        producer_key(self.producer, value)
-    }
-}
-
 pub(super) struct Unit {
     path: PathBuf,
     identity: String,
@@ -76,21 +59,6 @@ impl Unit {
     pub(super) fn optional(
         kind: &str,
         identity: &impl Serialize,
-        compatibility: Option<&Compatibility>,
-    ) -> Result<Option<Self>, LabError> {
-        Self::optional_identity(
-            kind,
-            identity,
-            compatibility.map(|_| identity),
-            compatibility,
-        )
-    }
-
-    fn optional_identity<T: Serialize>(
-        kind: &str,
-        identity: &T,
-        previous_identity: Option<&T>,
-        compatibility: Option<&Compatibility>,
     ) -> Result<Option<Self>, LabError> {
         let Some(root) = std::env::var_os("ALFARS_RESEARCH_CACHE") else {
             if std::env::var("ALFARS_RESEARCH_CACHE_MODE").as_deref() == Ok("require-hit") {
@@ -108,20 +76,9 @@ impl Unit {
         }) {
             return Err(invalid("cache must be outside target"));
         }
-        let mut unit_identity = key(&(kind, identity))?;
-        let mut path = root.join(format!("{kind}-{unit_identity}"));
-        let mut producer = alfars_core::provenance::source_build_id();
-        if !path.exists()
-            && let (Some(permit), Some(previous)) = (compatibility, previous_identity)
-        {
-            let historical = permit.key(&(kind, previous))?;
-            let historical_path = root.join(format!("{kind}-{historical}"));
-            if historical_path.exists() {
-                producer = permit.producer;
-                unit_identity = historical;
-                path = historical_path;
-            }
-        }
+        let unit_identity = key(&(kind, identity))?;
+        let path = root.join(format!("{kind}-{unit_identity}"));
+        let producer = alfars_core::provenance::source_build_id();
         if std::env::var("ALFARS_RESEARCH_CACHE_MODE").as_deref() == Ok("require-hit")
             && !path.exists()
         {
@@ -196,14 +153,11 @@ fn fit_digest(producer: &str, fit: &NativeLgbmFit) -> Result<String, LabError> {
 
 pub(super) fn fit<T: Serialize>(
     identity: &T,
-    previous_identity: Option<&T>,
-    compatibility: Option<&Compatibility>,
     rows: usize,
     features: usize,
     calculate: impl FnOnce() -> Result<NativeLgbmFit, LabError>,
 ) -> Result<NativeLgbmFit, LabError> {
-    let Some(unit) = Unit::optional_identity("fit", identity, previous_identity, compatibility)?
-    else {
+    let Some(unit) = Unit::optional("fit", identity)? else {
         return calculate();
     };
     if let Some(path) = unit.completed() {
@@ -262,7 +216,7 @@ pub(super) fn fit<T: Serialize>(
         unit.check_payload(&fit_digest(unit.producer, &result)?)?;
         #[cfg(test)]
         if std::env::var_os("ALFARS_TEST_STAGE_REUSE_REJECTIONS").is_some() {
-            verify_fit_rejections(identity, previous_identity, compatibility, &unit, &result)?;
+            verify_fit_rejections(identity, &unit, &result)?;
         }
         unit.log_hit("fit");
         eprintln!("RESEARCH_CACHE_HIT kind=fit rows={rows}");
@@ -300,25 +254,17 @@ pub(super) fn fit<T: Serialize>(
 #[cfg(test)]
 fn verify_fit_rejections<T: Serialize>(
     identity: &T,
-    previous_identity: Option<&T>,
-    compatibility: Option<&Compatibility>,
     unit: &Unit,
     fit: &NativeLgbmFit,
 ) -> Result<(), LabError> {
     // Alter only identities/checksums of an actual restored unit. No invented
     // observation, training row, weight or return enters a computation.
     let mut changed = serde_json::to_value(identity).map_err(invalid)?;
-    let mut old_changed = previous_identity
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(invalid)?;
-    for value in std::iter::once(&mut changed).chain(old_changed.iter_mut()) {
-        let array = value
-            .as_array_mut()
-            .ok_or_else(|| invalid("fit witness identity shape"))?;
-        array[0] = serde_json::json!(format!("{}-changed-parameters", array[0]));
-    }
-    assert!(Unit::optional_identity("fit", &changed, old_changed.as_ref(), compatibility).is_err());
+    let array = changed
+        .as_array_mut()
+        .ok_or_else(|| invalid("fit witness identity shape"))?;
+    array[0] = serde_json::json!(format!("{}-changed-parameters", array[0]));
+    assert!(Unit::optional("fit", &changed).is_err());
     let payload = fit_digest(unit.producer, fit)?;
     let altered = format!("{payload}-corrupt");
     assert!(unit.check_payload(&altered).is_err());

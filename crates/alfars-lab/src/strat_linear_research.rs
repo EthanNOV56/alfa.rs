@@ -19,8 +19,8 @@ use alfars_strat::{
 
 use super::records::FactorValueRecord;
 use super::strat_label::{evaluate_strat_label, factor_panel_views, resolve_strat_mask};
-use super::strat_lgbm_research::parallel::Workers;
 use super::{AlfarsLab, LabError, StratPreview};
+use crate::parallel::Workers;
 
 fn invalid(detail: impl Into<String>) -> LabError {
     LabError::Strat(StratError::InvalidRequest {

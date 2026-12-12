@@ -3,12 +3,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::library::{BenchmarkAllocation, library_labels};
-use super::parallel::{FeatureJob, ResearchPool, Workers, feature_batch, feature_stream};
+use super::parallel::{FeatureJob, feature_batch, feature_stream};
 use super::{
     AlfarsLab, FittedScores, LabError, LibraryExecutionOrigin, ResearchSelection,
     StratFactorBenchmark, StratFactorBenchmarks, StratPreview, check_label_version, invalid,
     resource,
 };
+use crate::parallel::{ResearchPool, Workers};
 use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::DateRange;
@@ -107,7 +108,6 @@ impl AlfarsLab {
             return Err(invalid("benchmark requires its native catalog roster"));
         };
         let frozen = selection.inputs();
-        let compatibility = super::super::research_stage_cache::Compatibility::for_inputs(frozen);
         if fit_window.end() < frozen.selection_window().end()
             || inference_window.start() <= frozen.selection_window().end()
         {
@@ -344,7 +344,6 @@ impl AlfarsLab {
                     .stable_input_for_local(&reservation.local_factor_id)
                     .ok_or_else(|| invalid("benchmark reservation lost stable binding"))?;
                 Ok(FeatureJob {
-                    compatibility: compatibility.as_ref(),
                     candidate,
                     reservation,
                     release: &release.release,

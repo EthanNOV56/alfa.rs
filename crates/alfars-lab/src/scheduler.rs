@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sha2::{Digest, Sha256};
+use crate::Sha256Hasher;
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
 use alfars_contracts::domain_ids::expr::FactorDirection;
@@ -143,19 +143,17 @@ pub const PORTFOLIO_REQUEST_ENVELOPE_PREFIX: &str = "alfars-portfolio-request-v1
 const PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES: usize = 1_048_576;
 
 fn portfolio_transport_format(found: impl Into<String>) -> LabError {
-    LabError::Portfolio(
-        alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat {
-            found: found.into(),
-        },
-    )
+    LabError::Portfolio {
+        kind: crate::LabPortfolioErrorKind::UnsupportedFormat,
+        detail: found.into(),
+    }
 }
 
 fn portfolio_transport_resource(detail: impl Into<String>) -> LabError {
-    LabError::Portfolio(
-        alfars_portfolio::legacy::t4::T4PortfolioError::ResourceLimit {
-            detail: detail.into(),
-        },
-    )
+    LabError::Portfolio {
+        kind: crate::LabPortfolioErrorKind::ResourceLimit,
+        detail: detail.into(),
+    }
 }
 
 fn base64url_value(byte: u8) -> Option<u8> {
@@ -306,14 +304,15 @@ fn decode_base64url_no_pad(encoded: &str, maximum_bytes: usize) -> Result<Vec<u8
 pub fn encode_portfolio_request_envelope(
     request: &alfars_portfolio::legacy::t4::PortfolioRunRequest,
 ) -> Result<String, LabError> {
-    request.validate().map_err(LabError::Portfolio)?;
+    request.validate().map_err(LabError::from)?;
     let maximum_bytes = request
         .max_artifact_bytes()
         .min(PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES);
     let canonical_len = alfars_core::codec::wire::canonical_wire_len(request).map_err(|error| {
-        LabError::Portfolio(alfars_portfolio::legacy::t4::T4PortfolioError::Internal {
-            reason: format!("Portfolio request canonical length failed: {error}"),
-        })
+        LabError::Portfolio {
+            kind: crate::LabPortfolioErrorKind::Internal,
+            detail: format!("Portfolio request canonical length failed: {error}"),
+        }
     })?;
     if canonical_len > maximum_bytes {
         return Err(portfolio_transport_resource(format!(
@@ -328,10 +327,9 @@ pub fn encode_portfolio_request_envelope(
     }
     let canonical =
         alfars_core::codec::wire::canonical_wire_bounded(request, maximum_bytes.min(task_cap))
-            .map_err(|error| {
-                LabError::Portfolio(alfars_portfolio::legacy::t4::T4PortfolioError::Internal {
-                    reason: format!("Portfolio request canonical encoding failed: {error}"),
-                })
+            .map_err(|error| LabError::Portfolio {
+                kind: crate::LabPortfolioErrorKind::Internal,
+                detail: format!("Portfolio request canonical encoding failed: {error}"),
             })?;
     if canonical.len() != canonical_len {
         return Err(LabError::Internal(
@@ -374,7 +372,7 @@ pub fn decode_portfolio_request_envelope(
         alfars_core::codec::wire::decode_canonical_wire(&canonical).map_err(|_| {
             portfolio_transport_format("noncanonical alfars-portfolio-request-v1 owner wire")
         })?;
-    request.validate().map_err(LabError::Portfolio)?;
+    request.validate().map_err(LabError::from)?;
     let maximum_bytes = request
         .max_artifact_bytes()
         .min(PORTFOLIO_REQUEST_MAX_CANONICAL_BYTES);
@@ -397,7 +395,7 @@ pub fn portfolio_request_from_task(
     let request = decode_portfolio_request_envelope(&spec.inputs[0])?;
     let fingerprint = request
         .deterministic_fingerprint()
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
     if spec.id.as_str() != format!("portfolio-{fingerprint}")
         || spec.outputs != [format!("portfolio-result:{fingerprint}")]
     {
@@ -1061,9 +1059,96 @@ pub fn run_factor_register(
     Ok(format!("factor:{}", id.as_u64()))
 }
 
-/// cr-042 T4: BookRun station — real signals + declarations -> Book (covariance passed in explicitly;
-/// RiskService is the production covariance source, and the station accepts an explicit cov shape to stay testable).
+fn apply_signal_mapping_row(row: &[f64], mapping: &SignalMapping) -> Result<Vec<f64>, LabError> {
+    use alfars_contracts::alpha::signal::{MappingShape, SignConvention};
+
+    let n = row.len();
+    let mut mapped = match &mapping.shape {
+        MappingShape::Linear { slope, intercept } => {
+            row.iter().map(|&v| v * slope + intercept).collect()
+        }
+        MappingShape::SignAndSize { long, short } => row
+            .iter()
+            .map(|&v| {
+                if v > 0.0 {
+                    *long
+                } else if v < 0.0 {
+                    -*short
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
+        MappingShape::QuantileBuckets { breaks, positions } => {
+            if positions.len() != breaks.len() + 1 {
+                return Err(LabError::Internal(
+                    "QuantileBuckets positions must equal breaks + 1".into(),
+                ));
+            }
+            row.iter()
+                .map(|&v| {
+                    let bucket = breaks.partition_point(|&b| v >= b);
+                    positions[bucket]
+                })
+                .collect()
+        }
+        MappingShape::Rank => {
+            let mut order: Vec<(usize, f64)> = row.iter().copied().enumerate().collect();
+            order.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let denom = n.saturating_sub(1).max(1) as f64;
+            let mut out = vec![0.0; n];
+            for (rank, (idx, _)) in order.into_iter().enumerate() {
+                out[idx] = if n <= 1 { 0.5 } else { (rank as f64) / denom };
+            }
+            out
+        }
+        MappingShape::ZScore => {
+            if n == 0 {
+                Vec::new()
+            } else {
+                let mean = row.iter().sum::<f64>() / (n as f64);
+                let var = row.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n as f64);
+                let sd = var.sqrt();
+                if sd <= 1e-12 || !sd.is_finite() {
+                    vec![0.0; n]
+                } else {
+                    row.iter().map(|&v| (v - mean) / sd).collect()
+                }
+            }
+        }
+        MappingShape::BoxCox { lambda } => row
+            .iter()
+            .map(|&v| {
+                if v <= 0.0 || !v.is_finite() {
+                    0.0
+                } else if lambda.abs() < 1e-12 {
+                    v.ln()
+                } else {
+                    (v.powf(*lambda) - 1.0) / *lambda
+                }
+            })
+            .collect(),
+    };
+    if matches!(mapping.sign, SignConvention::FlipFitted) {
+        for v in &mut mapped {
+            *v = -*v;
+        }
+    }
+    if let Some((lo, hi)) = mapping.clip {
+        for v in &mut mapped {
+            *v = v.clamp(lo, hi);
+        }
+    }
+    Ok(mapped)
+}
+
+/// cr-042 T4: BookRun station — real signals + declarations -> Book over clean core `alfars-book`.
 pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
+    let inputs = if inputs.len() >= 9 && inputs[0].trim_start().starts_with('[') {
+        &inputs[1..]
+    } else {
+        inputs
+    };
     if inputs.len() < 8 {
         return Err(LabError::Internal(
             "BookRun inputs must be [<signals>, <objective>, <ladder>, <solver>, <constraints>, <cov>, <signal_version>, <mapping>]".into(),
@@ -1097,63 +1182,193 @@ pub fn run_book(inputs: &[String]) -> Result<String, LabError> {
     let signal_values =
         alfars_contracts::alpha::signal::SignalValues::new(rows, instruments, values, missing)
             .map_err(|e| LabError::Internal(format!("signal values invalid: {e}")))?;
-    let objective: alfars_book::legacy::optimizer::ObjectiveFunction =
-        serde_json::from_str(&inputs[1])
-            .map_err(|e| LabError::Internal(format!("objective json invalid: {e}")))?;
-    let ladder: alfars_book::legacy::optimizer::RelaxLadder = serde_json::from_str(&inputs[2])
+    let n_dates = signal_values.rows.len();
+    let n_assets = signal_values.instruments.len();
+    if n_dates == 0 || n_assets == 0 {
+        return Err(LabError::Internal(
+            "BookRun requires non-empty rebalance dates and instruments".into(),
+        ));
+    }
+
+    let objective: serde_json::Value = serde_json::from_str(&inputs[1])
+        .map_err(|e| LabError::Internal(format!("objective json invalid: {e}")))?;
+    if !objective.is_object() {
+        return Err(LabError::Internal(
+            "objective json must be an object".into(),
+        ));
+    }
+    let mut risk_aversion = 1.0_f64;
+    let mut turnover_l2 = 0.0_f64;
+    let mut turnover_l1 = 0.0_f64;
+    if let Some(params) = objective.get("params").and_then(|v| v.as_array()) {
+        for p in params {
+            let key = p.get("key").and_then(|v| v.as_str()).unwrap_or_default();
+            let val = p.get("value").and_then(|v| v.as_f64()).ok_or_else(|| {
+                LabError::Internal(format!("objective param {key:?} requires finite f64 value"))
+            })?;
+            match key {
+                "risk_aversion" => risk_aversion = val,
+                "turnover_penalty" => turnover_l2 = val,
+                "cost_penalty" => turnover_l1 = val,
+                _ => {}
+            }
+        }
+    }
+    if !risk_aversion.is_finite() || risk_aversion < 0.0 {
+        return Err(LabError::Internal(
+            "objective risk_aversion must be finite and non-negative".into(),
+        ));
+    }
+
+    let _ladder: serde_json::Value = serde_json::from_str(&inputs[2])
         .map_err(|e| LabError::Internal(format!("ladder json invalid: {e}")))?;
-    let solver: alfars_book::legacy::optimizer::SolverDecl = serde_json::from_str(&inputs[3])
+
+    let solver: serde_json::Value = serde_json::from_str(&inputs[3])
         .map_err(|e| LabError::Internal(format!("solver json invalid: {e}")))?;
-    let constraints: alfars_book::legacy::optimizer::OptimizerConstraints =
-        serde_json::from_str(&inputs[4])
-            .map_err(|e| LabError::Internal(format!("constraints json invalid: {e}")))?;
+    let solver_tol = solver
+        .get("tolerance")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1e-8);
+    let solver_max_iter = solver
+        .get("max_iterations")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(400);
+    let reg_l2 = solver
+        .get("regularization")
+        .and_then(|r| r.get("l2"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let solver_decl = alfars_book::ClarabelSolverDeclaration {
+        tolerance: solver_tol,
+        max_iterations: solver_max_iter,
+    };
+    solver_decl
+        .validate()
+        .map_err(|e| LabError::Internal(format!("solver declaration rejected: {e:?}")))?;
+
+    let constraints: serde_json::Value = serde_json::from_str(&inputs[4])
+        .map_err(|e| LabError::Internal(format!("constraints json invalid: {e}")))?;
+    let long_only = constraints
+        .get("long_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let market_neutral = constraints
+        .get("market_neutral")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if long_only && market_neutral {
+        return Err(LabError::Internal(
+            "constraints conflict: long_only and market_neutral cannot both be true".into(),
+        ));
+    }
+    let full_investment = constraints
+        .get("full_investment")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let min_position = constraints.get("min_position").and_then(|v| v.as_f64());
+    let max_position = constraints.get("max_position").and_then(|v| v.as_f64());
+    let leverage_limit = constraints.get("leverage_limit").and_then(|v| v.as_f64());
+    let turnover_limit = constraints.get("turnover_limit").and_then(|v| v.as_f64());
+
     let covv: serde_json::Value = serde_json::from_str(&inputs[5])
         .map_err(|e| LabError::Internal(format!("cov json invalid: {e}")))?;
-    let model = alfars_risk::RiskModelId::new(covv["model"].as_u64().unwrap_or(0));
-    let at = alfars_core::time::Timestamp::from_micros(covv["at"].as_u64().unwrap_or(0));
     let flat: Vec<f64> = covv["matrix"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_f64()).collect())
         .unwrap_or_default();
     let dim = (flat.len() as f64).sqrt() as usize;
-    let cov = alfars_risk::CovarianceView {
-        model,
-        at,
-        covariance: alfars_risk::CovarianceMatrix::try_new(dim, flat)
-            .map_err(|e| LabError::Internal(format!("cov matrix shape invalid: {e}")))?,
-        version: covv["version"].as_str().unwrap_or("v1").to_string(),
-        asset_keys: Vec::new(),
-        declaration: alfars_risk::LedoitWolfDeclaration {
-            lookback_sessions: 2,
-            minimum_observations: 2,
-        },
-        input_fingerprint: String::new(),
-        shrinkage: 0.0,
-        producer_code_hash: String::new(),
-    };
+    let cov_matrix = alfars_risk::CovarianceMatrix::try_new(dim, flat)
+        .map_err(|e| LabError::Internal(format!("cov matrix shape invalid: {e}")))?;
+    if cov_matrix.dim() != n_assets {
+        return Err(LabError::Internal(format!(
+            "cov matrix dim {} != asset count {n_assets}",
+            cov_matrix.dim()
+        )));
+    }
     let signal_version = inputs[6].to_string();
     let mapping: SignalMapping = serde_json::from_str(&inputs[7])
         .map_err(|e| LabError::Internal(format!("mapping json invalid: {e}")))?;
 
-    let mut opt = alfars_book::legacy::optimizer::Optimizer::new();
-    opt.declare_objective(&objective)
-        .map_err(|e| LabError::Internal(format!("objective declaration rejected: {e:?}")))?;
-    opt.declare_relax_ladder(&ladder)
-        .map_err(|e| LabError::Internal(format!("ladder declaration rejected: {e:?}")))?;
-    opt.declare_solver(&solver)
-        .map_err(|e| LabError::Internal(format!("solver declaration rejected: {e:?}")))?;
-    let signal = StaticSignal {
-        values: signal_values,
-        version: signal_version,
+    let mode = if long_only {
+        alfars_book::ResearchQpMode::LongOnly
+    } else {
+        alfars_book::ResearchQpMode::MarketNeutral
     };
-    let (book, weights) = opt
-        .optimize(&signal, &mapping, &constraints, &cov)
+    let lb_val = if long_only {
+        min_position.unwrap_or(0.0).max(0.0)
+    } else {
+        min_position.unwrap_or(-1.0)
+    };
+    let ub_val = max_position.unwrap_or(1.0);
+    let lb = vec![lb_val; n_assets];
+    let ub = vec![ub_val; n_assets];
+    let target_sum = if market_neutral {
+        0.0
+    } else if full_investment {
+        1.0
+    } else {
+        0.0
+    };
+    let enforce_target_sum = market_neutral || full_investment;
+    let mut h_prev = vec![0.0; n_assets];
+    let mut weights: Vec<Vec<f64>> = Vec::with_capacity(n_dates);
+    let mut markers: Vec<alfars_book::NumericalQualityMarkers> = Vec::with_capacity(n_dates);
+    for t in 0..n_dates {
+        let row = &signal_values.values[t * n_assets..(t + 1) * n_assets];
+        let alpha = apply_signal_mapping_row(row, &mapping)?;
+        let sol = alfars_book::solve_research_qp(&alfars_book::ResearchQpProblem {
+            mode,
+            alpha: &alpha,
+            h_prev: &h_prev,
+            lb: &lb,
+            ub: &ub,
+            covariance: alfars_book::ResearchQpCovariance::Dense(cov_matrix.as_slice()),
+            risk_aversion,
+            regularization_l2: reg_l2,
+            turnover_l1,
+            turnover_l2,
+            max_turnover_1way: turnover_limit.map(|l| 0.5 * l),
+            min_pos_weight: 0.0,
+            target_sum,
+            gross_limit: leverage_limit,
+            group_ids: None,
+            group_neutral: false,
+            max_group_weight: None,
+            styles: None,
+            n_styles: 0,
+            style_neutral: false,
+            style_bounds: None,
+            benchmark_weights: None,
+            active_risk: false,
+            max_active_weight: None,
+            enforce_target_sum,
+            net_bounds: None,
+            solver_tol: solver_decl.tolerance,
+            solver_max_iter: solver_decl.max_iterations,
+        })
         .map_err(|e| LabError::Internal(format!("optimize failed: {e:?}")))?;
-    // Book carries metadata only: the weight matrix is
-    // persisted as an artifact, and Book references weights_artifact (not part of the fingerprint).
+        h_prev.clone_from(&sol.weights);
+        weights.push(sol.weights);
+        markers.push(alfars_book::NumericalQualityMarkers {
+            condition_number: None,
+            solve_status: alfars_book::SolveStatus::Converged,
+            constraint_violations: Vec::new(),
+        });
+    }
     let weights_json = serde_json::to_string(&weights)
         .map_err(|e| LabError::Internal(format!("weights json invalid: {e}")))?;
     let weights_artifact = crate::mine_phase::simple_hash(&weights_json).to_string();
+    let book = alfars_book::Book::metadata(
+        signal_values.rows,
+        signal_values.instruments,
+        markers,
+        Vec::new(),
+        alfars_book::BookSource::Optimized,
+        weights_artifact.clone(),
+        &signal_version,
+    )
+    .map_err(|e| LabError::Internal(format!("book metadata rejected: {e:?}")))?;
     let artifact = serde_json::json!({
         "format_version": "v1",
         "fingerprint": book.fingerprint(),
@@ -1187,36 +1402,6 @@ pub fn run_portfolio(inputs: &[String]) -> Result<String, LabError> {
     let artifact = serde_json::to_string(&record)
         .map_err(|e| LabError::Internal(format!("portfolio json invalid: {e}")))?;
     Ok(format!("portfolio:{artifact}"))
-}
-
-/// Static signal carrier for the BookRun station (cr-042).
-struct StaticSignal {
-    values: alfars_contracts::alpha::signal::SignalValues,
-    version: String,
-}
-
-impl alfars_contracts::alpha::signal::Signal for StaticSignal {
-    fn evaluate(
-        &self,
-        _ctx: &alfars_contracts::alpha::signal::SignalCtx,
-    ) -> Result<
-        alfars_contracts::alpha::signal::SignalValues,
-        alfars_contracts::alpha::signal::SignalError,
-    > {
-        Ok(self.values.clone())
-    }
-    fn info_set(&self) -> alfars_contracts::alpha::signal::InfoSet {
-        alfars_contracts::alpha::signal::InfoSet::All
-    }
-    fn health(&self) -> alfars_contracts::alpha::signal::SignalHealth {
-        alfars_contracts::alpha::signal::SignalHealth::new(
-            Some(alfars_core::time::Timestamp::from_micros(0)),
-            0.0,
-        )
-    }
-    fn version(&self) -> String {
-        self.version.clone()
-    }
 }
 
 /// T3 (cr-042): StratRun station — strategy declaration assembly (SynthesizeConfig -> Strat):
@@ -1779,11 +1964,11 @@ fn screen_product_of(record: &MatrixScreenRecord) -> ScreenProduct {
 fn mine_hash<T: serde::Serialize>(domain: &[u8], value: &T) -> Result<String, LabError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| LabError::Internal(format!("Mine identity encoding failed: {error}")))?;
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Hasher::new();
     hash.update(domain);
     hash.update((bytes.len() as u64).to_be_bytes());
     hash.update(bytes);
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize_hex())
 }
 
 pub fn mine_execution_instance_id(
@@ -4380,7 +4565,7 @@ pub fn materialize_dataset_columns_on_demand(
             .missing_dates_for_columns(&handle, &cols_to_sync, &expected_dates)
     };
     let started_unmaterialized = !has_version;
-    let mut workers = super::strat_lgbm_research::parallel::Workers::resolve(max_threads, true)?;
+    let mut workers = crate::parallel::Workers::resolve(max_threads, true)?;
     let retained_start = env.pool.retained_data_bytes();
     if let Some(cap) = cap {
         if retained_start > cap {
@@ -6960,7 +7145,6 @@ mod tests {
     use alfars_mine::MineScoreEvidence;
     use alfars_strat::legacy::factor_warehouse::{BuiltinMethod, SynthesisMethod};
     use serde_json::json;
-    use sha2::Digest;
 
     #[test]
     fn portfolio_base64url_rfc4648_no_padding_exact() {
@@ -7161,9 +7345,10 @@ mod tests {
         malformed.inputs = vec!["{\"request\":\"raw-json\"}".into()];
         assert!(matches!(
             portfolio_request_from_task(&malformed),
-            Err(LabError::Portfolio(
-                alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat { .. }
-            ))
+            Err(LabError::Portfolio {
+                kind: crate::LabPortfolioErrorKind::UnsupportedFormat,
+                ..
+            })
         ));
 
         let pyi = include_str!("../../../alfars/__init__.pyi");
@@ -8276,35 +8461,10 @@ mod tests {
     }
 
     #[test]
-    fn lane4_constraints_assembly_only() {
-        // cr-042 lab I-25: constraints enter only via assemble_constraints.
-        use alfars_book::ConstraintDeclId;
-        use alfars_book::legacy::optimizer::{
-            ConstraintDecl, ConstraintKind, GroupDecl, PortfolioBudget, assemble,
-        };
-        let decl = ConstraintDecl {
-            id: ConstraintDeclId::new(9),
-            name: "g".into(),
-            kind: ConstraintKind::Group,
-            target: 0.0,
-            tolerance: None,
-            version: "1".into(),
-            source: "risk".into(),
-            group: Some(GroupDecl {
-                members: vec![alfars_core::ids::InstrumentId::new(1)],
-                min_weight: None,
-                max_weight: Some(0.4),
-            }),
-        };
-        let budget = PortfolioBudget {
-            total: 1.0,
-            allocations: vec![],
-            leverage_limit: None,
-            turnover_limit: None,
-            version: "1".into(),
-        };
-        let cons = assemble(&[decl], &budget).unwrap();
-        assert_eq!(cons.group_constraints.len(), 1);
+    fn lane4_constraints_conflict_rejected() {
+        let mut inputs = book_inputs();
+        inputs[5] = r#"{"sources":[],"long_only":true,"market_neutral":true,"full_investment":true,"leverage_limit":null,"max_assets":null,"min_position":null,"max_position":null,"group_constraints":[],"factor_exposure_constraints":[],"turnover_limit":null,"cash_buffer":null,"maintenance_margin":null}"#.to_string();
+        assert!(run_book(&inputs).is_err());
     }
 
     #[test]
@@ -10191,7 +10351,7 @@ mod tests {
         };
         let mask_payload = serde_json::to_vec(&(&mask_days, &symbols, &mask_members))
             .expect("explicit participation payload");
-        let mask_fingerprint = format!("{:x}", sha2::Sha256::digest(&mask_payload));
+        let mask_fingerprint = crate::Sha256Hasher::digest_hex(&mask_payload);
         let refs = FactorDataRefs {
             direction: Some("long".into()),
             universe: None,
@@ -11295,10 +11455,7 @@ mod tests {
         previous_preimage.deterministic_fingerprint.clear();
         assert_eq!(
             record.computed_fingerprint().unwrap(),
-            format!(
-                "{:x}",
-                sha2::Sha256::digest(serde_json::to_vec(&previous_preimage).unwrap())
-            )
+            crate::Sha256Hasher::digest_hex(serde_json::to_vec(&previous_preimage).unwrap())
         );
         drop(previous_preimage);
         let reopened = FactorBacktestRecord::decode(&record.encode().unwrap()).unwrap();
@@ -11941,10 +12098,9 @@ mod tests {
             "changed peer cells with retained owner ids/fingerprint must reject"
         );
         let missing_peers = [PeerSimilarityInput {
-            release_id: alfars_contracts::domain_ids::expr::FactorReleaseId::parse(format!(
-                "{:x}",
-                sha2::Sha256::digest(b"missing-peer-release")
-            ))
+            release_id: alfars_contracts::domain_ids::expr::FactorReleaseId::parse(
+                crate::Sha256Hasher::digest_hex(b"missing-peer-release"),
+            )
             .expect("missing release id"),
             value: planned_peers[0].value.clone(),
         }];
@@ -13097,23 +13253,43 @@ mod tests {
             "FactorPrefilterEvidenceV1",
             "StrictFactorTestReportV1",
         ];
-        let versioned =
-            regex::Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*V[0-9]+\b").expect("source-name regex");
-        let versioned_declaration = regex::Regex::new(
-            r"\b(?:fn|struct|enum|type|const)\s+[A-Za-z_][A-Za-z0-9_]*_v[0-9]+\b",
-        )
-        .expect("source-declaration regex");
+        let has_version_suffix = |ident: &str, marker: char| -> bool {
+            let Some((_, suffix)) = ident.rsplit_once(marker) else {
+                return false;
+            };
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        };
         for source in sources {
-            for found in versioned.find_iter(source).map(|hit| hit.as_str()) {
-                assert!(
-                    grandfathered.contains(&found),
-                    "Phase-One source identifier retains a format suffix: {found}"
-                );
+            let bytes = source.as_bytes();
+            let mut i = 0usize;
+            let mut prev_kw = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let token = &source[start..i];
+                    if has_version_suffix(token, 'V') {
+                        assert!(
+                            grandfathered.contains(&token),
+                            "Phase-One source identifier retains a format suffix: {token}"
+                        );
+                    }
+                    if prev_kw && token.contains("_v") && has_version_suffix(token, 'v') {
+                        panic!(
+                            "Phase-One source declaration retains a lowercase version suffix: {token}"
+                        );
+                    }
+                    prev_kw = matches!(token, "fn" | "struct" | "enum" | "type" | "const");
+                } else {
+                    if !bytes[i].is_ascii_whitespace() {
+                        prev_kw = false;
+                    }
+                    i += 1;
+                }
             }
-            assert!(
-                !versioned_declaration.is_match(source),
-                "Phase-One source declaration retains a lowercase version suffix"
-            );
         }
     }
 

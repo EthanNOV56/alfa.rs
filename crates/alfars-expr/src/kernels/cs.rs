@@ -138,9 +138,13 @@ pub enum CsStandardizeMode {
         hi: f64,
         singleton_zero: bool,
     },
-    /// Van der Waerden / Blom Rank-Gauss: `alfars_finmath::norm_inv_scalar(p.clamp(1e-15, 1.0 - 1e-15))`
+    /// Hazen / midpoint Rank-Gauss: `alfars_finmath::norm_inv_scalar(p.clamp(1e-15, 1.0 - 1e-15))`
     /// where `p = (avg_rank_0based + 0.5) / m`. When `m == 1`: emits `0.0` if `singleton_zero`, else `f64::NAN`.
     RankGauss { singleton_zero: bool },
+    /// Van der Waerden / Weibull Rank-Gauss: `alfars_finmath::norm_inv_scalar(p.clamp(1e-12, 1.0 - 1e-12))`
+    /// where `p = avg_rank_1based / (m + 1) = 0.5 * (i + 1 + j) / (m + 1)`.
+    /// When `m == 1`: emits `0.0` if `singleton_zero`, else `f64::NAN`.
+    RankGaussVanDerWaerden { singleton_zero: bool },
 }
 
 /// Apply cross-sectional standardization in place to a full row slice (non-finite cells
@@ -212,8 +216,8 @@ pub fn standardize_row_in_place(
             }
         }
         CsStandardizeMode::Rank { singleton_zero, .. }
-        | CsStandardizeMode::RankGauss { singleton_zero } => {
-            let is_rank_gauss = matches!(mode, CsStandardizeMode::RankGauss { .. });
+        | CsStandardizeMode::RankGauss { singleton_zero }
+        | CsStandardizeMode::RankGaussVanDerWaerden { singleton_zero } => {
             let (rank_lo, rank_hi) = match mode {
                 CsStandardizeMode::Rank { lo, hi, .. } => (lo, hi),
                 _ => (0.0, 0.0),
@@ -257,13 +261,20 @@ pub fn standardize_row_in_place(
                 while j < m && order[j].0.to_bits() == order[i].0.to_bits() {
                     j += 1;
                 }
-                let val = if is_rank_gauss {
-                    let p = (0.5 * ((i + j) as f64)) / (m as f64);
-                    alfars_finmath::norm_inv_scalar(p.clamp(1e-15, 1.0 - 1e-15))
-                } else {
-                    let avg = 0.5 * ((i + j - 1) as f64);
-                    let frac = avg / ((m - 1) as f64);
-                    rank_lo + (rank_hi - rank_lo) * frac
+                let val = match mode {
+                    CsStandardizeMode::RankGauss { .. } => {
+                        let p = (0.5 * ((i + j) as f64)) / (m as f64);
+                        alfars_finmath::norm_inv_scalar(p.clamp(1e-15, 1.0 - 1e-15))
+                    }
+                    CsStandardizeMode::RankGaussVanDerWaerden { .. } => {
+                        let p = (0.5 * ((i + 1 + j) as f64)) / ((m + 1) as f64);
+                        alfars_finmath::norm_inv_scalar(p.clamp(1e-12, 1.0 - 1e-12))
+                    }
+                    _ => {
+                        let avg = 0.5 * ((i + j - 1) as f64);
+                        let frac = avg / ((m - 1) as f64);
+                        rank_lo + (rank_hi - rank_lo) * frac
+                    }
                 };
                 for &(_, idx) in &order[i..j] {
                     row[idx] = val;
@@ -2108,5 +2119,72 @@ mod tests {
                 Err(FactorError::Numerical { .. })
             ));
         }
+    }
+
+    #[test]
+    fn rank_gauss_van_der_waerden_0_ulp_parity_with_ml_bundle() {
+        // Exact 5-element symmetric case locked by `alfars-lab::ml_bundle`:
+        // p_k = k / (m + 1) = {1/6, 2/6, 3/6, 4/6, 5/6}.
+        let mut row = [1.0, 2.0, 3.0, 4.0, 5.0];
+        standardize_row_in_place(
+            &mut row,
+            CsStandardizeMode::RankGaussVanDerWaerden {
+                singleton_zero: true,
+            },
+            None,
+        );
+        for (idx, expected_p) in [1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = alfars_finmath::norm_inv_scalar(expected_p);
+            assert_eq!(row[idx].to_bits(), expected.to_bits());
+        }
+
+        // Ties, -0.0 canonicalization, and non-finite exclusion:
+        // finite values sorted: [-0.0 == 0.0, 0.0, 5.0] => m = 3
+        // tie group i=0, j=2 => avg_rank_1based = 0.5 * (0 + 1 + 2) = 1.5 => p = 1.5 / 4.0 = 0.375
+        // single i=2, j=3 => avg_rank_1based = 0.5 * (2 + 1 + 3) = 3.0 => p = 3.0 / 4.0 = 0.75
+        let mut tied = [-0.0, f64::NAN, 5.0, 0.0, f64::INFINITY];
+        standardize_row_in_place(
+            &mut tied,
+            CsStandardizeMode::RankGaussVanDerWaerden {
+                singleton_zero: true,
+            },
+            None,
+        );
+        assert_eq!(
+            tied[0].to_bits(),
+            alfars_finmath::norm_inv_scalar(0.375).to_bits()
+        );
+        assert_eq!(tied[0].to_bits(), tied[3].to_bits());
+        assert_eq!(
+            tied[2].to_bits(),
+            alfars_finmath::norm_inv_scalar(0.75).to_bits()
+        );
+        assert!(tied[1].is_nan());
+        assert!(tied[4].is_nan());
+
+        // Singleton behavior for both singleton_zero flags.
+        let mut s_zero = [42.0, f64::NAN];
+        standardize_row_in_place(
+            &mut s_zero,
+            CsStandardizeMode::RankGaussVanDerWaerden {
+                singleton_zero: true,
+            },
+            None,
+        );
+        assert_eq!(s_zero[0].to_bits(), 0.0_f64.to_bits());
+        assert!(s_zero[1].is_nan());
+
+        let mut s_nan = [42.0];
+        standardize_row_in_place(
+            &mut s_nan,
+            CsStandardizeMode::RankGaussVanDerWaerden {
+                singleton_zero: false,
+            },
+            None,
+        );
+        assert!(s_nan[0].is_nan());
     }
 }

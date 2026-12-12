@@ -5,7 +5,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
 
 mod account_backtest;
-mod config;
 mod daily_styles;
 pub mod dataspec;
 #[cfg(test)]
@@ -33,6 +32,7 @@ mod ops;
 mod opt_run;
 pub mod package;
 pub mod paper;
+pub(crate) mod parallel;
 pub mod pipeline;
 pub mod pipeline_runner;
 mod portfolio_run;
@@ -55,8 +55,6 @@ pub mod research_opt;
 mod research_stage_cache;
 mod research_termination;
 pub mod scheduler;
-#[cfg(test)]
-mod security_code_history_real;
 mod strat_catalog;
 mod strat_catalog_source;
 mod strat_feature_columns;
@@ -93,7 +91,6 @@ pub use pseudo_prod_intraday::{
     IntradayMatchIndex, IntradayMatchMode, IntradayReplayConfig, IntradayReplayResult,
     IntradayStepOptions, execute_intraday_rebalance_step,
     execute_intraday_rebalance_step_with_options, load_intraday_match_index, merge_attribution,
-    run_intraday_replay,
 };
 pub use reports::{ContractMultiplierSpec, resolve_contract_multipliers};
 
@@ -129,6 +126,38 @@ pub use portfolio_run::portfolio_price_projection;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// Crate-internal streaming SHA-256 wrapper delegating strictly to L0a `Sha256Sink`
+/// (ADR-020 Stage 1a: eliminates raw `sha2` dependency from `alfars-lab`).
+pub(crate) struct Sha256Hasher(alfars_core::codec::canonical_json::Sha256Sink);
+
+impl Sha256Hasher {
+    pub(crate) fn new() -> Self {
+        Self(alfars_core::codec::canonical_json::Sha256Sink::new())
+    }
+
+    pub(crate) fn update(&mut self, bytes: impl AsRef<[u8]>) {
+        let _ = std::io::Write::write_all(&mut self.0, bytes.as_ref());
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        self.0.finish().1
+    }
+
+    pub(crate) fn finalize_hex(self) -> String {
+        alfars_core::ids::Sha256Hex::<()>::from_bytes(self.finalize()).into_inner()
+    }
+
+    pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update(bytes);
+        h.finalize()
+    }
+
+    pub(crate) fn digest_hex(bytes: impl AsRef<[u8]>) -> String {
+        alfars_core::ids::Sha256Hex::<()>::from_bytes(Self::digest(bytes)).into_inner()
+    }
+}
+
 use alfars_audit::exchange::{ExchangeAuditEntry, ExchangeKind};
 use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
 use alfars_contracts::domain_ids::audit::ArchiveId;
@@ -152,8 +181,7 @@ use alfars_persistence::{
 };
 
 pub use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
-pub use config::{ScreenConfig, SynthesizeConfig};
-pub use error::LabError;
+pub use error::{LabError, LabPortfolioErrorKind, ResearchBundleError};
 pub use factor_research::load_factor_warehouse_config;
 pub use factor_research::{
     CandidateDisposition, FactorBatchAllocationBudget, FactorBatchAllocationStage,
@@ -172,26 +200,22 @@ pub use local_mine::{
     MineWorkflowPreflight, MineWorkflowRequest, MineWorkflowStage, MineWorkflowStatus,
     directed_definition, expand_directed_definitions, insert_directed_definition,
 };
-pub use ops::{
-    AlertRecord, AlertSeverity, AlertStatus, DependencyDecl, DependencyKind, ErrorDisposition,
-    IncidentProtocol, OncallShift, PerformanceBudget, RunbookId, StructuredLogDecl, TelemetryEvent,
-    TelemetryKind, WatchdogReport,
-};
+pub use ops::{ErrorDisposition, IncidentProtocol, TelemetryEvent, TelemetryKind, WatchdogReport};
 pub use package::{ArtifactMeta, FactorPackageRelease, PackagedAdmissionEvidence, ResearchPackage};
 pub use paper::{PaperReport, PaperSession, PlanId};
 pub use release::{
     DeploymentRecord, ReleasePlan, ReleaseStep, ReleaseStepKind, RollbackPlan, StepStatus,
 };
-pub use research::{CancelPolicy, CascadeControl, PreemptionPolicy, ResearchBatch};
+pub use research::{CancelPolicy, PreemptionPolicy, ResearchBatch};
 pub use research_bundle::{
     RESEARCH_BUNDLE_FORMAT, RESEARCH_BUNDLE_FORMAT_VERSION, RESEARCH_BUNDLE_ID_PREFIX,
     RESEARCH_BUNDLE_MEDIA_TYPE, ResearchBundleArchitecture, ResearchBundleCodeHash,
     ResearchBundleCodeHashRole, ResearchBundleComposition, ResearchBundleEdge,
     ResearchBundleEdgeRole, ResearchBundleEdgeTarget, ResearchBundleEndianness,
-    ResearchBundleError, ResearchBundleExecutionTarget, ResearchBundleImportReceipt,
-    ResearchBundleLimits, ResearchBundleManifest, ResearchBundleOperatingSystem,
-    ResearchBundleOwnerCodec, ResearchBundleOwnerDescriptor, ResearchBundleOwnerKind,
-    ResearchBundleProducer, ResearchBundleRoot, ResearchBundleRootRecord,
+    ResearchBundleExecutionTarget, ResearchBundleImportReceipt, ResearchBundleLimits,
+    ResearchBundleManifest, ResearchBundleOperatingSystem, ResearchBundleOwnerCodec,
+    ResearchBundleOwnerDescriptor, ResearchBundleOwnerKind, ResearchBundleProducer,
+    ResearchBundleRoot, ResearchBundleRootRecord,
 };
 #[cfg(test)]
 pub use scheduler::retained_mine_performance_fixture;
@@ -2330,11 +2354,10 @@ impl AlfarsLab {
                             .iter()
                             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
                     {
-                        return Err(LabError::Portfolio(
-                            alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat {
-                                found: "invalid PortfolioRunId artifact".into(),
-                            },
-                        ));
+                        return Err(LabError::Portfolio {
+                            kind: LabPortfolioErrorKind::UnsupportedFormat,
+                            detail: "invalid PortfolioRunId artifact".into(),
+                        });
                     }
                     let id = alfars_portfolio::legacy::t4::PortfolioRunId::from_digest(
                         value.to_string(),
@@ -2640,11 +2663,10 @@ impl AlfarsLab {
                     .iter()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
             {
-                return Err(LabError::Portfolio(
-                    alfars_portfolio::legacy::t4::T4PortfolioError::UnsupportedFormat {
-                        found: "invalid PortfolioRunId artifact".into(),
-                    },
-                ));
+                return Err(LabError::Portfolio {
+                    kind: LabPortfolioErrorKind::UnsupportedFormat,
+                    detail: "invalid PortfolioRunId artifact".into(),
+                });
             }
             let id = alfars_portfolio::legacy::t4::PortfolioRunId::from_digest(value.to_string());
             return self.get_portfolio(&id).map(Report::Portfolio).map(Some);
@@ -3143,6 +3165,7 @@ impl AlfarsLab {
     }
 
     fn publish_validated_package(&mut self, pkg: ResearchPackage) -> Result<String, LabError> {
+        const EXCHANGE_STAGING_PREFIX: &str = "lab.exchange.staging.";
         let persistence = self
             .memory_persistence("package exchange publication")?
             .clone();
@@ -3157,16 +3180,23 @@ impl AlfarsLab {
                 "staging version not monotonic (I-32)".into(),
             ));
         }
+        if pkg.version.as_str() <= "0" {
+            return Err(LabError::Internal(
+                "staging write failed: checkpoint key is invalid".into(),
+            ));
+        }
         versions.push(pkg.version.clone());
         let json = serde_json::to_vec(&pkg)
             .map_err(|e| LabError::Internal(format!("package serialize: {e}")))?;
-        alfars_persistence::legacy::lab_compat::exchange::publish_staging(
-            &persistence,
-            &pkg.package_id,
-            &pkg.version,
-            &json,
-        )
-        .map_err(|e| LabError::Internal(format!("staging write failed: {e}")))?;
+        CheckpointStore::new(&persistence)
+            .save(
+                &Checkpoint::new(format!(
+                    "{EXCHANGE_STAGING_PREFIX}{}.{}",
+                    pkg.package_id, pkg.version
+                )),
+                &json,
+            )
+            .map_err(|e| LabError::Internal(format!("staging write failed: {e}")))?;
         ExchangeAuditEntry {
             kind: ExchangeKind::Publish,
             artifact_ref: format!("{}.{}", pkg.package_id, pkg.version),
@@ -3230,15 +3260,16 @@ impl AlfarsLab {
     ) -> Result<DeploymentRecord, LabError> {
         self.ensure_open()?;
         self.ensure_role("refresh")?;
+        const EXCHANGE_STAGING_PREFIX: &str = "lab.exchange.staging.";
+        const EXCHANGE_PRODUCTION_PREFIX: &str = "lab.exchange.production.";
         let persistence = self.memory_persistence("production deployment")?.clone();
         // I-32 idempotency: already deployed (release_id, version) -> return
         // the existing record, zero repeated actions.
-        if alfars_persistence::legacy::lab_compat::exchange::load_production(
-            &persistence,
-            package_id,
-            version,
-        )
-        .is_ok()
+        if CheckpointStore::new(&persistence)
+            .load(&Checkpoint::new(format!(
+                "{EXCHANGE_PRODUCTION_PREFIX}{package_id}.{version}"
+            )))
+            .is_ok()
         {
             return self.load_release(package_id).or_else(|_| {
                 Ok(DeploymentRecord {
@@ -3261,17 +3292,16 @@ impl AlfarsLab {
         // local copy (lab.package.imported.<id>), then deploys: fall back to
         // the imported copy when staging is unreadable (cr-047 e2e transfer
         // chain).
-        let payload = alfars_persistence::legacy::lab_compat::exchange::load_staging(
-            &persistence,
-            package_id,
-            version,
-        )
-        .or_else(|_| {
-            self.checkpoint_store().load(&Checkpoint::new(format!(
-                "lab.package.imported.{package_id}"
+        let payload = CheckpointStore::new(&persistence)
+            .load(&Checkpoint::new(format!(
+                "{EXCHANGE_STAGING_PREFIX}{package_id}.{version}"
             )))
-        })
-        .map_err(|_| LabError::TaskNotFound)?;
+            .or_else(|_| {
+                self.checkpoint_store().load(&Checkpoint::new(format!(
+                    "lab.package.imported.{package_id}"
+                )))
+            })
+            .map_err(|_| LabError::TaskNotFound)?;
         let pkg: ResearchPackage = serde_json::from_slice(&payload)
             .map_err(|e| LabError::Internal(format!("staging package invalid: {e}")))?;
         package::validate_package(&pkg)?;
@@ -3284,13 +3314,14 @@ impl AlfarsLab {
                 pkg.reference_data_version
             )));
         }
-        alfars_persistence::legacy::lab_compat::exchange::deploy_to_production(
-            &persistence,
-            package_id,
-            version,
-            &payload,
-        )
-        .map_err(|e| LabError::Internal(format!("production write failed: {e}")))?;
+        CheckpointStore::new(&persistence)
+            .save(
+                &Checkpoint::new(format!(
+                    "{EXCHANGE_PRODUCTION_PREFIX}{package_id}.{version}"
+                )),
+                &payload,
+            )
+            .map_err(|e| LabError::Internal(format!("production write failed: {e}")))?;
         ExchangeAuditEntry {
             kind: ExchangeKind::Pull,
             artifact_ref: format!("{package_id}.{version}"),
@@ -3371,14 +3402,12 @@ impl AlfarsLab {
     pub fn watchdog(&self) -> WatchdogReport {
         let at = self.clock.now();
         let persistence_ok = self
-            .memory_persistence("watchdog event-log probe")
+            .memory_persistence("watchdog persistence probe")
             .is_ok_and(|persistence| {
-                alfars_persistence::legacy::lab_compat::event_log::EventLogStore::new(persistence)
-                    .read(
-                        &alfars_persistence::legacy::lab_compat::event_log::Offset::new(0),
-                        1,
-                    )
-                    .is_ok()
+                matches!(
+                    CheckpointStore::new(persistence).load(&Checkpoint::new("lab.watchdog.probe")),
+                    Ok(_) | Err(PersistenceError::NotFound)
+                )
             });
         let clock_ok = at.0 > 0;
         let checks = ops::watchdog_checks(
@@ -3824,11 +3853,6 @@ impl AlfarsLab {
             },
         );
         Ok(())
-    }
-
-    /// Return the Expr DSL predicate for a dynamic field universe if defined.
-    pub fn field_universe_expr(&self, name: &str) -> Option<&str> {
-        self.field_universes.get(name).map(|d| d.expr.as_str())
     }
 
     /// Return the full `DynamicUniverseDef` for a dynamic universe if defined.

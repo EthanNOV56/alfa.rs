@@ -19,8 +19,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::Sha256Hasher as Sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
@@ -283,7 +283,7 @@ pub fn write_cached_factor(
     let mut hasher = Sha256::new();
     hasher.update(&header_compressed);
     hasher.update(&compressed);
-    let digest: [u8; 32] = hasher.finalize().into();
+    let digest: [u8; 32] = hasher.finalize();
 
     let total_len = AFAC_HEADER_BYTES
         .checked_add(header_compressed.len())
@@ -430,7 +430,7 @@ pub fn read_cached_factor(
     let mut hasher = Sha256::new();
     hasher.update(&header_compressed);
     hasher.update(&compressed);
-    let actual_digest: [u8; 32] = hasher.finalize().into();
+    let actual_digest: [u8; 32] = hasher.finalize();
     if actual_digest.as_slice() != stored_digest {
         return Err(LabError::Internal(format!(
             "factor cache SHA-256 integrity mismatch (corrupt or tampered file): {}",
@@ -523,7 +523,7 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], LabError> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 fn hash_file_list_content(

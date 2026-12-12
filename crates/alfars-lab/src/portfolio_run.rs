@@ -4,8 +4,8 @@ use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
 
-use super::{AlfarsLab, GateKind, GateRequest, GateVerdict, LabError, PlanId};
-use alfars_core::time::{ResearchCtx, ResearchCutoff, Timestamp, VisibilityCtx};
+use super::{AlfarsLab, LabError, LabPortfolioErrorKind};
+use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
 use alfars_data::legacy::execution::LegacyExecutionEnvExt;
 use alfars_data::legacy::execution::portfolio_pricing::PortfolioSizingPriceProjection;
 use alfars_executor::legacy::serial_matrix::ExecutionBenchmark;
@@ -20,6 +20,60 @@ use alfars_portfolio::legacy::t4::{
     ResolvedPortfolioBook, T4PortfolioError as PortfolioError, build_portfolio_target,
     project_long_only_weights,
 };
+
+impl From<PortfolioError> for LabError {
+    fn from(error: PortfolioError) -> Self {
+        match error {
+            PortfolioError::ConservationViolated { detail }
+            | PortfolioError::BudgetMismatch { detail }
+            | PortfolioError::InvalidRequest { detail }
+            | PortfolioError::SourceMismatch { detail } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::InvalidRequest,
+                detail,
+            },
+            PortfolioError::AlignmentInvalid { book, reason } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::InvalidRequest,
+                detail: format!("{book}: {reason}"),
+            },
+            PortfolioError::MergeConflict { instrument } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::InvalidRequest,
+                detail: format!("merge conflict for {instrument:?}"),
+            },
+            PortfolioError::PriceUnavailable { reason } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::InvalidRequest,
+                detail: reason,
+            },
+            PortfolioError::SemanticsUndefined { instrument } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::InvalidRequest,
+                detail: format!("undefined semantics for {instrument:?}"),
+            },
+            PortfolioError::UnsupportedFormat { found } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::UnsupportedFormat,
+                detail: found,
+            },
+            PortfolioError::MissingOwner { id } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::MissingOwner,
+                detail: id,
+            },
+            PortfolioError::UnsupportedCapability { detail } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::UnsupportedCapability,
+                detail,
+            },
+            PortfolioError::ResourceLimit { detail } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::ResourceLimit,
+                detail,
+            },
+            PortfolioError::OwnerConflict { detail } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::OwnerConflict,
+                detail,
+            },
+            PortfolioError::Internal { reason } => Self::Portfolio {
+                kind: LabPortfolioErrorKind::Internal,
+                detail: reason,
+            },
+        }
+    }
+}
 
 const OWNER_VERSION: u16 = 1;
 const REQUEST_CODEC: &str = "alfars-portfolio-request-v1";
@@ -61,10 +115,10 @@ pub fn portfolio_price_projection(
                     PortfolioSizingPriceProjection::historical_replay_volume_weighted_window(
                         start.0, end.0,
                     )
-                    .map_err(LabError::Portfolio)
+                    .map_err(LabError::from)
                 }
                 ExecutionBenchmark::Twap { .. } => {
-                    Err(LabError::Portfolio(PortfolioError::UnsupportedCapability {
+                    Err(LabError::from(PortfolioError::UnsupportedCapability {
                         detail: "HistoricalReplayBenchmarkV1 + Twap requires a governed realized-price sampling rule"
                             .into(),
                     }))
@@ -153,7 +207,7 @@ fn put_portfolio_owner<T: Serialize>(
     };
     let encoded_len = portfolio_owner_encoded_len(format, value)?;
     if encoded_len > maximum_bytes {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: format!(
                 "Portfolio owner requires {encoded_len} bytes, artifact cap is {maximum_bytes}"
             ),
@@ -161,7 +215,7 @@ fn put_portfolio_owner<T: Serialize>(
     }
     let mut encoded = Vec::new();
     encoded.try_reserve_exact(encoded_len).map_err(|_| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: format!("unable to reserve {encoded_len} Portfolio owner bytes"),
         })
     })?;
@@ -194,7 +248,7 @@ fn verify_portfolio_owner_exact<T: Serialize>(
     };
     let encoded_len = portfolio_owner_encoded_len(format, value)?;
     if encoded_len > maximum_encoded_bytes {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: format!(
                 "Portfolio owner requires {encoded_len} bytes, artifact cap is {maximum_encoded_bytes}"
             ),
@@ -205,13 +259,13 @@ fn verify_portfolio_owner_exact<T: Serialize>(
         &[retained_bytes, encoded_len],
     )?;
     if exact_peak > maximum_task_bytes {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio exact-checkpoint verification exceeds the task cap".into(),
         }));
     }
     let mut encoded = Vec::new();
     encoded.try_reserve_exact(encoded_len).map_err(|_| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: format!("unable to reserve {encoded_len} Portfolio verification bytes"),
         })
     })?;
@@ -228,7 +282,7 @@ fn verify_portfolio_owner_exact<T: Serialize>(
         .verify_exact(&checkpoint, &encoded)
         .map_err(|error| match error {
             PersistenceError::NotFound => {
-                LabError::Portfolio(PortfolioError::MissingOwner { id: checkpoint.0 })
+                LabError::from(PortfolioError::MissingOwner { id: checkpoint.0 })
             }
             other => portfolio_checkpoint_error(other),
         })?;
@@ -246,7 +300,7 @@ fn load_portfolio_owner<T: serde::de::DeserializeOwned + Serialize>(
     let remaining = maximum_task_bytes
         .checked_sub(retained_bytes)
         .ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::ResourceLimit {
+            LabError::from(PortfolioError::ResourceLimit {
                 detail: "Portfolio retained owners already exceed the task cap".into(),
             })
         })?;
@@ -258,7 +312,7 @@ fn load_portfolio_owner<T: serde::de::DeserializeOwned + Serialize>(
         )
         .map_err(|error| match error {
             PersistenceError::NotFound => {
-                LabError::Portfolio(PortfolioError::MissingOwner { id: key.clone() })
+                LabError::from(PortfolioError::MissingOwner { id: key.clone() })
             }
             other => portfolio_checkpoint_error(other),
         })?;
@@ -276,7 +330,7 @@ fn decode_portfolio_owner_bytes<T: serde::de::DeserializeOwned + Serialize>(
         .checked_mul(16)
         .and_then(|value| value.checked_add(std::mem::size_of::<T>()))
         .ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::ResourceLimit {
+            LabError::from(PortfolioError::ResourceLimit {
                 detail: "Portfolio decoded-owner upper bound overflow".into(),
             })
         })?;
@@ -285,30 +339,30 @@ fn decode_portfolio_owner_bytes<T: serde::de::DeserializeOwned + Serialize>(
         &[retained_bytes, bytes.len(), decoded_upper_bound],
     )?;
     if predecode_peak > maximum_task_bytes {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio pre-decode peak exceeds the task cap".into(),
         }));
     }
     let envelope: PortfolioOwnerEnvelope<T> = serde_json::from_slice(&bytes).map_err(|error| {
         let detail = error.to_string();
         if detail.contains("resource limit:") {
-            LabError::Portfolio(PortfolioError::ResourceLimit {
+            LabError::from(PortfolioError::ResourceLimit {
                 detail: format!("Portfolio owner decode failed: {detail}"),
             })
         } else {
-            LabError::Portfolio(PortfolioError::UnsupportedFormat {
+            LabError::from(PortfolioError::UnsupportedFormat {
                 found: "non-JSON-or-legacy Portfolio owner".into(),
             })
         }
     })?;
     if envelope.format != expected_format || envelope.version != OWNER_VERSION {
-        return Err(LabError::Portfolio(PortfolioError::UnsupportedFormat {
+        return Err(LabError::from(PortfolioError::UnsupportedFormat {
             found: format!("{}@{}", envelope.format, envelope.version),
         }));
     }
     let decoded_bytes = portfolio_live_bytes("Portfolio decoded owner", &envelope.payload)?;
     if decoded_bytes > decoded_upper_bound {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio decoded owner exceeds its preflight bound".into(),
         }));
     }
@@ -351,18 +405,16 @@ fn load_portfolio_run_owner(
         })
         .map_err(|error| match error {
             PersistenceError::NotFound => {
-                LabError::Portfolio(PortfolioError::MissingOwner { id: key.clone() })
+                LabError::from(PortfolioError::MissingOwner { id: key.clone() })
             }
-            PersistenceError::Integrity(_) => {
-                LabError::Portfolio(PortfolioError::UnsupportedFormat {
-                    found: "malformed Portfolio run bootstrap".into(),
-                })
-            }
+            PersistenceError::Integrity(_) => LabError::from(PortfolioError::UnsupportedFormat {
+                found: "malformed Portfolio run bootstrap".into(),
+            }),
             other => portfolio_checkpoint_error(other),
         })?;
     let bootstrap: PortfolioRunBootstrapEnvelope<'_> =
         serde_json::from_slice(&bytes).map_err(|_| {
-            LabError::Portfolio(PortfolioError::UnsupportedFormat {
+            LabError::from(PortfolioError::UnsupportedFormat {
                 found: "non-JSON-or-legacy Portfolio run".into(),
             })
         })?;
@@ -373,10 +425,10 @@ fn load_portfolio_run_owner(
 fn portfolio_checkpoint_error(error: PersistenceError) -> LabError {
     AlfarsLab::map_persistence_error(error, |error| match error {
         PersistenceError::Conflict(detail) | PersistenceError::Collision(detail) => {
-            LabError::Portfolio(PortfolioError::OwnerConflict { detail })
+            LabError::from(PortfolioError::OwnerConflict { detail })
         }
         PersistenceError::LimitExceeded(detail) => {
-            LabError::Portfolio(PortfolioError::ResourceLimit { detail })
+            LabError::from(PortfolioError::ResourceLimit { detail })
         }
         other => LabError::Internal(format!("Portfolio checkpoint operation failed: {other}")),
     })
@@ -384,7 +436,19 @@ fn portfolio_checkpoint_error(error: PersistenceError) -> LabError {
 
 fn portfolio_error_from_lab(error: LabError) -> PortfolioError {
     match error {
-        LabError::Portfolio(error) => error,
+        LabError::Portfolio { kind, detail } => match kind {
+            LabPortfolioErrorKind::InvalidRequest => PortfolioError::InvalidRequest { detail },
+            LabPortfolioErrorKind::UnsupportedFormat => {
+                PortfolioError::UnsupportedFormat { found: detail }
+            }
+            LabPortfolioErrorKind::MissingOwner => PortfolioError::MissingOwner { id: detail },
+            LabPortfolioErrorKind::UnsupportedCapability => {
+                PortfolioError::UnsupportedCapability { detail }
+            }
+            LabPortfolioErrorKind::ResourceLimit => PortfolioError::ResourceLimit { detail },
+            LabPortfolioErrorKind::OwnerConflict => PortfolioError::OwnerConflict { detail },
+            LabPortfolioErrorKind::Internal => PortfolioError::Internal { reason: detail },
+        },
         LabError::ResourceLimit { detail } => PortfolioError::ResourceLimit { detail },
         LabError::UnsupportedFormat { found } => PortfolioError::UnsupportedFormat { found },
         other => PortfolioError::Internal {
@@ -472,7 +536,7 @@ pub struct ReopenedPortfolioPreparation {
 
 fn portfolio_live_bytes<T: Serialize>(label: &str, value: &T) -> Result<usize, LabError> {
     alfars_core::codec::canonical_json::canonical_json_exact_len(value).map_err(|error| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: format!("{label} live-byte accounting failed: {error}"),
         })
     })
@@ -481,7 +545,7 @@ fn portfolio_live_bytes<T: Serialize>(label: &str, value: &T) -> Result<usize, L
 fn portfolio_checked_add(label: &str, values: &[usize]) -> Result<usize, LabError> {
     values.iter().try_fold(0usize, |sum, value| {
         sum.checked_add(*value).ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::ResourceLimit {
+            LabError::from(PortfolioError::ResourceLimit {
                 detail: format!("{label} resource arithmetic overflow"),
             })
         })
@@ -495,7 +559,7 @@ fn portfolio_bounded_add(
 ) -> Result<usize, LabError> {
     let total = portfolio_checked_add(label, values)?;
     if total > task_cap {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: format!("{label} exceeds the task cap"),
         }));
     }
@@ -504,7 +568,7 @@ fn portfolio_bounded_add(
 
 fn portfolio_checked_product(label: &str, left: usize, right: usize) -> Result<usize, LabError> {
     left.checked_mul(right).ok_or_else(|| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: format!("{label} resource arithmetic overflow"),
         })
     })
@@ -521,7 +585,7 @@ fn retain_portfolio_owner<T: Serialize>(
         &[*retained_bytes, portfolio_live_bytes(label, value)?],
     )?;
     if *retained_bytes > task_cap {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: format!("{label} makes retained Portfolio owners exceed the task cap"),
         }));
     }
@@ -532,37 +596,28 @@ fn portfolio_preparation_record(
     request: &PortfolioRunRequest,
     resolved: &ResolvedPortfolioPreparationInputs,
 ) -> Result<PortfolioPreparationRecord, LabError> {
-    request.validate().map_err(LabError::Portfolio)?;
-    resolved
-        .target
-        .validate_owner()
-        .map_err(LabError::Portfolio)?;
+    request.validate().map_err(LabError::from)?;
+    resolved.target.validate_owner().map_err(LabError::from)?;
     resolved
         .market
         .snapshot
         .validate_owner()
-        .map_err(LabError::Portfolio)?;
-    resolved
-        .price
-        .validate_owner()
-        .map_err(LabError::Portfolio)?;
-    resolved
-        .rules
-        .validate_owner()
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
+    resolved.price.validate_owner().map_err(LabError::from)?;
+    resolved.rules.validate_owner().map_err(LabError::from)?;
 
     let request_fingerprint = request
         .deterministic_fingerprint()
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
     let input_binding_fingerprints = resolved
         .target
         .input_binding_fingerprints()
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
     let mut unique_strat_runs = Vec::<&str>::new();
     unique_strat_runs
         .try_reserve_exact(resolved.target.input_binding_count())
         .map_err(|_| {
-            LabError::Portfolio(PortfolioError::ResourceLimit {
+            LabError::from(PortfolioError::ResourceLimit {
                 detail: "unable to reserve Portfolio Strat dependency roster".into(),
             })
         })?;
@@ -581,7 +636,7 @@ fn portfolio_preparation_record(
         ],
     )?;
     if dependency_edges > request.max_dependency_edges() {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio dependency-edge count exceeds the request cap".into(),
         }));
     }
@@ -592,7 +647,7 @@ fn portfolio_preparation_record(
         resolved.target.instruments().len(),
     )?;
     if release_schedule_cells > request.max_release_schedule_cells() {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio release schedule exceeds the request cap".into(),
         }));
     }
@@ -651,7 +706,7 @@ fn portfolio_preparation_record(
     {
         if reopened_peak < retained_data_owner_bytes || reopened_peak < minimum_replay_capture_peak
         {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio capture peak is smaller than its validated carriers"
                     .into(),
             }));
@@ -665,7 +720,7 @@ fn portfolio_preparation_record(
             || price_build_peak == 0
             || rule_build_peak == 0
         {
-            return Err(LabError::Portfolio(PortfolioError::Internal {
+            return Err(LabError::from(PortfolioError::Internal {
                 reason: "Portfolio capture phase accounting is incomplete".into(),
             }));
         }
@@ -753,8 +808,7 @@ fn portfolio_preparation_record(
 
     let mut inputs = base_inputs;
     for _ in 0..4 {
-        let resource_plan =
-            PortfolioResourcePlan::from_inputs(inputs).map_err(LabError::Portfolio)?;
+        let resource_plan = PortfolioResourcePlan::from_inputs(inputs).map_err(LabError::from)?;
         let preparation = PortfolioPreparationRecord::new(
             request_fingerprint.clone(),
             resolved.target.id().clone(),
@@ -772,7 +826,7 @@ fn portfolio_preparation_record(
             resource_plan,
             input_binding_fingerprints.clone(),
         )
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
         let encoded = portfolio_owner_encoded_len(PREPARATION_CODEC, &preparation)?;
         let decoded = portfolio_live_bytes("Portfolio preparation", &preparation)?;
         if encoded <= inputs.largest_encoded_checkpoint_bytes
@@ -802,7 +856,7 @@ fn portfolio_preparation_record(
 fn portfolio_owned_string(value: &str, label: &str) -> Result<String, LabError> {
     let mut owned = String::new();
     owned.try_reserve_exact(value.len()).map_err(|_| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: format!("unable to reserve Portfolio {label}"),
         })
     })?;
@@ -819,7 +873,7 @@ fn push_portfolio_dependency_edge(
     to_fingerprint: &str,
 ) -> Result<(), LabError> {
     let ordinal = u32::try_from(edges.len()).map_err(|_| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio dependency-edge ordinal exceeds u32".into(),
         })
     })?;
@@ -832,7 +886,7 @@ fn push_portfolio_dependency_edge(
             portfolio_owned_string(to_id, "edge target id")?,
             portfolio_owned_string(to_fingerprint, "edge target fingerprint")?,
         )
-        .map_err(LabError::Portfolio)?,
+        .map_err(LabError::from)?,
     );
     Ok(())
 }
@@ -849,23 +903,23 @@ fn exact_portfolio_dependency_edges(
         &resolved.target,
         execution,
     )
-    .map_err(LabError::Portfolio)?;
+    .map_err(LabError::from)?;
     let expected_edges = preparation.resource_plan().dependency_edges();
     if expected_edges > request.max_dependency_edges() {
-        return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+        return Err(LabError::from(PortfolioError::ResourceLimit {
             detail: "Portfolio dependency-edge roster exceeds the request cap".into(),
         }));
     }
     let mut edges = Vec::new();
     edges.try_reserve_exact(expected_edges).map_err(|_| {
-        LabError::Portfolio(PortfolioError::ResourceLimit {
+        LabError::from(PortfolioError::ResourceLimit {
             detail: "unable to reserve exact Portfolio dependency-edge roster".into(),
         })
     })?;
 
     let request_fingerprint = request
         .deterministic_fingerprint()
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
     push_portfolio_dependency_edge(
         &mut edges,
         &semantic_commitment,
@@ -951,7 +1005,7 @@ fn exact_portfolio_dependency_edges(
         execution.deterministic_fingerprint(),
     )?;
     if edges.len() != expected_edges {
-        return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+        return Err(LabError::from(PortfolioError::OwnerConflict {
             detail: "Portfolio dependency-edge roster differs from its resource plan".into(),
         }));
     }
@@ -963,10 +1017,10 @@ impl AlfarsLab {
         &mut self,
         request: PortfolioRunRequest,
     ) -> Result<PreparedPortfolioRun, LabError> {
-        request.validate().map_err(LabError::Portfolio)?;
+        request.validate().map_err(LabError::from)?;
         let request_fingerprint = request
             .deterministic_fingerprint()
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
         let resolved = self.resolve_portfolio_preparation_inputs(&request)?;
         let preparation = portfolio_preparation_record(&request, &resolved)?;
         let artifact_cap = request.max_artifact_bytes();
@@ -1024,7 +1078,7 @@ impl AlfarsLab {
         prepared: PreparedPortfolioRun,
     ) -> Result<PortfolioRunRecord, LabError> {
         let id = {
-            let preparation = prepared.into_preparation().map_err(LabError::Portfolio)?;
+            let preparation = prepared.into_preparation().map_err(LabError::from)?;
             let task_cap = preparation.resource_plan().max_task_allocation_bytes();
             let owner_cap = preparation
                 .resource_plan()
@@ -1052,7 +1106,7 @@ impl AlfarsLab {
                 &reopened.resolved.rules,
                 |expected| load_portfolio_market_chunk(self, expected, artifact_cap, task_cap, 0),
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
             put_portfolio_owner(
                 self,
                 format!("lab.portfolio.execution.{}", execution.id().as_str()),
@@ -1074,7 +1128,7 @@ impl AlfarsLab {
                 execution,
                 dependency_edges,
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
             let id = root.id().clone();
             let completion_peak_bytes = portfolio_live_bytes(
                 "Portfolio completion root peak",
@@ -1089,7 +1143,7 @@ impl AlfarsLab {
                 ),
             )?;
             if completion_peak_bytes > task_cap {
-                return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+                return Err(LabError::from(PortfolioError::ResourceLimit {
                     detail: "Portfolio completion root peak exceeds the task cap".into(),
                 }));
             }
@@ -1107,11 +1161,9 @@ impl AlfarsLab {
 
     pub fn get_portfolio(&self, id: &PortfolioRunId) -> Result<PortfolioRunRecord, LabError> {
         let committed_root = load_portfolio_run_owner(self, id, 0)?;
-        committed_root
-            .validate_owner()
-            .map_err(LabError::Portfolio)?;
+        committed_root.validate_owner().map_err(LabError::from)?;
         if committed_root.id() != id {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "Portfolio run key/id mismatch".into(),
             }));
         }
@@ -1124,7 +1176,7 @@ impl AlfarsLab {
             &(&preparation_id, &execution_id),
         )?;
         if restart_join_bytes > task_cap {
-            return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+            return Err(LabError::from(PortfolioError::ResourceLimit {
                 detail: "Portfolio restart identity join exceeds the task cap".into(),
             }));
         }
@@ -1138,9 +1190,9 @@ impl AlfarsLab {
             task_cap,
             restart_join_bytes,
         )?;
-        preparation.validate_owner().map_err(LabError::Portfolio)?;
+        preparation.validate_owner().map_err(LabError::from)?;
         if preparation.id() != &preparation_id {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "Portfolio root preparation key/id mismatch".into(),
             }));
         }
@@ -1187,12 +1239,12 @@ impl AlfarsLab {
                 &rules,
                 |expected| load_portfolio_market_chunk(self, expected, artifact_cap, task_cap, 0),
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
             recomputed_execution
                 .validate_for_request(&request)
-                .map_err(LabError::Portfolio)?;
+                .map_err(LabError::from)?;
             if recomputed_execution.id() != &execution_id {
-                return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+                return Err(LabError::from(PortfolioError::OwnerConflict {
                     detail: "Portfolio execution does not recompute to the committed identity"
                         .into(),
                 }));
@@ -1240,9 +1292,9 @@ impl AlfarsLab {
                 recomputed_execution,
                 dependency_edges,
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
             if root.id() != id {
-                return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+                return Err(LabError::from(PortfolioError::OwnerConflict {
                     detail: "Portfolio root does not recompute from committed endpoints".into(),
                 }));
             }
@@ -1259,7 +1311,7 @@ impl AlfarsLab {
                 ),
             )?;
             if root_peak_bytes > task_cap {
-                return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+                return Err(LabError::from(PortfolioError::ResourceLimit {
                     detail: "Portfolio recomputed root peak exceeds the task cap".into(),
                 }));
             }
@@ -1269,154 +1321,18 @@ impl AlfarsLab {
         Ok(recomputed_root)
     }
 
-    /// Project one already-computed T4 target row into the durable paper-plan
-    /// form. This method validates the complete owner graph and copies the
-    /// executor-owned share/value projection; it performs no portfolio sizing.
-    pub fn refresh_portfolio(
-        &mut self,
-        id: &PortfolioRunId,
-        at: Timestamp,
-    ) -> Result<PlanId, LabError> {
-        self.ensure_role("refresh")?;
-        let gate = self.gate(&GateRequest {
-            kind: GateKind::SubmitGate,
-            inputs: vec![id.as_str().to_string()],
-        });
-        if let GateVerdict::Block { reason } = gate.verdict {
-            return Err(LabError::GateBlocked { reason });
-        }
-
-        let root = self.get_portfolio(id)?;
-        let target = root.target().ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::OwnerConflict {
-                detail: "validated Portfolio root has no resolved target".into(),
-            })
-        })?;
-        let execution = root.execution().ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::OwnerConflict {
-                detail: "validated Portfolio root has no resolved execution".into(),
-            })
-        })?;
-        let target_ordinal = target.dates().binary_search(&at).map_err(|_| {
-            LabError::Portfolio(PortfolioError::SourceMismatch {
-                detail: "refresh instant is not an exact Portfolio target binding".into(),
-            })
-        })?;
-        let date_binding_fingerprint = target
-            .date_binding_fingerprint(target_ordinal)
-            .map_err(LabError::Portfolio)?;
-        let positions = execution.target_positions();
-        let first = positions.partition_point(|position| position.at() < at);
-        let end = positions.partition_point(|position| position.at() <= at);
-        let selected = positions.get(first..end).ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::OwnerConflict {
-                detail: "Portfolio target-position projection range is invalid".into(),
-            })
-        })?;
-        if selected.len() != target.instruments().len()
-            || selected
-                .iter()
-                .zip(target.instruments())
-                .any(|(position, instrument)| {
-                    position.instrument() != *instrument
-                        || position.date_binding_fingerprint() != date_binding_fingerprint
-                })
-        {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
-                detail: "Portfolio target-position projection differs from its exact target row"
-                    .into(),
-            }));
-        }
-
-        let replay: alfars_data::legacy::execution::lob_replay::PortfolioMarketReplaySnapshot =
-            load_portfolio_owner(
-                self,
-                format!("lab.portfolio.market.{}", root.market_replay_id().as_str()),
-                MARKET_CODEC,
-                root.request().max_artifact_bytes(),
-                root.request().max_task_allocation_bytes(),
-                0,
-            )?;
-        replay.validate_owner().map_err(LabError::Portfolio)?;
-        if replay.id() != root.market_replay_id()
-            || replay.deterministic_fingerprint() != root.market_replay_fingerprint()
-        {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
-                detail: "Portfolio refresh replay owner differs from the validated root".into(),
-            }));
-        }
-
-        let mut stored_targets = Vec::new();
-        stored_targets
-            .try_reserve_exact(selected.len())
-            .map_err(|_| {
-                LabError::Portfolio(PortfolioError::ResourceLimit {
-                    detail: "unable to reserve Portfolio refresh plan targets".into(),
-                })
-            })?;
-        stored_targets.extend(
-            selected
-                .iter()
-                .map(|position| crate::records::StoredTarget {
-                    instrument: position.instrument().as_u64(),
-                    quantity: position.plan_quantity(),
-                    at: position.at().micros(),
-                    value: position.value_cny(),
-                }),
-        );
-
-        let plan_id = PlanId(format!("plan-{}", self.next_plan));
-        let stored = crate::records::StoredPlanJson {
-            plan_id: plan_id.as_str().to_string(),
-            format_version: "v2".into(),
-            source: crate::records::StoredPlanSource::PortfolioT4 {
-                portfolio_run_id: id.clone(),
-                target_id: root.target_id().clone(),
-                target_fingerprint: root.target_fingerprint().to_string(),
-                date_binding_fingerprint: date_binding_fingerprint.to_string(),
-            },
-            data_version: replay.data_version().fingerprint.clone(),
-            targets: stored_targets,
-            at: at.micros(),
-        };
-        stored.validate_source_version().map_err(|reason| {
-            LabError::Portfolio(PortfolioError::OwnerConflict { detail: reason })
-        })?;
-        let json = serde_json::to_vec(&stored).map_err(|error| {
-            LabError::Internal(format!("Portfolio plan serialize failed: {error}"))
-        })?;
-        self.checkpoint_store()
-            .save(
-                &Checkpoint::new(format!("lab.plan.{}", plan_id.as_str())),
-                &json,
-            )
-            .map_err(|error| {
-                LabError::Internal(format!("Portfolio plan persist failed: {error}"))
-            })?;
-        self.next_plan = self.next_plan.checked_add(1).ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::ResourceLimit {
-                detail: "Portfolio plan sequence overflow".into(),
-            })
-        })?;
-        self.append_ritual(
-            &format!("refresh-portfolio:ok:{}:{}", id.as_str(), plan_id.as_str()),
-            &alfars_audit::AuditEventKind::ParamChange,
-        )?;
-        Ok(plan_id)
-    }
-
     pub fn reopen_portfolio_preparation(
         &self,
         preparation: PortfolioPreparationRecord,
         retained_baseline_bytes: usize,
     ) -> Result<ReopenedPortfolioPreparation, LabError> {
-        preparation.validate_owner().map_err(LabError::Portfolio)?;
+        preparation.validate_owner().map_err(LabError::from)?;
         let task_cap = preparation.resource_plan().max_task_allocation_bytes();
         let owner_cap = preparation
             .resource_plan()
             .largest_encoded_checkpoint_bytes();
         if retained_baseline_bytes > task_cap {
-            return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+            return Err(LabError::from(PortfolioError::ResourceLimit {
                 detail: "Portfolio restart baseline exceeds the preparation task cap".into(),
             }));
         }
@@ -1439,15 +1355,15 @@ impl AlfarsLab {
             task_cap,
             retained_bytes,
         )?;
-        request.validate().map_err(LabError::Portfolio)?;
+        request.validate().map_err(LabError::from)?;
         let request_fingerprint = request
             .deterministic_fingerprint()
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
         if request_fingerprint != preparation.request_fingerprint()
             || request.max_task_allocation_bytes() != task_cap
             || request.max_artifact_bytes() < owner_cap
         {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio request differs from the preparation bounds".into(),
             }));
         }
@@ -1461,11 +1377,11 @@ impl AlfarsLab {
             task_cap,
             retained_bytes,
         )?;
-        target.validate_owner().map_err(LabError::Portfolio)?;
+        target.validate_owner().map_err(LabError::from)?;
         retain_portfolio_owner(&mut retained_bytes, task_cap, "Portfolio target", &target)?;
         let binding_fingerprints = target
             .input_binding_fingerprints()
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
         let binding_comparison_bytes = portfolio_live_bytes(
             "Portfolio binding-fingerprint comparison",
             &binding_fingerprints,
@@ -1480,7 +1396,7 @@ impl AlfarsLab {
             || target.request_fingerprint() != request_fingerprint
             || binding_fingerprints != preparation.input_binding_fingerprints()
         {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio target differs from its preparation".into(),
             }));
         }
@@ -1503,7 +1419,7 @@ impl AlfarsLab {
                         .book()
                         .neutral_rebalance_at()
                         .ok_or_else(|| {
-                            LabError::Portfolio(PortfolioError::SourceMismatch {
+                            LabError::from(PortfolioError::SourceMismatch {
                                 detail: format!(
                                     "committed OptRun {} has no exact neutral rebalance instant",
                                     binding.opt_run_id().as_str()
@@ -1525,7 +1441,7 @@ impl AlfarsLab {
                     source_name: &projection.source_name,
                     source_configuration_fingerprint: &projection.source_configuration_fingerprint,
                 }) {
-                    return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+                    return Err(LabError::from(PortfolioError::OwnerConflict {
                         detail: format!(
                             "Portfolio target binding for OptRun {} differs from its committed endpoints",
                             binding.opt_run_id().as_str()
@@ -1563,12 +1479,12 @@ impl AlfarsLab {
                 task_cap,
                 retained_bytes,
             )?;
-        replay.validate_owner().map_err(LabError::Portfolio)?;
+        replay.validate_owner().map_err(LabError::from)?;
         if replay.id() != preparation.market_replay_id()
             || replay.deterministic_fingerprint() != preparation.market_replay_fingerprint()
             || replay.request_fingerprint() != request_fingerprint
         {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio replay manifest differs from its preparation".into(),
             }));
         }
@@ -1592,11 +1508,11 @@ impl AlfarsLab {
                 task_cap,
                 retained_bytes,
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
             chunk
                 .validate_owner_bounded(request.max_artifact_bytes(), task_cap)
-                .map_err(LabError::Portfolio)?;
-            let chunk_live = chunk.allocation_live_bytes().map_err(LabError::Portfolio)?;
+                .map_err(LabError::from)?;
+            let chunk_live = chunk.allocation_live_bytes().map_err(LabError::from)?;
             let chunk_encoded = portfolio_owner_encoded_len(MARKET_CHUNK_CODEC, &chunk)?;
             portfolio_bounded_add(
                 "Portfolio one-chunk restart liveness",
@@ -1614,12 +1530,12 @@ impl AlfarsLab {
             for event in chunk.events() {
                 let key = (event.at, event.source_ordinal);
                 if previous_event.is_some_and(|previous| previous >= key) {
-                    return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+                    return Err(LabError::from(PortfolioError::OwnerConflict {
                         detail: "committed Portfolio chunks are not globally event-ordered".into(),
                     }));
                 }
                 reopened_event_count = reopened_event_count.checked_add(1).ok_or_else(|| {
-                    LabError::Portfolio(PortfolioError::ResourceLimit {
+                    LabError::from(PortfolioError::ResourceLimit {
                         detail: "committed Portfolio event count overflow".into(),
                     })
                 })?;
@@ -1627,7 +1543,7 @@ impl AlfarsLab {
             }
         }
         if reopened_event_count != replay.event_count() {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio chunks differ from the manifest event count".into(),
             }));
         }
@@ -1644,14 +1560,14 @@ impl AlfarsLab {
                 task_cap,
                 retained_bytes,
             )?;
-        price.validate_owner().map_err(LabError::Portfolio)?;
+        price.validate_owner().map_err(LabError::from)?;
         if price.id() != preparation.price_snapshot_id()
             || price.deterministic_fingerprint() != preparation.price_snapshot_fingerprint()
             || price.request_fingerprint() != request_fingerprint
             || price.target_id() != target.id()
             || price.market_replay_id() != replay.id()
         {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio price owner differs from its preparation".into(),
             }));
         }
@@ -1674,12 +1590,12 @@ impl AlfarsLab {
                 task_cap,
                 retained_bytes,
             )?;
-        rules.validate_owner().map_err(LabError::Portfolio)?;
+        rules.validate_owner().map_err(LabError::from)?;
         if rules.id() != preparation.rule_snapshot_id()
             || rules.deterministic_fingerprint() != preparation.rule_snapshot_fingerprint()
             || rules.request_fingerprint() != request_fingerprint
         {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio rule owner differs from its preparation".into(),
             }));
         }
@@ -1694,7 +1610,7 @@ impl AlfarsLab {
         mark_sessions
             .try_reserve_exact(price.mark_sessions().len())
             .map_err(|_| {
-                LabError::Portfolio(PortfolioError::ResourceLimit {
+                LabError::from(PortfolioError::ResourceLimit {
                     detail: "unable to reserve committed Portfolio mark sessions".into(),
                 })
             })?;
@@ -1749,7 +1665,7 @@ impl AlfarsLab {
             task_cap,
         )?;
         if recomputed != preparation {
-            return Err(LabError::Portfolio(PortfolioError::OwnerConflict {
+            return Err(LabError::from(PortfolioError::OwnerConflict {
                 detail: "committed Portfolio preparation does not recompute from its endpoints"
                     .into(),
             }));
@@ -1768,7 +1684,7 @@ impl AlfarsLab {
     ) -> Result<ResolvedPortfolioPreparationInputs, LabError> {
         let target = self.resolve_portfolio_target(request)?;
         let data = self.data_env.as_ref().ok_or_else(|| {
-            LabError::Portfolio(PortfolioError::SourceMismatch {
+            LabError::from(PortfolioError::SourceMismatch {
                 detail: "Portfolio T4 requires an assembled Data environment".into(),
             })
         })?;
@@ -1799,7 +1715,7 @@ impl AlfarsLab {
                 price_projection,
                 &mut chunk_sink,
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
         let mut market = capture.replay;
         let pricing = capture.pricing;
         let daily_market = data
@@ -1819,7 +1735,7 @@ impl AlfarsLab {
         price_sessions
             .try_reserve_exact(market.mark_sessions.len())
             .map_err(|_| {
-                LabError::Portfolio(PortfolioError::ResourceLimit {
+                LabError::from(PortfolioError::ResourceLimit {
                     detail: "unable to reserve Portfolio price-session axis".into(),
                 })
             })?;
@@ -1832,7 +1748,7 @@ impl AlfarsLab {
                 &daily_market,
                 price_sessions,
             )
-            .map_err(LabError::Portfolio)?;
+            .map_err(LabError::from)?;
         let price_session_owner_bytes = portfolio_live_bytes(
             "Portfolio retained market-session axis during price construction",
             &market.mark_sessions,
@@ -1866,12 +1782,12 @@ impl AlfarsLab {
         let rules = alfars_executor::legacy::portfolio_t4::PortfolioRuleSnapshot::from_account(
             request
                 .deterministic_fingerprint()
-                .map_err(LabError::Portfolio)?,
+                .map_err(LabError::from)?,
             &account_rules,
             &maxima,
             request.max_artifact_bytes(),
         )
-        .map_err(LabError::Portfolio)?;
+        .map_err(LabError::from)?;
         let rule_build_live_bytes = portfolio_live_bytes(
             "Portfolio rule construction carriers",
             &(
@@ -1914,7 +1830,7 @@ impl AlfarsLab {
         resolved_sleeves
             .try_reserve_exact(request.sleeves().len())
             .map_err(|_| {
-                LabError::Portfolio(PortfolioError::ResourceLimit {
+                LabError::from(PortfolioError::ResourceLimit {
                     detail: "unable to reserve resolved Portfolio sleeves".into(),
                 })
             })?;
@@ -1924,7 +1840,7 @@ impl AlfarsLab {
             resolved_books
                 .try_reserve_exact(sleeve.ordered_opt_runs().len())
                 .map_err(|_| {
-                    LabError::Portfolio(PortfolioError::ResourceLimit {
+                    LabError::from(PortfolioError::ResourceLimit {
                         detail: "unable to reserve resolved Portfolio Books".into(),
                     })
                 })?;
@@ -1935,15 +1851,15 @@ impl AlfarsLab {
                     request.max_task_allocation_bytes(),
                     retained_bytes,
                 )?;
-                let effective = project_long_only_weights(projection.run.weights())
-                    .map_err(LabError::Portfolio)?;
+                let effective =
+                    project_long_only_weights(projection.run.weights()).map_err(LabError::from)?;
                 let rebalance_at =
                     projection
                         .run
                         .book()
                         .neutral_rebalance_at()
                         .ok_or_else(|| {
-                            LabError::Portfolio(PortfolioError::SourceMismatch {
+                            LabError::from(PortfolioError::SourceMismatch {
                                 detail: format!(
                                     "OptRun {} has no exact neutral rebalance instant",
                                     run_id.as_str()
@@ -1978,17 +1894,17 @@ impl AlfarsLab {
                         bytes.checked_add(effective.len().checked_mul(std::mem::size_of::<f64>())?)
                     })
                     .ok_or_else(|| {
-                        LabError::Portfolio(PortfolioError::ResourceLimit {
+                        LabError::from(PortfolioError::ResourceLimit {
                             detail: "resolved Portfolio Book liveness overflow".into(),
                         })
                     })?;
                 retained_bytes = retained_bytes.checked_add(owner_bytes).ok_or_else(|| {
-                    LabError::Portfolio(PortfolioError::ResourceLimit {
+                    LabError::from(PortfolioError::ResourceLimit {
                         detail: "resolved Portfolio retained liveness overflow".into(),
                     })
                 })?;
                 if retained_bytes > request.max_task_allocation_bytes() {
-                    return Err(LabError::Portfolio(PortfolioError::ResourceLimit {
+                    return Err(LabError::from(PortfolioError::ResourceLimit {
                         detail: "resolved Portfolio Books exceed the task allocation cap".into(),
                     }));
                 }
@@ -2000,14 +1916,14 @@ impl AlfarsLab {
             }
             resolved_sleeves.push(resolved_books);
         }
-        build_portfolio_target(request, &resolved_sleeves).map_err(LabError::Portfolio)
+        build_portfolio_target(request, &resolved_sleeves).map_err(LabError::from)
     }
 }
 
 fn portfolio_data_error(error: alfars_data::DataError) -> LabError {
     match error {
         alfars_data::DataError::ResourceLimit { detail } => LabError::ResourceLimit { detail },
-        other => LabError::Portfolio(PortfolioError::SourceMismatch {
+        other => LabError::from(PortfolioError::SourceMismatch {
             detail: format!("Portfolio Data input failed: {other}"),
         }),
     }
@@ -2020,7 +1936,7 @@ fn portfolio_rule_maxima(
         ("SSE", "Main") | ("SZSE", "Main") => Ok((1_000_000, 1_000_000)),
         ("SSE", "STAR") => Ok((50_000, 100_000)),
         ("SZSE", "ChiNext") => Ok((150_000, 300_000)),
-        _ => Err(LabError::Portfolio(PortfolioError::UnsupportedCapability {
+        _ => Err(LabError::from(PortfolioError::UnsupportedCapability {
             detail: format!(
                 "no date-effective T4 order maximum for {}/{}",
                 rule.venue, rule.board
@@ -2538,9 +2454,10 @@ mod tests {
                 tight_cap,
                 0,
             ),
-            Err(super::LabError::Portfolio(
-                PortfolioError::ResourceLimit { .. }
-            ))
+            Err(super::LabError::Portfolio {
+                kind: super::LabPortfolioErrorKind::ResourceLimit,
+                ..
+            })
         ));
     }
 }
