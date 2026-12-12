@@ -32,32 +32,6 @@ use alfars_mine::{MinePhase, MineRunRequest, MineRunSourceDecl};
 use alfars_warehouse::BytesArtifactEncoder;
 use alfars_warehouse::{ArtifactWriteContext, FactorWarehouseStore, WarehouseForeignId};
 
-#[cfg(test)]
-thread_local! {
-    static LOCAL_MINE_FAULT: std::cell::RefCell<Option<(MineWorkflowId, MineWorkflowStage)>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn inject_local_mine_fault(id: &MineWorkflowId, stage: MineWorkflowStage) {
-    LOCAL_MINE_FAULT.with(|fault| *fault.borrow_mut() = Some((id.clone(), stage)));
-}
-
-#[cfg(test)]
-fn check_local_mine_fault(id: &MineWorkflowId, stage: MineWorkflowStage) -> Result<(), LabError> {
-    LOCAL_MINE_FAULT.with(|fault| {
-        let mut fault = fault.borrow_mut();
-        if fault
-            .as_ref()
-            .is_some_and(|(owner, point)| owner == id && *point == stage)
-        {
-            fault.take();
-            Err(invalid("injected local mining interruption"))
-        } else {
-            Ok(())
-        }
-    })
-}
-
 fn invalid(detail: impl Into<String>) -> LabError {
     LabError::Internal(format!("local mining: {}", detail.into()))
 }
@@ -1302,8 +1276,6 @@ impl LocalMineInternalExt for AlfarsLab {
                     provider_source,
                 };
                 journal.put(&result_key, &result)?;
-                #[cfg(test)]
-                check_local_mine_fault(id, MineWorkflowStage::Discovering)?;
                 result
             };
             if result.format_version != 2
@@ -1549,8 +1521,6 @@ impl LocalMineInternalExt for AlfarsLab {
         journal.status(id, status)?;
         // The complete directed roster and exact cohort are durable before
         // materializing any holdout panel, return label, factor or statistic.
-        #[cfg(test)]
-        check_local_mine_fault(id, MineWorkflowStage::Frozen)?;
         clear_onboarding_inputs(self);
         let research_ctx = self
             .research_ctx()
@@ -1588,8 +1558,6 @@ impl LocalMineInternalExt for AlfarsLab {
         self.set_data_range(plan.request.profile.window)?;
         status.stage = MineWorkflowStage::Evaluating;
         journal.status(id, status)?;
-        #[cfg(test)]
-        check_local_mine_fault(id, MineWorkflowStage::Evaluating)?;
         research::run_factor_batch_with_frozen_cohort(
             self,
             &[
@@ -1607,8 +1575,6 @@ impl LocalMineInternalExt for AlfarsLab {
         let empty_registry = empty_factor_registry();
         let registry = factor_registry_ref(self).unwrap_or(&empty_registry);
         factor_warehouse::reconstruct_factor_batch_report(&journal.store, registry, &batch)?;
-        #[cfg(test)]
-        check_local_mine_fault(id, MineWorkflowStage::Published)?;
         status.stage = MineWorkflowStage::Published;
         status.publication_id = Some(batch.as_str().into());
         Ok(())

@@ -84,32 +84,6 @@ pub(in crate::legacy::strat_legacy) fn research_factor_benchmarks_impl(
     )
 }
 
-#[cfg(test)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "legacy W2 benchmark projection helper preserves exact roster, window, and cadence parameters"
-)]
-pub(in crate::legacy::strat_legacy::lgbm_research) fn research_factor_benchmarks_with_projection(
-    lab: &mut AlfarsLab,
-    plan_id: &str,
-    definition_ids: &[String],
-    fit_window: DateRange,
-    inference_window: DateRange,
-    cadence_days: usize,
-    max_task_allocation_bytes: usize,
-    projection: super::ResearchProjection,
-) -> Result<StratFactorBenchmarks, LabError> {
-    lab.research_factor_benchmarks_with_projection_inner(
-        plan_id,
-        definition_ids,
-        fit_window,
-        inference_window,
-        cadence_days,
-        max_task_allocation_bytes,
-        projection,
-    )
-}
-
 trait LgbmBenchmarksInternalExt {
     #[allow(
         clippy::too_many_arguments,
@@ -209,7 +183,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
         if env.has_onboarding_inputs() {
             return Err(invalid("another bounded preparation is active"));
         }
-        eprintln!("Factor benchmarks: preparing genuine Data for {features} features");
+        tracing::info!("Factor benchmarks: preparing genuine Data for {features} features");
         let coverage_retained = alfars_core::codec::canonical_json::canonical_json_exact_len(&(
             &selection.summary_json()?,
             frozen,
@@ -222,7 +196,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
         let coverage_grant = max_task_allocation_bytes
             .checked_sub(coverage_retained)
             .ok_or_else(|| resource("benchmark coverage metadata exceeds cap"))?;
-        eprintln!(
+        tracing::debug!(
             "BENCHMARK_BUDGET phase=score_coverage cap={max_task_allocation_bytes} retained={coverage_retained} grant={coverage_grant}"
         );
         let coverage = env
@@ -310,7 +284,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
                     "benchmark acquisition metadata {acquisition_retained} exceeds cap"
                 ))
             })?;
-        eprintln!(
+        tracing::debug!(
             "BENCHMARK_BUDGET phase=score_acquisition cap={max_task_allocation_bytes} retained={acquisition_retained} grant={data_budget}"
         );
         let feature_peak = super::library::preflight_library_features(
@@ -341,7 +315,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
         let verification_grant = (data_budget as u64)
             .checked_sub(inputs.retained_allocation_bytes)
             .ok_or_else(|| resource("benchmark Data exceeded its retained allowance"))?;
-        eprintln!(
+        tracing::debug!(
             "BENCHMARK_BUDGET phase=score_history cap={max_task_allocation_bytes} retained={acquisition_retained} inputs={} grant={verification_grant}",
             inputs.retained_allocation_bytes
         );
@@ -357,7 +331,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
             .checked_sub(computation_peak)
             .ok_or_else(|| resource("benchmark computation owners exceed cap"))?
             as u64;
-        eprintln!(
+        tracing::debug!(
             "BENCHMARK_BUDGET phase=score_compute cap={max_task_allocation_bytes} work={estimate} inputs={retained_data_bytes} grant={remaining}"
         );
         let dates = inputs.dates().to_vec();
@@ -414,7 +388,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
         }
         let label = library_labels(env, &inputs, &first, calculation_window, remaining, context)?;
         let mut consume = |feature: usize, factor: FactorValueRecord| -> Result<(), LabError> {
-            eprintln!("Factor benchmarks feature {}/{}", feature + 1, features);
+            tracing::debug!("Factor benchmarks feature {}/{}", feature + 1, features);
             if factor.dates() != dates || factor.instruments() != instruments {
                 return Err(invalid("benchmark factor axes differ from Data"));
             }
@@ -691,7 +665,7 @@ impl LgbmBenchmarksInternalExt for AlfarsLab {
         Arc::get_mut(&mut ic_weighted)
             .ok_or_else(|| invalid("benchmark result escaped during construction"))?
             .retained_allocation_bytes = retained;
-        eprintln!(
+        tracing::debug!(
             "BENCHMARK_BUDGET phase=score_return cap={max_task_allocation_bytes} retained_pair={retained} computation_peak={computation_peak}"
         );
         Ok(StratFactorBenchmarks {

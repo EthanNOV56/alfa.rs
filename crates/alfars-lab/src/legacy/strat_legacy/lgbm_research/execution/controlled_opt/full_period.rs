@@ -80,94 +80,6 @@ pub(in crate::legacy::strat_legacy::lgbm_research::execution) fn encode_executio
     Ok(bytes)
 }
 
-#[cfg(test)]
-pub(in crate::legacy::strat_legacy::lgbm_research::execution) fn reopen_execution_prices(
-    store: &FactorWarehouseStore,
-    checkpoint: &alfars_warehouse::WarehouseCheckpoint,
-    reference: &serde_json::Value,
-    additional_bytes: usize,
-) -> Result<alfars_data::legacy::research::factor_inputs::DataExecutionPrices, LabError> {
-    use std::io::Read;
-    let id = reference["artifact_id"]
-        .as_str()
-        .ok_or_else(|| invalid("execution evidence reference has no artifact id"))?;
-    let manifest = checkpoint
-        .artifacts
-        .iter()
-        .find(|value| value.id.as_str() == id)
-        .ok_or_else(|| invalid("execution evidence absent from referencing checkpoint"))?;
-    if manifest.artifact_kind != EXECUTION_PRICE_KIND
-        || manifest.semantic_version != EXECUTION_PRICE_SCHEMA
-        || reference["schema"].as_str() != Some(EXECUTION_PRICE_SCHEMA)
-        || reference["fingerprint"].as_str() != Some(manifest.source_fingerprint.as_str())
-        || manifest.total_uncompressed_bytes > store.config().max_artifact_bytes
-    {
-        return Err(invalid("execution evidence manifest/reference differs"));
-    }
-    let length = usize::try_from(manifest.total_uncompressed_bytes).map_err(resource)?;
-    // E is caller-held and excluded from the reader's additional grant. The
-    // admitted reader owns its metadata, same-handle preflight and serial page
-    // phases; keep that entire grant unavailable until the reader is dropped.
-    grant(
-        additional_bytes,
-        add(length, std::mem::size_of::<Vec<u8>>())?,
-        "execution evidence bounded readback",
-    )?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(resource)?;
-    let remaining = grant(
-        additional_bytes,
-        add(bytes.capacity(), std::mem::size_of::<Vec<u8>>())?,
-        "execution evidence read capacity",
-    )?;
-    bytes.resize(length, 0);
-    {
-        let mut reader = store
-            .open_execution_checkpoint_artifact(checkpoint, &manifest.id, remaining)
-            .map_err(AlfarsLab::research_persistence_error)?;
-        grant(
-            remaining,
-            reader
-                .retained_allocation_bytes()
-                .map_err(AlfarsLab::research_persistence_error)?,
-            "execution evidence reader owner",
-        )?;
-        reader
-            .read_exact(&mut bytes)
-            .map_err(|e| invalid(e.to_string()))?;
-        let mut end = [0u8; 1];
-        if reader.read(&mut end).map_err(|e| invalid(e.to_string()))? != 0 {
-            return Err(invalid("execution evidence has trailing artifact bytes"));
-        }
-    }
-    let prices =
-        alfars_data::legacy::research::factor_inputs::DataExecutionPrices::reopen_evidence(
-            &bytes, remaining,
-        )
-        .map_err(|e| {
-            crate::legacy::task_graph::scheduler::data_resource_error(
-                "execution evidence reopen",
-                e,
-            )
-        })?;
-    // Compare borrowed fields; do not allocate a second reference Value or id.
-    if reference.as_object().map(|value| value.len()) != Some(7)
-        || reference["fingerprint"].as_str() != Some(prices.fingerprint())
-        || reference["parent_dates"].as_u64()
-            != Some(u64::try_from(prices.parent_version().dates.len()).map_err(resource)?)
-        || reference["output_start"].as_u64()
-            != Some(u64::try_from(prices.output_start()).map_err(resource)?)
-        || reference["output_dates"].as_u64()
-            != Some(u64::try_from(prices.dates().len()).map_err(resource)?)
-        || reference["assets"].as_u64()
-            != Some(u64::try_from(prices.instruments().len()).map_err(resource)?)
-    {
-        return Err(invalid("execution evidence reference geometry differs"));
-    }
-    drop(bytes);
-    Ok(prices)
-}
-
 fn score_origin(research: &ResearchScoreView<'_>) -> serde_json::Value {
     let models: Vec<_> = research.model_windows.iter().map(|w| serde_json::json!({
         "training_start":w.training_start,"training_end":w.training_end,
@@ -422,7 +334,10 @@ struct Morning {
     pure: [Option<f64>; 7],
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy controlled-opt rebalance decision threads style projection, covariance, and constraints"
+)]
 fn decision(
     projection: &DailyStyleProjection,
     research: &ResearchScoreView<'_>,
@@ -705,7 +620,10 @@ fn publish(
         .map_err(AlfarsLab::research_persistence_error)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy controlled-opt full-period replay preserves established execution replay inputs"
+)]
 pub(in crate::legacy::strat_legacy::lgbm_research::execution) fn replay(
     env: &mut crate::legacy::task_graph::scheduler::LabDataEnv,
     context: ResearchCtx,
@@ -1257,7 +1175,7 @@ pub(in crate::legacy::strat_legacy::lgbm_research::execution) fn replay(
         // Replacement drops the old whole checkpoint here, after all save and
         // reopen work. The single run-wide lease remains alive through return.
         head = Some(committed);
-        eprintln!(
+        tracing::debug!(
             "OPT_FULL_PERIOD_COMMITTED {}/{} checkpoint={}",
             end - 1,
             n - 1,

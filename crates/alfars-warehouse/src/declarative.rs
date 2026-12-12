@@ -1826,17 +1826,12 @@ impl DeclarativeFactorWarehouse {
         })
     }
 
-    /// Paginated chronological decision history for `release_id`.
-    pub fn history(
-        &self,
+    fn build_history(
+        state: &DeclarativeWarehouseState,
         release_id: &str,
         after_event_id: Option<&str>,
         limit: usize,
     ) -> Result<DeclarativeFactorHistory, DeclarativeWarehouseError> {
-        let mut cache_slot = self.state_lock.lock().map_err(|_| {
-            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
-        })?;
-        let (state, _) = self.load_state_cached(&mut cache_slot)?;
         let current = state.current.get(release_id).cloned().ok_or_else(|| {
             DeclarativeWarehouseError::NotFound(format!(
                 "factor release_id {release_id:?} not found in declarative FactorWarehouse"
@@ -1871,17 +1866,12 @@ impl DeclarativeFactorWarehouse {
         })
     }
 
-    /// Paginated synonym aliases registered under `release_id`.
-    pub fn aliases(
-        &self,
+    fn build_aliases(
+        state: &DeclarativeWarehouseState,
         release_id: &str,
         after_candidate_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DeclarativeAliasRecord>, DeclarativeWarehouseError> {
-        let mut cache_slot = self.state_lock.lock().map_err(|_| {
-            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
-        })?;
-        let (state, _) = self.load_state_cached(&mut cache_slot)?;
         if !state.current.contains_key(release_id) {
             return Err(DeclarativeWarehouseError::NotFound(format!(
                 "factor release_id {release_id:?} not found in declarative FactorWarehouse"
@@ -1896,6 +1886,60 @@ impl DeclarativeFactorWarehouse {
             0
         };
         Ok(all.into_iter().skip(start_idx).take(limit.max(1)).collect())
+    }
+
+    /// Paginated chronological decision history for `release_id`.
+    pub fn history(
+        &self,
+        release_id: &str,
+        after_event_id: Option<&str>,
+        limit: usize,
+    ) -> Result<DeclarativeFactorHistory, DeclarativeWarehouseError> {
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let (state, _) = self.load_state_cached(&mut cache_slot)?;
+        Self::build_history(&state, release_id, after_event_id, limit)
+    }
+
+    /// Paginated synonym aliases registered under `release_id`.
+    pub fn aliases(
+        &self,
+        release_id: &str,
+        after_candidate_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DeclarativeAliasRecord>, DeclarativeWarehouseError> {
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let (state, _) = self.load_state_cached(&mut cache_slot)?;
+        Self::build_aliases(&state, release_id, after_candidate_id, limit)
+    }
+
+    /// Single-snapshot atomic read of `(record, history, aliases)` for `release_id`
+    /// under one `state_lock` acquisition, eliminating torn multi-lock detail views
+    /// in `alfars-lab::governance::factor_board` (`ADR-020` Stage 1b Defect #5).
+    pub fn detail_snapshot(
+        &self,
+        release_id: &str,
+        history_limit: usize,
+        aliases_limit: usize,
+    ) -> Result<
+        (
+            DeclarativeFactorRecord,
+            DeclarativeFactorHistory,
+            Vec<DeclarativeAliasRecord>,
+        ),
+        DeclarativeWarehouseError,
+    > {
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let (state, _) = self.load_state_cached(&mut cache_slot)?;
+        let history = Self::build_history(&state, release_id, None, history_limit)?;
+        let record = history.current.clone();
+        let aliases = Self::build_aliases(&state, release_id, None, aliases_limit)?;
+        Ok((record, history, aliases))
     }
 
     /// Filtered keyset-paginated listing across lifecycle, freshness, family, tags, and role.
@@ -1929,17 +1973,15 @@ impl DeclarativeFactorWarehouse {
         )
     }
 
-    /// Extended filtered keyset-paginated listing adding `pillar` (exact case-insensitive)
-    /// and `search` (case-insensitive substring over name/id/expression/pillar/hypothesis/tags)
-    /// (`AF-111`).
     #[allow(
         clippy::too_many_arguments,
-        reason = "Preserves established AF-111 catalog filter API with pillar and substring search"
+        reason = "Shared single-snapshot filter builder invoked by list_filtered and summary_and_list_filtered"
     )]
-    pub fn list_filtered(
+    fn build_list_filtered(
         &self,
-        status: &str,
-        freshness: &str,
+        state: &DeclarativeWarehouseState,
+        status_filter: Option<DeclarativeLifecycle>,
+        freshness_filter: Option<DeclarativeFreshness>,
         family_id: Option<&str>,
         tags: Option<&[String]>,
         role: Option<FactorRole>,
@@ -1947,14 +1989,7 @@ impl DeclarativeFactorWarehouse {
         search: Option<&str>,
         after_release_id: Option<&str>,
         limit: usize,
-    ) -> Result<DeclarativeFactorPage, DeclarativeWarehouseError> {
-        let status_filter = DeclarativeLifecycle::parse_filter(status)?;
-        let freshness_filter = DeclarativeFreshness::parse_filter(freshness)?;
-        let mut cache_slot = self.state_lock.lock().map_err(|_| {
-            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
-        })?;
-        let (state, _) = self.load_state_cached(&mut cache_slot)?;
-
+    ) -> DeclarativeFactorPage {
         let resolved_family_filter = family_id.map(|raw| {
             if state.policies.contains_key(raw)
                 || state.current.values().any(|r| r.family_id == raw)
@@ -2099,24 +2134,18 @@ impl DeclarativeFactorWarehouse {
         let asset_class = if state.asset_class.trim().is_empty() {
             self.config.asset_class.clone()
         } else {
-            state.asset_class
+            state.asset_class.clone()
         };
 
-        Ok(DeclarativeFactorPage {
+        DeclarativeFactorPage {
             records,
             next_after_release_id,
             m_cum,
             asset_class,
-        })
+        }
     }
 
-    /// Return a read-only overview summary for this warehouse (`AF-111`).
-    pub fn summary(&self) -> Result<DeclarativeWarehouseSummary, DeclarativeWarehouseError> {
-        let mut cache_slot = self.state_lock.lock().map_err(|_| {
-            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
-        })?;
-        let (state, _) = self.load_state_cached(&mut cache_slot)?;
-
+    fn build_summary(&self, state: &DeclarativeWarehouseState) -> DeclarativeWarehouseSummary {
         let asset_class = if state.asset_class.trim().is_empty() {
             self.config.asset_class.clone()
         } else {
@@ -2169,7 +2198,7 @@ impl DeclarativeFactorWarehouse {
         };
         let last_updated_iso = format_utc_rfc3339_from_micros(last_updated_micros);
 
-        Ok(DeclarativeWarehouseSummary {
+        DeclarativeWarehouseSummary {
             asset_class,
             is_val_max_date,
             active_policies,
@@ -2180,7 +2209,97 @@ impl DeclarativeFactorWarehouse {
             total_releases,
             last_updated_micros,
             last_updated_iso,
-        })
+        }
+    }
+
+    /// Extended filtered keyset-paginated listing adding `pillar` (exact case-insensitive)
+    /// and `search` (case-insensitive substring over name/id/expression/pillar/hypothesis/tags)
+    /// (`AF-111`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserves established AF-111 catalog filter API with pillar and substring search"
+    )]
+    pub fn list_filtered(
+        &self,
+        status: &str,
+        freshness: &str,
+        family_id: Option<&str>,
+        tags: Option<&[String]>,
+        role: Option<FactorRole>,
+        pillar: Option<&str>,
+        search: Option<&str>,
+        after_release_id: Option<&str>,
+        limit: usize,
+    ) -> Result<DeclarativeFactorPage, DeclarativeWarehouseError> {
+        let status_filter = DeclarativeLifecycle::parse_filter(status)?;
+        let freshness_filter = DeclarativeFreshness::parse_filter(freshness)?;
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let (state, _) = self.load_state_cached(&mut cache_slot)?;
+        Ok(self.build_list_filtered(
+            &state,
+            status_filter,
+            freshness_filter,
+            family_id,
+            tags,
+            role,
+            pillar,
+            search,
+            after_release_id,
+            limit,
+        ))
+    }
+
+    /// Single-snapshot atomic read of `(summary, filtered_page)` under one
+    /// `state_lock` acquisition, guaranteeing consistent `summary` and `records`
+    /// for `alfars-lab::governance::factor_board` (`ADR-020` Stage 1b Defect #5).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches list_filtered filter axis signature for single-snapshot HTTP serving"
+    )]
+    pub fn summary_and_list_filtered(
+        &self,
+        status: &str,
+        freshness: &str,
+        family_id: Option<&str>,
+        tags: Option<&[String]>,
+        role: Option<FactorRole>,
+        pillar: Option<&str>,
+        search: Option<&str>,
+        after_release_id: Option<&str>,
+        limit: usize,
+    ) -> Result<(DeclarativeWarehouseSummary, DeclarativeFactorPage), DeclarativeWarehouseError>
+    {
+        let status_filter = DeclarativeLifecycle::parse_filter(status)?;
+        let freshness_filter = DeclarativeFreshness::parse_filter(freshness)?;
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let (state, _) = self.load_state_cached(&mut cache_slot)?;
+        let summary = self.build_summary(&state);
+        let page = self.build_list_filtered(
+            &state,
+            status_filter,
+            freshness_filter,
+            family_id,
+            tags,
+            role,
+            pillar,
+            search,
+            after_release_id,
+            limit,
+        );
+        Ok((summary, page))
+    }
+
+    /// Return a read-only overview summary for this warehouse (`AF-111`).
+    pub fn summary(&self) -> Result<DeclarativeWarehouseSummary, DeclarativeWarehouseError> {
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let (state, _) = self.load_state_cached(&mut cache_slot)?;
+        Ok(self.build_summary(&state))
     }
 
     /// Read the persisted Train-only pairwise Spearman correlation matrix filtered by

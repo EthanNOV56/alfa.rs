@@ -78,95 +78,6 @@ fn decode_catalog(bytes: &[u8], retained: usize) -> Result<FrozenCatalog, LabErr
     Ok(value)
 }
 
-#[cfg(test)]
-pub(super) fn verify_pair_context_metadata(
-    context: &alfars_data::legacy::research::SecurityCodeHistorySnapshot,
-) {
-    use alfars_data::legacy::research::{
-        SecurityCodeHistoryIssuerSnapshot, SecurityCodeHistorySnapshot,
-    };
-
-    #[derive(Serialize)]
-    struct ContextCase<'a> {
-        schema_version: &'a str,
-        source_name: &'a str,
-        run_cutoff_micros: u64,
-        profiles: &'a [&'a SecurityCodeHistoryIssuerSnapshot],
-        content_fingerprint: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        canonical_symbol: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        unexpected_profiles: Option<&'a [&'a SecurityCodeHistoryIssuerSnapshot]>,
-    }
-
-    fn check(
-        payload: &impl Serialize,
-        context: &SecurityCodeHistorySnapshot,
-        expected_error: Option<&str>,
-    ) {
-        const MAX_WIRE: usize = 64 * 1024;
-        assert!(canonical_json_exact_len(payload).unwrap() <= MAX_WIRE);
-        let bytes =
-            canonical_json_to_vec_bounded(payload, MAX_WIRE).expect("canonical json encode"); // policy: allow-expect
-        let decoded: Result<SecurityCodeHistorySnapshot, _> = deserialize_json_bounded(
-            &bytes,
-            JsonLimits {
-                max_input_bytes: MAX_WIRE,
-                max_depth: 8,
-            },
-        );
-        if let Some(expected) = expected_error {
-            let detail = format!("{:?}", decoded.unwrap_err());
-            assert!(expected.is_empty() || detail.contains(expected), "{detail}");
-        } else {
-            let decoded = decoded.unwrap();
-            assert_eq!(&decoded, context);
-            decoded.validate().unwrap();
-            let roundtrip = canonical_json_to_vec_bounded(&decoded, MAX_WIRE)
-                .expect("canonical json roundtrip"); // policy: allow-expect
-            assert_eq!(roundtrip, bytes);
-        }
-    }
-
-    assert!(matches!(context, SecurityCodeHistorySnapshot::Pair(_)));
-    context.validate().unwrap();
-    let profiles = context.profiles();
-    let original = [&profiles[0], &profiles[1]];
-    let three = [&profiles[0], &profiles[1], &profiles[0]];
-    let reversed = [&profiles[1], &profiles[0]];
-    check(context, context, None);
-    let mut case = ContextCase {
-        schema_version: context.schema_version(),
-        source_name: context.source_name(),
-        run_cutoff_micros: context.run_cutoff_micros(),
-        profiles: &original,
-        content_fingerprint: context.content_fingerprint(),
-        canonical_symbol: None,
-        unexpected_profiles: None,
-    };
-    for malformed in [&original[..0], &original[..1], &three[..]] {
-        case.profiles = malformed;
-        check(&case, context, Some(""));
-    }
-    case.profiles = &original;
-    case.unexpected_profiles = Some(&original);
-    check(&case, context, Some(""));
-    case.unexpected_profiles = None;
-    case.canonical_symbol = Some(profiles[0].canonical_symbol());
-    check(
-        &case,
-        context,
-        Some("pair wire contains legacy-only fields"),
-    );
-    case.canonical_symbol = None;
-    case.profiles = &reversed;
-    check(
-        &case,
-        context,
-        Some("pair schema/source/member order differs"),
-    );
-}
-
 fn checkpoint(id: &str) -> Result<WarehouseForeignId, LabError> {
     WarehouseForeignId::parse(hash(&(VERSION, id))?).map_err(invalid)
 }
@@ -466,11 +377,9 @@ impl<'a> CatalogInputs<'a> {
         }
     }
     pub(super) fn validate_context(self, lab: &AlfarsLab) -> Result<(), LabError> {
-        if let Self::Onboarding(p) = self {
-            return validate_lgbm_selection_context(lab, p);
-        }
-        let Self::Research(p) = self else {
-            unreachable!()
+        let p = match self {
+            Self::Onboarding(p) => return validate_lgbm_selection_context(lab, p),
+            Self::Research(p) => p,
         };
         p.validate(&p.summary.plan_id)?;
         let context = lab
@@ -860,7 +769,9 @@ impl CatalogSourceInternalExt for AlfarsLab {
         {
             let source = CatalogSource::load(&store, &frozen.summary.plan_id)?;
             let CatalogSource::Research(old) = source else {
-                unreachable!()
+                return Err(invalid(
+                    "expected research catalog source for existing checkpoint",
+                ));
             };
             return Ok(old.summary);
         }

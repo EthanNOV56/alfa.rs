@@ -183,6 +183,9 @@ pub(super) fn round_secs(elapsed: std::time::Duration) -> f64 {
     (elapsed.as_secs_f64() * 1000.0).round() / 1000.0
 }
 
+#[cfg(test)]
+use alfars_diag::quantile::build_quantile_assignment;
+
 /// Partition a 1-session-lagged cross-sectional signal into `groups` equal-weight
 /// quantile portfolios (`Q1` = lowest score .. `Q{groups}` = highest) plus a
 /// `Q{groups} - Q1` (+1/-1) long-short portfolio using deterministic `array_split` sizing.

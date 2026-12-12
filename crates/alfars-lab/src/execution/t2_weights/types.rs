@@ -257,16 +257,16 @@ pub(super) fn hash_json<T: Serialize>(value: &T) -> Result<String, LabError> {
     Ok(hex(Sha256::digest(bytes)))
 }
 
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), LabError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| LabError::Internal(format!("explicit weights cache mkdir: {e}")))?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)
-        .map_err(|e| LabError::Internal(format!("explicit weights cache write: {e}")))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| LabError::Internal(format!("explicit weights cache rename: {e}")))
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    write_bytes_atomic(path, bytes, &options)
+        .map_err(|e| LabError::Internal(format!("explicit weights cache atomic write: {e}")))
 }
 
 fn write_f64_vec(bytes: &mut Vec<u8>, values: &[f64]) {
@@ -575,4 +575,61 @@ pub(super) fn validate(
         ));
     }
     Ok((cells, resolved, warmup_days))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_market_binary_writes_never_race_or_corrupt_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Arc::new(dir.path().join("cache").join("market_t2w3.bin"));
+        let n_threads = 8usize;
+        let iters = 15usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let target = Arc::clone(&target);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iter in 0..iters {
+                    let base = (tid * 1000 + iter) as f64;
+                    let market = CachedMarket {
+                        open: vec![base + 1.0, base + 2.0, base + 3.0],
+                        close: vec![base + 1.5, base + 2.5, base + 3.5],
+                        vwap: vec![base + 1.25, base + 2.25, base + 3.25],
+                        states: vec![1u8, 2u8, 3u8],
+                    };
+                    write_market_binary(&target, &market).unwrap();
+                    let read_back = read_market_binary(&target).unwrap();
+                    assert_eq!(read_back.open.len(), 3);
+                    assert_eq!(read_back.close.len(), 3);
+                    assert_eq!(read_back.vwap.len(), 3);
+                    assert_eq!(read_back.states, vec![1u8, 2u8, 3u8]);
+                    // Every observed snapshot must be internally consistent (single writer's base).
+                    let observed_base = read_back.open[0] - 1.0;
+                    assert_eq!(read_back.open[2], observed_base + 3.0);
+                    assert_eq!(read_back.close[1], observed_base + 2.5);
+                    assert_eq!(read_back.vwap[2], observed_base + 3.25);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(target.as_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
 }

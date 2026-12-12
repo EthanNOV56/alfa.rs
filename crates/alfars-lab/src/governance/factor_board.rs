@@ -12,15 +12,15 @@
 //!   hygiene & distribution diagnostics with directional IC/return columns strictly hidden).
 //! - First-class Falsified Graveyard tab exposing rejected hypotheses and cumulative `M_cum`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -38,6 +38,9 @@ const MAX_DETAIL_HISTORY_LIMIT: usize = 200;
 const MAX_DETAIL_ALIASES_LIMIT: usize = 200;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_STOP_POLL: Duration = Duration::from_millis(100);
+const OVERLOAD_503_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const CSP_HEADER_VALUE: &str =
     "default-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:";
@@ -81,7 +84,18 @@ impl FactorBoardConfig {
 struct BoardState {
     store_dir: PathBuf,
     default_asset_class: Option<String>,
+    allowed_hosts: BTreeSet<String>,
+    bound_port: u16,
+    request_timeout: Duration,
     warehouses: Mutex<BTreeMap<String, Arc<DeclarativeFactorWarehouse>>>,
+}
+
+fn cache_poison_500() -> HttpResponse {
+    json_error(
+        500,
+        "Internal Server Error",
+        "factor board warehouse cache lock poisoned",
+    )
 }
 
 impl BoardState {
@@ -98,22 +112,19 @@ impl BoardState {
         }
         let assets = DeclarativeFactorWarehouse::list_asset_classes(&self.store_dir)
             .map_err(|err| json_error(500, "Internal Server Error", &err.to_string()))?;
-        if !assets.iter().any(|candidate| candidate == asset) {
-            return Err(json_error(
-                404,
-                "Not Found",
-                &format!("asset class '{asset}' not found in warehouse store"),
-            ));
-        }
 
+        // Prune deleted asset classes and fetch cached handle in a single lock acquisition,
+        // failing closed with 500 on mutex poison (Defect #5).
         let cached = {
-            let guard = self.warehouses.lock().map_err(|_| {
-                json_error(
-                    500,
-                    "Internal Server Error",
-                    "factor board warehouse cache lock poisoned",
-                )
-            })?;
+            let mut guard = self.warehouses.lock().map_err(|_| cache_poison_500())?;
+            guard.retain(|key, _| assets.iter().any(|candidate| candidate == key));
+            if !assets.iter().any(|candidate| candidate == asset) {
+                return Err(json_error(
+                    404,
+                    "Not Found",
+                    &format!("asset class '{asset}' not found in warehouse store"),
+                ));
+            }
             guard.get(asset).cloned()
         };
 
@@ -121,18 +132,104 @@ impl BoardState {
             if wh.reload().is_ok() {
                 return Ok(wh);
             }
-            if let Ok(mut guard) = self.warehouses.lock() {
-                drop(guard.remove(asset));
+            // Arc::ptr_eq CAS eviction: only evict if the map still holds the exact stale Arc.
+            let mut guard = self.warehouses.lock().map_err(|_| cache_poison_500())?;
+            if guard
+                .get(asset)
+                .is_some_and(|current| Arc::ptr_eq(current, &wh))
+            {
+                let _ = guard.remove(asset);
             }
         }
 
         let fresh = DeclarativeFactorWarehouse::open_readonly(self.store_dir.clone(), asset)
             .map_err(|err| map_warehouse_error_response(&err))?;
         let handle = Arc::new(fresh);
-        if let Ok(mut guard) = self.warehouses.lock() {
-            drop(guard.insert(asset.to_string(), Arc::clone(&handle)));
-        }
+        let mut guard = self.warehouses.lock().map_err(|_| cache_poison_500())?;
+        let _ = guard.insert(asset.to_string(), Arc::clone(&handle));
         Ok(handle)
+    }
+}
+
+struct WorkerSlot {
+    done: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+struct WorkerRegistry {
+    slots: Mutex<Vec<WorkerSlot>>,
+}
+
+impl WorkerRegistry {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(Vec::with_capacity(MAX_CONCURRENT_CONNECTIONS)),
+        }
+    }
+
+    fn push(&self, done: Arc<AtomicBool>, handle: JoinHandle<()>) {
+        match self.slots.lock() {
+            Ok(mut guard) => guard.push(WorkerSlot { done, handle }),
+            Err(mut poisoned) => poisoned.get_mut().push(WorkerSlot { done, handle }),
+        }
+    }
+
+    fn reap_finished(&self) {
+        let finished: Vec<JoinHandle<()>> = {
+            let mut guard = match self.slots.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut completed = Vec::new();
+            let mut idx = 0;
+            while idx < guard.len() {
+                if guard
+                    .get(idx)
+                    .is_some_and(|slot| slot.done.load(Ordering::Acquire))
+                {
+                    completed.push(guard.swap_remove(idx).handle);
+                } else {
+                    idx += 1;
+                }
+            }
+            completed
+        };
+        for handle in finished {
+            if handle.join().is_err() {
+                tracing::debug!("factor board connection worker exited abnormally");
+            }
+        }
+    }
+
+    fn join_all(&self) {
+        let remaining: Vec<WorkerSlot> = {
+            let mut guard = match self.slots.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        };
+        for slot in remaining {
+            if slot.handle.join().is_err() {
+                tracing::debug!("factor board connection worker exited abnormally during stop");
+            }
+        }
+    }
+}
+
+struct WorkerDoneGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -184,7 +281,8 @@ impl Drop for ConnectionPermit {
 
 /// Running handle to the local read-only interactive Factor Board HTTP/1.1 server.
 ///
-/// Automatically stops the background listener thread when dropped.
+/// Automatically stops the background listener thread and joins all active worker
+/// threads when dropped.
 pub struct FactorBoardServer {
     host: String,
     port: u16,
@@ -193,6 +291,8 @@ pub struct FactorBoardServer {
     stop_flag: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
+    workers: Arc<WorkerRegistry>,
+    shutdown_lock: Mutex<()>,
 }
 
 impl fmt::Debug for FactorBoardServer {
@@ -209,6 +309,14 @@ impl fmt::Debug for FactorBoardServer {
 impl FactorBoardServer {
     /// Validate `config`, bind a TCP listener, and start the background read-only HTTP server.
     pub fn start(config: FactorBoardConfig) -> Result<Self, LabError> {
+        Self::start_internal(config, IO_TIMEOUT, MAX_CONCURRENT_CONNECTIONS)
+    }
+
+    fn start_internal(
+        config: FactorBoardConfig,
+        request_timeout: Duration,
+        max_concurrent_connections: usize,
+    ) -> Result<Self, LabError> {
         if config.store_dir.as_os_str().is_empty() || !config.store_dir.is_dir() {
             return Err(LabError::Internal(format!(
                 "FactorBoard store_dir does not exist or is not a directory: {}",
@@ -216,7 +324,15 @@ impl FactorBoardServer {
             )));
         }
 
-        let host = config.host.trim().to_string();
+        // Normalize bracketed IPv6 literals (e.g. "[::1]" -> "::1") so bind and `url()`
+        // always emit single-bracketed `http://[::1]:port/` (Defect #6).
+        let raw_host = config.host.trim();
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .trim()
+            .to_string();
         if host.is_empty() {
             return Err(LabError::Internal(
                 "FactorBoard host must be non-empty".to_string(),
@@ -236,6 +352,11 @@ impl FactorBoardServer {
                 config.port
             ))
         })?;
+        listener.set_nonblocking(true).map_err(|err| {
+            LabError::Internal(format!(
+                "FactorBoard failed to set nonblocking listener: {err}"
+            ))
+        })?;
         let bound_addr = listener.local_addr().map_err(|err| {
             LabError::Internal(format!(
                 "FactorBoard failed to inspect local listener address: {err}"
@@ -243,20 +364,26 @@ impl FactorBoardServer {
         })?;
         let bound_port = bound_addr.port();
         let wake_addr = compute_wake_addr(bound_addr);
+        let allowed_hosts = compute_allowed_hosts(&host, bound_addr);
 
         let state = Arc::new(BoardState {
             store_dir: config.store_dir.clone(),
             default_asset_class: config.default_asset_class,
+            allowed_hosts,
+            bound_port,
+            request_timeout,
             warehouses: Mutex::new(initial_cache),
         });
         let stop_flag = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(true));
-        let gate = Arc::new(ConnectionGate::new(MAX_CONCURRENT_CONNECTIONS));
+        let gate = Arc::new(ConnectionGate::new(max_concurrent_connections.max(1)));
+        let workers = Arc::new(WorkerRegistry::new());
 
         let thread_stop = Arc::clone(&stop_flag);
         let thread_running = Arc::clone(&running);
         let thread_state = Arc::clone(&state);
         let thread_gate = Arc::clone(&gate);
+        let thread_workers = Arc::clone(&workers);
 
         let handle = thread::Builder::new()
             .name("alfars-factor-board".to_string())
@@ -267,6 +394,7 @@ impl FactorBoardServer {
                     thread_stop,
                     thread_running,
                     thread_gate,
+                    thread_workers,
                 );
             })
             .map_err(|err| {
@@ -281,6 +409,8 @@ impl FactorBoardServer {
             stop_flag,
             running,
             accept_thread: Mutex::new(Some(handle)),
+            workers,
+            shutdown_lock: Mutex::new(()),
         })
     }
 
@@ -313,20 +443,30 @@ impl FactorBoardServer {
         !self.stop_flag.load(Ordering::Acquire) && self.running.load(Ordering::Acquire)
     }
 
-    /// Idempotently stop the server, wake the blocking accept thread, and join it cleanly.
+    /// Idempotently stop the server, join the accept thread, and join all active
+    /// connection worker threads cleanly before returning.
     pub fn stop(&self) {
+        let _shutdown_guard = match self.shutdown_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let already_stopped = self.stop_flag.swap(true, Ordering::AcqRel);
         if !already_stopped
             && let Ok(stream) = TcpStream::connect_timeout(&self.wake_addr, WAKE_CONNECT_TIMEOUT)
         {
             drop(stream);
         }
-        if let Ok(mut guard) = self.accept_thread.lock()
-            && let Some(handle) = guard.take()
+        let accept_handle = match self.accept_thread.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(mut poisoned) => poisoned.get_mut().take(),
+        };
+        if let Some(handle) = accept_handle
             && handle.join().is_err()
         {
             tracing::debug!("factor board accept thread exited abnormally");
         }
+        // Accept thread is now joined: no further workers can be spawned.
+        self.workers.join_all();
         self.running.store(false, Ordering::Release);
     }
 }
@@ -348,36 +488,90 @@ fn compute_wake_addr(bound: SocketAddr) -> SocketAddr {
     }
 }
 
+fn compute_allowed_hosts(bare_host: &str, bound_addr: SocketAddr) -> BTreeSet<String> {
+    let mut allowed = BTreeSet::new();
+    let bare_lower = bare_host.to_ascii_lowercase();
+    let config_host = if bare_lower.contains(':') {
+        bare_lower
+            .parse::<Ipv6Addr>()
+            .map_or_else(|_| format!("[{bare_lower}]"), |ip| format!("[{ip}]"))
+    } else {
+        bare_lower
+    };
+    let bound_ip_host = match bound_addr.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+
+    if bound_addr.ip().is_loopback() {
+        allowed.insert("127.0.0.1".to_string());
+        allowed.insert("localhost".to_string());
+        allowed.insert("[::1]".to_string());
+    } else if bound_addr.ip().is_unspecified() {
+        allowed.insert("127.0.0.1".to_string());
+        allowed.insert("localhost".to_string());
+        allowed.insert("[::1]".to_string());
+        allowed.insert(config_host);
+        allowed.insert(bound_ip_host);
+    } else {
+        allowed.insert(config_host);
+        allowed.insert(bound_ip_host);
+    }
+    allowed
+}
+
 fn accept_loop(
     listener: TcpListener,
     state: Arc<BoardState>,
     stop_flag: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     gate: Arc<ConnectionGate>,
+    workers: Arc<WorkerRegistry>,
 ) {
-    for incoming in listener.incoming() {
+    // RAII guard ensures `running` transitions to `false` on every exit path, including unwind.
+    let _running_guard = RunningGuard(running);
+
+    loop {
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
-        match incoming {
-            Ok(stream) => {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                // Accepted sockets can inherit O_NONBLOCK from a nonblocking listener on BSD/macOS.
+                if let Err(err) = stream.set_nonblocking(false) {
+                    tracing::debug!("factor board failed to clear O_NONBLOCK on client: {err}");
+                    drop(stream);
+                    continue;
+                }
                 if stop_flag.load(Ordering::Acquire) {
                     drop(stream);
                     break;
                 }
+                workers.reap_finished();
                 if let Some(permit) = gate.try_acquire() {
                     let conn_state = Arc::clone(&state);
+                    let worker_stop = Arc::clone(&stop_flag);
+                    let done = Arc::new(AtomicBool::new(false));
+                    let worker_done = Arc::clone(&done);
                     let spawn_res = thread::Builder::new()
                         .name("alfars-factor-board-conn".to_string())
                         .spawn(move || {
                             let _permit = permit;
-                            handle_connection(stream, &conn_state);
+                            let _done_guard = WorkerDoneGuard(worker_done);
+                            handle_connection(stream, &conn_state, &worker_stop);
                         });
-                    if let Err(err) = spawn_res {
-                        tracing::debug!("factor board failed to spawn connection worker: {err}");
+                    match spawn_res {
+                        Ok(handle) => workers.push(done, handle),
+                        Err(err) => {
+                            tracing::debug!(
+                                "factor board failed to spawn connection worker: {err}"
+                            );
+                        }
                     }
                 } else {
-                    write_response(
+                    // Defect #2: bounded 250ms write so a stalled peer never deadlocks accept_loop.
+                    let _ = stream.set_nodelay(true);
+                    write_response_bounded(
                         stream,
                         &json_error(
                             503,
@@ -385,9 +579,16 @@ fn accept_loop(
                             "too many concurrent connections",
                         ),
                         false,
+                        OVERLOAD_503_WRITE_TIMEOUT,
+                        &stop_flag,
                     );
                 }
             }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                workers.reap_finished();
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
@@ -397,7 +598,6 @@ fn accept_loop(
             }
         }
     }
-    running.store(false, Ordering::Release);
 }
 
 struct ParsedRequest {
@@ -422,100 +622,229 @@ enum ReadRequestOutcome {
     },
 }
 
-fn handle_connection(mut stream: TcpStream, state: &BoardState) {
-    if let Err(err) = stream.set_read_timeout(Some(IO_TIMEOUT)) {
-        tracing::debug!("factor board set_read_timeout failed: {err}");
-    }
-    if let Err(err) = stream.set_write_timeout(Some(IO_TIMEOUT)) {
-        tracing::debug!("factor board set_write_timeout failed: {err}");
-    }
-
-    match read_http_request(&mut stream) {
+fn handle_connection(mut stream: TcpStream, state: &BoardState, stop_flag: &AtomicBool) {
+    match read_http_request(&mut stream, state, stop_flag) {
         ReadRequestOutcome::EmptyClose => {}
         ReadRequestOutcome::ImmediateResponse { response, is_head } => {
-            write_response(stream, &response, is_head);
+            write_response_bounded(stream, &response, is_head, IO_TIMEOUT, stop_flag);
         }
         ReadRequestOutcome::Parsed(req) => {
             let response = route_request(state, &req.target);
-            write_response(stream, &response, req.is_head);
+            write_response_bounded(stream, &response, req.is_head, IO_TIMEOUT, stop_flag);
         }
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> ReadRequestOutcome {
+fn read_http_request(
+    stream: &mut TcpStream,
+    state: &BoardState,
+    stop_flag: &AtomicBool,
+) -> ReadRequestOutcome {
+    let deadline = Instant::now() + state.request_timeout;
     let mut buf = Vec::with_capacity(1_024);
     let mut chunk = [0u8; 1_024];
+    let mut header_end: Option<usize> = None;
 
-    loop {
-        match stream.read(&mut chunk) {
+    while header_end.is_none() {
+        if stop_flag.load(Ordering::Acquire) {
+            return ReadRequestOutcome::EmptyClose;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return timeout_outcome(&buf);
+        };
+        if remaining.is_zero() {
+            return timeout_outcome(&buf);
+        }
+        let step_timeout = remaining.min(WORKER_STOP_POLL);
+        if let Err(err) = stream.set_read_timeout(Some(step_timeout)) {
+            tracing::debug!("factor board set_read_timeout failed: {err}");
+        }
+
+        // Exact cap read slice: never read beyond MAX_REQUEST_BYTES + 1 (0-byte overshoot).
+        let max_read = chunk
+            .len()
+            .min((MAX_REQUEST_BYTES + 1).saturating_sub(buf.len()));
+        if max_read == 0 {
+            return header_too_large_outcome();
+        }
+        let Some(read_slice) = chunk.get_mut(..max_read) else {
+            return header_too_large_outcome();
+        };
+
+        match stream.read(read_slice) {
             Ok(0) => {
                 if buf.is_empty() {
                     return ReadRequestOutcome::EmptyClose;
                 }
-                break;
+                // Premature EOF before `\r\n\r\n` terminator fails closed with 400 (Defect #6).
+                return bad_request_outcome("incomplete HTTP request headers");
             }
             Ok(n) => {
+                let prev_len = buf.len();
                 let Some(slice) = chunk.get(..n) else {
-                    return ReadRequestOutcome::ImmediateResponse {
-                        response: json_error(400, "Bad Request", "malformed request chunk"),
-                        is_head: false,
-                    };
+                    return bad_request_outcome("malformed request chunk");
                 };
                 buf.extend_from_slice(slice);
-                if find_header_end(&buf).is_some() {
+
+                // O(N) incremental terminator scan across chunk boundaries (Defect #4).
+                let scan_start = prev_len.saturating_sub(3);
+                if let Some(tail) = buf.get(scan_start..)
+                    && let Some(rel) = find_crlf_header_end(tail)
+                {
+                    let end_pos = scan_start + rel;
+                    if end_pos + 4 > MAX_REQUEST_BYTES {
+                        return header_too_large_outcome();
+                    }
+                    header_end = Some(end_pos);
                     break;
                 }
                 if buf.len() > MAX_REQUEST_BYTES {
-                    return ReadRequestOutcome::ImmediateResponse {
-                        response: json_error(
-                            431,
-                            "Request Header Fields Too Large",
-                            "HTTP request headers exceed 16 KiB limit",
-                        ),
-                        is_head: false,
-                    };
+                    return header_too_large_outcome();
                 }
             }
-            Err(_) => {
-                if buf.is_empty() {
-                    return ReadRequestOutcome::EmptyClose;
-                }
-                return ReadRequestOutcome::ImmediateResponse {
-                    response: json_error(408, "Request Timeout", "timed out reading HTTP request"),
-                    is_head: false,
-                };
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // Loop head re-evaluates `stop_flag` and monotonic `deadline`.
+                continue;
             }
+            Err(_) => return ReadRequestOutcome::EmptyClose,
         }
     }
 
-    let header_end = find_header_end(&buf).unwrap_or(buf.len());
-    let Some(header_bytes) = buf.get(..header_end) else {
-        return ReadRequestOutcome::ImmediateResponse {
-            response: json_error(400, "Bad Request", "invalid HTTP request headers"),
-            is_head: false,
-        };
+    let Some(end_pos) = header_end else {
+        return bad_request_outcome("incomplete HTTP request headers");
+    };
+    let Some(header_bytes) = buf.get(..end_pos) else {
+        return bad_request_outcome("invalid HTTP request headers");
     };
     let Ok(header_str) = std::str::from_utf8(header_bytes) else {
-        return ReadRequestOutcome::ImmediateResponse {
-            response: json_error(400, "Bad Request", "HTTP request headers must be UTF-8"),
-            is_head: false,
-        };
-    };
-    let Some(request_line) = header_str.lines().next() else {
-        return ReadRequestOutcome::EmptyClose;
+        return bad_request_outcome("HTTP request headers must be UTF-8");
     };
 
-    let mut parts = request_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    parse_http_headers(header_str, state)
+}
+
+fn timeout_outcome(buf: &[u8]) -> ReadRequestOutcome {
+    if buf.is_empty() {
+        ReadRequestOutcome::EmptyClose
+    } else {
+        ReadRequestOutcome::ImmediateResponse {
+            response: json_error(408, "Request Timeout", "timed out reading HTTP request"),
+            is_head: false,
+        }
+    }
+}
+
+fn bad_request_outcome(message: &str) -> ReadRequestOutcome {
+    ReadRequestOutcome::ImmediateResponse {
+        response: json_error(400, "Bad Request", message),
+        is_head: false,
+    }
+}
+
+fn header_too_large_outcome() -> ReadRequestOutcome {
+    ReadRequestOutcome::ImmediateResponse {
+        response: json_error(
+            431,
+            "Request Header Fields Too Large",
+            "HTTP request headers exceed 16 KiB limit",
+        ),
+        is_head: false,
+    }
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn parse_http_headers(header_str: &str, state: &BoardState) -> ReadRequestOutcome {
+    let mut lines = header_str.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return ReadRequestOutcome::EmptyClose;
+    };
+    if request_line.is_empty() || request_line.contains('\r') || request_line.contains('\n') {
+        return bad_request_outcome("malformed HTTP request line");
+    }
+
+    // Strict RFC 9112 single-SP request line: METHOD SP origin-form SP HTTP/1.{0,1}
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
     else {
+        return bad_request_outcome("malformed HTTP request line");
+    };
+    if method.is_empty() || !method.bytes().all(is_http_token_byte) {
+        return bad_request_outcome("invalid HTTP method token");
+    }
+    if !target.starts_with('/') || target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return bad_request_outcome("invalid HTTP request target");
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return bad_request_outcome("unsupported HTTP version");
+    }
+
+    let mut host_header: Option<&str> = None;
+    for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return bad_request_outcome("bare CR or LF in HTTP header");
+        }
+        let Some((name, raw_value)) = line.split_once(':') else {
+            return bad_request_outcome("malformed HTTP header line");
+        };
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return bad_request_outcome("invalid HTTP header field name");
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                return bad_request_outcome("duplicate Host header");
+            }
+            host_header = Some(raw_value);
+        }
+    }
+
+    // RFC 9112 §3.2 mandatory Host validation + DNS-rebinding allowlist.
+    let Some(raw_host) = host_header else {
+        return bad_request_outcome("missing Host header");
+    };
+    let Ok((normalized_host, host_port)) = parse_host_header(raw_host) else {
+        return bad_request_outcome("malformed Host header");
+    };
+    if !state.allowed_hosts.contains(&normalized_host) {
         return ReadRequestOutcome::ImmediateResponse {
-            response: json_error(400, "Bad Request", "malformed HTTP request line"),
+            response: json_error(
+                403,
+                "Forbidden",
+                "disallowed Host header (DNS rebinding protection)",
+            ),
             is_head: false,
         };
-    };
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+    }
+    if let Some(port) = host_port
+        && port != state.bound_port
+    {
         return ReadRequestOutcome::ImmediateResponse {
-            response: json_error(400, "Bad Request", "unsupported HTTP request syntax"),
+            response: json_error(
+                403,
+                "Forbidden",
+                "disallowed Host port (DNS rebinding protection)",
+            ),
             is_head: false,
         };
     }
@@ -543,14 +872,123 @@ fn read_http_request(stream: &mut TcpStream) -> ReadRequestOutcome {
     })
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some(pos);
+fn parse_strict_port(raw_port: &str) -> Result<u16, ()> {
+    if raw_port.is_empty() || !raw_port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
     }
-    buf.windows(2).position(|w| w == b"\n\n")
+    raw_port.parse::<u16>().map_err(|_| ())
 }
 
-fn write_response(mut stream: TcpStream, resp: &HttpResponse, is_head: bool) {
+fn parse_host_header(raw_value: &str) -> Result<(String, Option<u16>), ()> {
+    let trimmed = raw_value.trim_matches([' ', '\t']);
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'@' | b'\\'))
+    {
+        return Err(());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_str, after_bracket)) = rest.split_once(']') else {
+            return Err(());
+        };
+        let ip = ip_str.parse::<Ipv6Addr>().map_err(|_| ())?;
+        let port = if after_bracket.is_empty() {
+            None
+        } else if let Some(port_str) = after_bracket.strip_prefix(':') {
+            Some(parse_strict_port(port_str)?)
+        } else {
+            return Err(());
+        };
+        return Ok((format!("[{ip}]"), port));
+    }
+
+    let (host_part, port) = if let Some((h, p)) = trimmed.split_once(':') {
+        if p.contains(':') {
+            return Err(());
+        }
+        (h, Some(parse_strict_port(p)?))
+    } else {
+        (trimmed, None)
+    };
+    if host_part.is_empty()
+        || !host_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(());
+    }
+    let normalized = host_part
+        .strip_suffix('.')
+        .unwrap_or(host_part)
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(());
+    }
+    Ok((normalized, port))
+}
+
+fn find_crlf_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn write_all_bounded(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        if stop_flag.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                ErrorKind::Interrupted,
+                "factor board stopping during response write",
+            ));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "factor board response write deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "factor board response write deadline exceeded",
+            ));
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(WORKER_STOP_POLL)));
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "peer closed connection during response write",
+                ));
+            }
+            Ok(n) => {
+                let Some(rest) = data.get(n..) else {
+                    return Ok(());
+                };
+                data = rest;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_response_bounded(
+    mut stream: TcpStream,
+    resp: &HttpResponse,
+    is_head: bool,
+    timeout: Duration,
+    stop_flag: &AtomicBool,
+) {
+    let deadline = Instant::now() + timeout;
     let mut header = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nContent-Security-Policy: {}\r\n",
         resp.status_code,
@@ -567,13 +1005,13 @@ fn write_response(mut stream: TcpStream, resp: &HttpResponse, is_head: bool) {
     }
     header.push_str("Connection: close\r\n\r\n");
 
-    if let Err(err) = stream.write_all(header.as_bytes()) {
+    if let Err(err) = write_all_bounded(&mut stream, header.as_bytes(), deadline, stop_flag) {
         tracing::debug!("factor board response header write failed: {err}");
         return;
     }
     if !is_head
         && !resp.body.is_empty()
-        && let Err(err) = stream.write_all(&resp.body)
+        && let Err(err) = write_all_bounded(&mut stream, &resp.body, deadline, stop_flag)
     {
         tracing::debug!("factor board response body write failed: {err}");
         return;
@@ -767,6 +1205,10 @@ fn handle_assets(state: &BoardState) -> HttpResponse {
     };
     assets.sort();
     assets.dedup();
+    match state.warehouses.lock() {
+        Ok(mut guard) => guard.retain(|key, _| assets.iter().any(|candidate| candidate == key)),
+        Err(_) => return cache_poison_500(),
+    }
     let default_asset = state
         .default_asset_class
         .as_ref()
@@ -881,11 +1323,8 @@ fn handle_asset_factors(
         None => DEFAULT_FACTORS_LIMIT,
     };
 
-    let summary = match wh.summary() {
-        Ok(s) => s,
-        Err(err) => return map_warehouse_error_response(&err),
-    };
-    let mut page = match wh.list_filtered(
+    // Single-snapshot atomic read guarantees consistent summary & records (Defect #5).
+    let (summary, mut page) = match wh.summary_and_list_filtered(
         status,
         freshness,
         family_id,
@@ -896,7 +1335,7 @@ fn handle_asset_factors(
         after_release_id,
         limit,
     ) {
-        Ok(p) => p,
+        Ok(pair) => pair,
         Err(err) => return map_warehouse_error_response(&err),
     };
 
@@ -935,16 +1374,13 @@ fn handle_factor_detail(state: &BoardState, asset: &str, release_id: &str) -> Ht
         Err(resp) => return resp,
     };
 
-    let record = match wh.get(release_id) {
-        Ok(r) => r,
-        Err(err) => return map_warehouse_error_response(&err),
-    };
-    let history = match wh.history(release_id, None, MAX_DETAIL_HISTORY_LIMIT) {
-        Ok(h) => h,
-        Err(err) => return map_warehouse_error_response(&err),
-    };
-    let aliases = match wh.aliases(release_id, None, MAX_DETAIL_ALIASES_LIMIT) {
-        Ok(a) => a,
+    // Single-snapshot atomic read guarantees coherent (record, history, aliases) (Defect #5).
+    let (record, history, aliases) = match wh.detail_snapshot(
+        release_id,
+        MAX_DETAIL_HISTORY_LIMIT,
+        MAX_DETAIL_ALIASES_LIMIT,
+    ) {
+        Ok(snapshot) => snapshot,
         Err(err) => return map_warehouse_error_response(&err),
     };
 
@@ -989,3 +1425,350 @@ fn handle_corr_matrix(
 
 /// Self-contained zero-CDN institutional Factor Board dashboard served at `GET /`.
 const FACTOR_BOARD_HTML: &str = include_str!("../../assets/factor_board.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Shutdown;
+    use std::sync::Barrier;
+
+    fn send_raw_http(addr: (&str, u16), raw_request: &[u8]) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(raw_request).unwrap();
+        stream.flush().unwrap();
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split(' ').nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    #[test]
+    fn http_security_host_rebinding_eof_oversize_and_malformed_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = FactorBoardServer::start(FactorBoardConfig {
+            store_dir: dir.path().to_path_buf(),
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            default_asset_class: None,
+        })
+        .unwrap();
+        let port = server.port();
+
+        // Allowed loopback Host variants -> 200 OK.
+        for valid_host in [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+            "127.0.0.1".to_string(),
+            "LOCALHOST".to_string(),
+        ] {
+            let req = format!("GET /api/health HTTP/1.1\r\nHost: {valid_host}\r\n\r\n");
+            let (status, _) = send_raw_http(("127.0.0.1", port), req.as_bytes());
+            assert_eq!(status, 200, "allowed host {valid_host} must succeed");
+        }
+
+        // Foreign Host (DNS rebinding) & wrong port -> 403 Forbidden.
+        for bad_host in [
+            format!("evil.example:{port}"),
+            format!("127.0.0.1.attacker.test:{port}"),
+            format!("127.0.0.1:{}", port.wrapping_add(1).max(1)),
+        ] {
+            let req = format!("GET /api/health HTTP/1.1\r\nHost: {bad_host}\r\n\r\n");
+            let (status, _) = send_raw_http(("127.0.0.1", port), req.as_bytes());
+            assert_eq!(status, 403, "disallowed host {bad_host} must return 403");
+        }
+
+        // Missing Host -> 400 Bad Request.
+        let (status, _) = send_raw_http(("127.0.0.1", port), b"GET /api/health HTTP/1.1\r\n\r\n");
+        assert_eq!(status, 400);
+
+        // Duplicate Host -> 400 Bad Request.
+        let dup_host = format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: localhost:{port}\r\n\r\n"
+        );
+        let (status, _) = send_raw_http(("127.0.0.1", port), dup_host.as_bytes());
+        assert_eq!(status, 400);
+
+        // Malformed request line (tab delimiter, HTTP/1.9, absolute-URI target) -> 400.
+        for bad_req in [
+            format!("GET\t/api/health\tHTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!("GET /api/health HTTP/1.9\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!(
+                "GET http://127.0.0.1:{port}/api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+            format!("GET /api/health HTTP/1.1\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ] {
+            let (status, _) = send_raw_http(("127.0.0.1", port), bad_req.as_bytes());
+            assert_eq!(status, 400, "malformed request {bad_req:?} must return 400");
+        }
+
+        // Premature EOF without `\r\n\r\n` -> 400 Bad Request.
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let partial = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+            stream.write_all(partial.as_bytes()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let mut resp = Vec::new();
+            let _ = stream.read_to_end(&mut resp);
+            let first_line = String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                first_line.contains(" 400 "),
+                "premature EOF must return 400, got: {first_line:?}"
+            );
+        }
+
+        // Exact boundary: 16_384-byte request succeeds (200), 16_385-byte request fails (431).
+        let prefix = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: ");
+        let suffix = "\r\n\r\n";
+        let exact_pad_len = MAX_REQUEST_BYTES - prefix.len() - suffix.len();
+        let exact_req = format!("{prefix}{}{suffix}", "a".repeat(exact_pad_len));
+        assert_eq!(exact_req.len(), MAX_REQUEST_BYTES);
+        let (status, _) = send_raw_http(("127.0.0.1", port), exact_req.as_bytes());
+        assert_eq!(status, 200, "exact 16_384-byte request must succeed");
+
+        let over_req = format!("{prefix}{}{suffix}", "a".repeat(exact_pad_len + 1));
+        assert_eq!(over_req.len(), MAX_REQUEST_BYTES + 1);
+        let (status, _) = send_raw_http(("127.0.0.1", port), over_req.as_bytes());
+        assert_eq!(status, 431, "16_385-byte request must return 431");
+
+        server.stop();
+        assert!(!server.is_running());
+    }
+
+    #[test]
+    fn slowloris_absolute_deadline_rejects_trickling_client_with_408() {
+        assert_eq!(IO_TIMEOUT, Duration::from_secs(5));
+        let dir = tempfile::tempdir().unwrap();
+        let server = FactorBoardServer::start_internal(
+            FactorBoardConfig {
+                store_dir: dir.path().to_path_buf(),
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                default_asset_class: None,
+            },
+            Duration::from_millis(350),
+            MAX_CONCURRENT_CONNECTIONS,
+        )
+        .unwrap();
+        let port = server.port();
+
+        let started = Instant::now();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        // Trickle 1 byte every 60ms (faster than WORKER_STOP_POLL=100ms, slower than completion).
+        let trickle = b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ";
+        for &byte in trickle {
+            if stream.write_all(&[byte]).is_err() {
+                break;
+            }
+            let _ = stream.flush();
+            if started.elapsed() > Duration::from_millis(550) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let elapsed = started.elapsed();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 408 "),
+            "trickling Slowloris client must receive 408, got: {text:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Slowloris connection must terminate near deadline, took {elapsed:?}"
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn concurrent_requests_saturation_503_and_clean_worker_join_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        // Small connection limit (4) makes saturation deterministic without heavy socket load.
+        let server = FactorBoardServer::start_internal(
+            FactorBoardConfig {
+                store_dir: dir.path().to_path_buf(),
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                default_asset_class: None,
+            },
+            Duration::from_secs(5),
+            4,
+        )
+        .unwrap();
+        let port = server.port();
+
+        // 1. Concurrent burst of valid requests completes cleanly.
+        let n_clients = 12usize;
+        let barrier = Arc::new(Barrier::new(n_clients));
+        let mut handles = Vec::with_capacity(n_clients);
+        for _ in 0..n_clients {
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let req = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+                let (status, _) = send_raw_http(("127.0.0.1", port), req.as_bytes());
+                assert!(matches!(status, 200 | 503));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // 2. Hold all 4 permits with idle open sockets; 5th client receives 503 promptly.
+        let mut held_sockets = Vec::new();
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"GET /").unwrap();
+            s.flush().unwrap();
+            held_sockets.push(s);
+        }
+        // Wait briefly for accept_loop to hand all 4 sockets to workers.
+        thread::sleep(Duration::from_millis(80));
+        let req = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let (status, _) = send_raw_http(("127.0.0.1", port), req.as_bytes());
+        assert_eq!(status, 503, "5th concurrent client must receive 503");
+
+        // 3. Call stop() WHILE all 4 slow connections are still held open:
+        //    must cleanly signal workers, join every handle within <1s, and release the listener.
+        let stop_started = Instant::now();
+        server.stop();
+        let stop_elapsed = stop_started.elapsed();
+        assert!(!server.is_running());
+        assert!(
+            stop_elapsed < Duration::from_secs(1),
+            "stop() with active slow workers must finish promptly, took {stop_elapsed:?}"
+        );
+        drop(held_sockets);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn ipv6_url_normalization_avoids_double_brackets() {
+        let dir = tempfile::tempdir().unwrap();
+        // Test bracketed and bare IPv6 host normalization if IPv6 loopback is available.
+        for host_input in ["::1", "[::1]"] {
+            if let Ok(server) = FactorBoardServer::start(FactorBoardConfig {
+                store_dir: dir.path().to_path_buf(),
+                host: host_input.to_string(),
+                port: 0,
+                default_asset_class: None,
+            }) {
+                assert_eq!(server.host(), "::1");
+                assert_eq!(server.url(), format!("http://[::1]:{}/", server.port()));
+                let req = format!(
+                    "GET /api/health HTTP/1.1\r\nHost: [::1]:{}\r\n\r\n",
+                    server.port()
+                );
+                let (status, _) = send_raw_http(("::1", server.port()), req.as_bytes());
+                assert_eq!(status, 200);
+                server.stop();
+            }
+        }
+    }
+
+    #[test]
+    fn cache_evicts_deleted_assets_and_fails_closed_500_on_lock_poison() {
+        use super::super::declarative_warehouse::{
+            DeclarativeCandidateInput, DeclarativeWarehouseConfig,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("wh_store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let wh = DeclarativeFactorWarehouse::new(DeclarativeWarehouseConfig {
+            store_dir: store_dir.clone(),
+            asset_class: "ephemeral_asset".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        // Persist factor_warehouse_v1.json on disk via a metadata reservation.
+        let cand: DeclarativeCandidateInput = serde_json::from_value(serde_json::json!({
+            "name": "cache_eviction_probe",
+            "expression": "cs_rank(close)",
+            "universe": null,
+            "direction": "long",
+            "role": "context",
+            "pillar": "liquidity",
+            "hypothesis": "synthetic cache eviction probe",
+            "tags": ["probe"],
+            "market": "ephemeral_asset",
+            "supersedes": null,
+            "revision_reason": null,
+            "truncation_max_diff": null,
+            "paper_vs_live_gap": null,
+            "max_peer_corr": null,
+        }))
+        .unwrap();
+        let _ = wh.reserve(&cand).unwrap();
+
+        let state = BoardState {
+            store_dir: store_dir.clone(),
+            default_asset_class: None,
+            allowed_hosts: BTreeSet::from(["127.0.0.1".to_string()]),
+            bound_port: 8765,
+            request_timeout: IO_TIMEOUT,
+            warehouses: Mutex::new(BTreeMap::new()),
+        };
+
+        // Populate cache for existing asset class.
+        let opened = state.open_verified_warehouse("ephemeral_asset");
+        assert!(opened.is_ok());
+        assert!(
+            state
+                .warehouses
+                .lock()
+                .unwrap()
+                .contains_key("ephemeral_asset")
+        );
+
+        // Delete asset class directory from disk; next lookup returns 404 AND evicts stale Arc.
+        std::fs::remove_dir_all(store_dir.join("ephemeral_asset")).unwrap();
+        let err_resp = state
+            .open_verified_warehouse("ephemeral_asset")
+            .err()
+            .unwrap();
+        assert_eq!(err_resp.status_code, 404);
+        assert!(
+            !state
+                .warehouses
+                .lock()
+                .unwrap()
+                .contains_key("ephemeral_asset"),
+            "404 lookup must evict stale cached warehouse handle"
+        );
+
+        // Poison the warehouses mutex and assert fail-closed 500 Internal Server Error.
+        let poisoned_state = Arc::new(state);
+        let poison_clone = Arc::clone(&poisoned_state);
+        let _ = thread::spawn(move || {
+            let _guard = poison_clone.warehouses.lock().unwrap();
+            panic!("intentional test poison");
+        })
+        .join();
+        let resp = handle_assets(&poisoned_state);
+        assert_eq!(resp.status_code, 500);
+    }
+}

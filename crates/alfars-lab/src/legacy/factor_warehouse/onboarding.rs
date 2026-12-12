@@ -125,8 +125,8 @@ pub enum OnboardingEvaluation {
 impl OnboardingEvaluation {
     fn chronology(self) -> Result<(DateRange, i32), LabError> {
         match self {
-            Self::DailyLibrary => Ok((range(civil(2025, 1, 2), civil(2026, 9, 18))?, 2024)),
-            Self::Pre2020Lgbm => Ok((range(civil(2018, 1, 2), civil(2019, 12, 31))?, 2017)),
+            Self::DailyLibrary => Ok((range(civil(2025, 1, 2)?, civil(2026, 9, 18)?)?, 2024)),
+            Self::Pre2020Lgbm => Ok((range(civil(2018, 1, 2)?, civil(2019, 12, 31)?)?, 2017)),
         }
     }
 }
@@ -977,120 +977,6 @@ fn save_progress(
     )
 }
 
-#[test]
-#[ignore = "requires the public repair test's retained genuine completed checkpoints"]
-fn factor_library_onboarding_suspended_start_real() {
-    fn backtest(
-        store: &FactorWarehouseStore,
-        candidate: &OnboardingCandidate,
-    ) -> records::FactorBacktestRecord {
-        let checkpoint = store
-            .checkpoint(&candidate.checkpoint_key)
-            .unwrap()
-            .unwrap();
-        let artifact = checkpoint
-            .artifacts
-            .iter()
-            .find(|m| m.artifact_kind == "factor-backtest-record")
-            .unwrap();
-        let mut reader = store
-            .open_checkpoint_artifact(&checkpoint, &artifact.id)
-            .unwrap();
-        let mut json = String::new();
-        reader.read_to_string(&mut json).unwrap();
-        records::FactorBacktestRecord::decode(&json).expect("decode test backtest record") // policy: allow-expect
-    }
-    let path = std::path::PathBuf::from(
-        std::env::var_os("ALFARS_TEST_ONBOARDING_REPAIRED_CONFIG").unwrap(),
-    );
-    let (config, _) = factor_research::load_factor_warehouse_config(&path)
-        .unwrap()
-        .unwrap();
-    let projection: OnboardingPlan =
-        serde_json::from_slice(&std::fs::read(path.with_file_name("repaired-plan.json")).unwrap())
-            .unwrap();
-    let store = FactorWarehouseStore::open(&config).unwrap();
-    let repaired = load_plan(&store, &projection.plan_id).unwrap();
-    let prior = load_plan(
-        &store,
-        &repaired.declaration_repair.as_ref().unwrap().plan_id,
-    )
-    .unwrap();
-    assert_eq!(
-        repaired.cohort.test_declaration_fingerprint,
-        factor_research::strict_test_declaration(&repaired.request).expect("repaired test decl") // policy: allow-expect
-    );
-    for ordinal in 0..3 {
-        let actual = backtest(&store, &repaired.projection.candidates[ordinal]);
-        assert_eq!(
-            actual.test_declaration_fingerprint,
-            repaired.cohort.test_declaration_fingerprint
-        );
-        if ordinal < 2 {
-            let before = backtest(&store, &prior.projection.candidates[ordinal]);
-            assert_eq!(actual.dates, before.dates);
-            assert_eq!(actual.instruments, before.instruments);
-            for (new, old) in [
-                (
-                    &actual.result.executed_delta.quantities,
-                    &before.result.executed_delta.quantities,
-                ),
-                (
-                    &actual.result.ending_position.quantities,
-                    &before.result.ending_position.quantities,
-                ),
-                (&actual.result.holding_pnl, &before.result.holding_pnl),
-                (&actual.result.trade_pnl, &before.result.trade_pnl),
-                (&actual.result.terminal_pnl, &before.result.terminal_pnl),
-                (&actual.result.commission, &before.result.commission),
-                (&actual.result.slippage, &before.result.slippage),
-                (&actual.result.net_pnl, &before.result.net_pnl),
-                (
-                    &actual.result.executed_turnover,
-                    &before.result.executed_turnover,
-                ),
-                (
-                    &actual.result.normalized_wealth,
-                    &before.result.normalized_wealth,
-                ),
-            ] {
-                assert_eq!(new.len(), old.len());
-                assert!(new.iter().zip(old).all(|(a, b)| a.to_bits() == b.to_bits()));
-            }
-        } else {
-            let i = actual
-                .instruments
-                .iter()
-                .position(|id| {
-                    *id == alfars_data::storage::sources::stable_instrument_id("600739.SH")
-                })
-                .unwrap();
-            let cell = actual.instruments.len() + i;
-            assert_eq!(actual.dates[1], TradingDate::from(civil(2010, 1, 5)));
-            assert_ne!(actual.long_short_weights.weights[cell], 0.0);
-            for index in [i, cell] {
-                assert_eq!(
-                    actual.state.cells[index].market,
-                    Some(alfars_data::legacy::research::MarketTradableState::Suspended)
-                );
-                assert_eq!(actual.result.executed_delta.quantities[index], 0.0);
-                assert_eq!(actual.result.ending_position.quantities[index], 0.0);
-                assert_eq!(actual.result.valuation_marks.prices[index], None);
-            }
-            assert!(
-                !actual
-                    .result
-                    .block_events
-                    .iter()
-                    .any(|e| e.date == actual.dates[1] && e.instrument == actual.instruments[i])
-            );
-        }
-    }
-    println!(
-        "REAL_SUSPENDED_START three owner joins; two full histories bitwise unchanged; 600739.SH empty/unmarked suspension has no fabricated mark or delta"
-    );
-}
-
 fn save_state<T: Serialize>(
     store: &FactorWarehouseStore,
     checkpoint: &WarehouseForeignId,
@@ -1155,8 +1041,12 @@ fn read_state<T: for<'de> Deserialize<'de> + Serialize>(
     Ok(Some(value))
 }
 
-fn civil(year: i32, month: u8, day: u8) -> Date {
-    Date::from_civil(year, month, day).expect("fixed valid calendar boundary")
+fn civil(year: i32, month: u8, day: u8) -> Result<Date, LabError> {
+    Date::from_civil(year, month, day).ok_or_else(|| {
+        invalid(format!(
+            "invalid calendar boundary {year:04}-{month:02}-{day:02}"
+        ))
+    })
 }
 fn range(start: Date, end: Date) -> Result<DateRange, LabError> {
     DateRange::new(start, end).ok_or_else(|| invalid("insufficient chronological coverage"))
@@ -1201,40 +1091,11 @@ fn onboarding_folds(
     (first_validation_year..=last_validation_year)
         .map(|year| {
             Ok(ChronologicalFold {
-                train: trading_range(admission_start, civil(year - 1, 12, 31))?,
-                validation: trading_range(civil(year, 1, 1), civil(year, 12, 31))?,
+                train: trading_range(admission_start, civil(year - 1, 12, 31)?)?,
+                validation: trading_range(civil(year, 1, 1)?, civil(year, 12, 31)?)?,
             })
         })
         .collect()
-}
-
-#[test]
-fn factor_library_onboarding_pre2020_calendar() {
-    let (holdout, end_year) = OnboardingEvaluation::Pre2020Lgbm.chronology().unwrap();
-    let (dates, _, _) = alfars_data::storage::sources::tushare::source::real_calendar_snapshot(
-        alfars_data::testkit::require_tushare_root("pre2020 calendar"),
-        range(civil(2010, 1, 1), holdout.end()).expect("valid pre2020 test range"), // policy: allow-expect
-    )
-    .unwrap();
-    assert_eq!(dates[0], civil(2010, 1, 4));
-    assert!(dates.contains(&holdout.start()));
-    assert_eq!(dates.last(), Some(&holdout.end()));
-    let folds = onboarding_folds(&dates, dates[0], end_year).unwrap();
-    assert_eq!(folds.len(), 3);
-    assert_eq!(folds[0].train.start, TradingDate::from(civil(2010, 1, 4)));
-    assert_eq!(folds[0].train.end, TradingDate::from(civil(2014, 12, 31)));
-    assert_eq!(
-        folds[2].validation.end,
-        TradingDate::from(civil(2017, 12, 29))
-    );
-    assert!(folds.iter().all(|f| {
-        f.train.end < f.validation.start && f.validation.end < TradingDate::from(holdout.start())
-    }));
-    assert!(onboarding_folds(&dates, civil(2013, 1, 4), end_year).is_err());
-    assert_eq!(
-        OnboardingEvaluation::DailyLibrary.chronology().unwrap(),
-        (range(civil(2025, 1, 2), civil(2026, 9, 18)).unwrap(), 2024)
-    );
 }
 
 pub(crate) fn guard_onboarding_family(
@@ -2303,7 +2164,7 @@ impl OnboardingInternalExt for AlfarsLab {
             .daily_factor_coverage(
                 &universe,
                 &required,
-                range(civil(2005, 4, 29), holdout.end())?,
+                range(civil(2005, 4, 29)?, holdout.end())?,
                 max_allocation_bytes,
             )
             .map_err(|e| invalid(format!("Data coverage: {e:?}")))?;
@@ -2857,5 +2718,169 @@ impl OnboardingInternalExt for AlfarsLab {
             &write_context,
         )?;
         Ok(projection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the public repair test's retained genuine completed checkpoints"]
+    fn factor_library_onboarding_suspended_start_real() {
+        fn backtest(
+            store: &FactorWarehouseStore,
+            candidate: &OnboardingCandidate,
+        ) -> records::FactorBacktestRecord {
+            let checkpoint = store
+                .checkpoint(&candidate.checkpoint_key)
+                .unwrap()
+                .unwrap();
+            let artifact = checkpoint
+                .artifacts
+                .iter()
+                .find(|m| m.artifact_kind == "factor-backtest-record")
+                .unwrap();
+            let mut reader = store
+                .open_checkpoint_artifact(&checkpoint, &artifact.id)
+                .unwrap();
+            let mut json = String::new();
+            reader.read_to_string(&mut json).unwrap();
+            records::FactorBacktestRecord::decode(&json).expect("decode test backtest record")
+        }
+        let path = std::path::PathBuf::from(
+            std::env::var_os("ALFARS_TEST_ONBOARDING_REPAIRED_CONFIG").unwrap(),
+        );
+        let (config, _) = factor_research::load_factor_warehouse_config(&path)
+            .unwrap()
+            .unwrap();
+        let projection: OnboardingPlan = serde_json::from_slice(
+            &std::fs::read(path.with_file_name("repaired-plan.json")).unwrap(),
+        )
+        .unwrap();
+        let store = FactorWarehouseStore::open(&config).unwrap();
+        let repaired = load_plan(&store, &projection.plan_id).unwrap();
+        let prior = load_plan(
+            &store,
+            &repaired.declaration_repair.as_ref().unwrap().plan_id,
+        )
+        .unwrap();
+        assert_eq!(
+            repaired.cohort.test_declaration_fingerprint,
+            factor_research::strict_test_declaration(&repaired.request)
+                .expect("repaired test decl")
+        );
+        for ordinal in 0..3 {
+            let actual = backtest(&store, &repaired.projection.candidates[ordinal]);
+            assert_eq!(
+                actual.test_declaration_fingerprint,
+                repaired.cohort.test_declaration_fingerprint
+            );
+            if ordinal < 2 {
+                let before = backtest(&store, &prior.projection.candidates[ordinal]);
+                assert_eq!(actual.dates, before.dates);
+                assert_eq!(actual.instruments, before.instruments);
+                for (new, old) in [
+                    (
+                        &actual.result.executed_delta.quantities,
+                        &before.result.executed_delta.quantities,
+                    ),
+                    (
+                        &actual.result.ending_position.quantities,
+                        &before.result.ending_position.quantities,
+                    ),
+                    (&actual.result.holding_pnl, &before.result.holding_pnl),
+                    (&actual.result.trade_pnl, &before.result.trade_pnl),
+                    (&actual.result.terminal_pnl, &before.result.terminal_pnl),
+                    (&actual.result.commission, &before.result.commission),
+                    (&actual.result.slippage, &before.result.slippage),
+                    (&actual.result.net_pnl, &before.result.net_pnl),
+                    (
+                        &actual.result.executed_turnover,
+                        &before.result.executed_turnover,
+                    ),
+                    (
+                        &actual.result.normalized_wealth,
+                        &before.result.normalized_wealth,
+                    ),
+                ] {
+                    assert_eq!(new.len(), old.len());
+                    assert!(new.iter().zip(old).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            } else {
+                let i = actual
+                    .instruments
+                    .iter()
+                    .position(|id| {
+                        *id == alfars_data::storage::sources::stable_instrument_id("600739.SH")
+                    })
+                    .unwrap();
+                let cell = actual.instruments.len() + i;
+                assert_eq!(
+                    actual.dates[1],
+                    TradingDate::from(civil(2010, 1, 5).unwrap())
+                );
+                assert_ne!(actual.long_short_weights.weights[cell], 0.0);
+                for index in [i, cell] {
+                    assert_eq!(
+                        actual.state.cells[index].market,
+                        Some(alfars_data::legacy::research::MarketTradableState::Suspended)
+                    );
+                    assert_eq!(actual.result.executed_delta.quantities[index], 0.0);
+                    assert_eq!(actual.result.ending_position.quantities[index], 0.0);
+                    assert_eq!(actual.result.valuation_marks.prices[index], None);
+                }
+                assert!(
+                    !actual
+                        .result
+                        .block_events
+                        .iter()
+                        .any(|e| e.date == actual.dates[1] && e.instrument == actual.instruments[i])
+                );
+            }
+        }
+        println!(
+            "REAL_SUSPENDED_START three owner joins; two full histories bitwise unchanged; 600739.SH empty/unmarked suspension has no fabricated mark or delta"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Tushare lake"]
+    fn factor_library_onboarding_pre2020_calendar() {
+        let (holdout, end_year) = OnboardingEvaluation::Pre2020Lgbm.chronology().unwrap();
+        let (dates, _, _) = alfars_data::storage::sources::tushare::source::real_calendar_snapshot(
+            alfars_data::testkit::require_tushare_root("pre2020 calendar"),
+            range(civil(2010, 1, 1).unwrap(), holdout.end()).expect("valid pre2020 test range"),
+        )
+        .unwrap();
+        assert_eq!(dates[0], civil(2010, 1, 4).unwrap());
+        assert!(dates.contains(&holdout.start()));
+        assert_eq!(dates.last(), Some(&holdout.end()));
+        let folds = onboarding_folds(&dates, dates[0], end_year).unwrap();
+        assert_eq!(folds.len(), 3);
+        assert_eq!(
+            folds[0].train.start,
+            TradingDate::from(civil(2010, 1, 4).unwrap())
+        );
+        assert_eq!(
+            folds[0].train.end,
+            TradingDate::from(civil(2014, 12, 31).unwrap())
+        );
+        assert_eq!(
+            folds[2].validation.end,
+            TradingDate::from(civil(2017, 12, 29).unwrap())
+        );
+        assert!(folds.iter().all(|f| {
+            f.train.end < f.validation.start
+                && f.validation.end < TradingDate::from(holdout.start())
+        }));
+        assert!(onboarding_folds(&dates, civil(2013, 1, 4).unwrap(), end_year).is_err());
+        assert_eq!(
+            OnboardingEvaluation::DailyLibrary.chronology().unwrap(),
+            (
+                range(civil(2025, 1, 2).unwrap(), civil(2026, 9, 18).unwrap()).unwrap(),
+                2024
+            )
+        );
     }
 }

@@ -92,7 +92,7 @@ impl Unit {
     }
 
     pub(crate) fn log_hit(&self, kind: &str) {
-        eprintln!(
+        tracing::debug!(
             "RESEARCH_CACHE_IDENTITY kind={kind} producer={} consumer={} unit={}",
             self.producer,
             alfars_core::provenance::source_build_id(),
@@ -219,7 +219,7 @@ pub(crate) fn fit<T: Serialize>(
             verify_fit_rejections(identity, &unit, &result)?;
         }
         unit.log_hit("fit");
-        eprintln!("RESEARCH_CACHE_HIT kind=fit rows={rows}");
+        tracing::debug!("RESEARCH_CACHE_HIT kind=fit rows={rows}");
         return Ok(result);
     }
     if std::env::var("ALFARS_RESEARCH_CACHE_MODE").as_deref() == Ok("require-hit") {
@@ -247,7 +247,7 @@ pub(crate) fn fit<T: Serialize>(
         output.get_ref().sync_all().map_err(invalid)?;
         fit_digest(alfars_core::provenance::source_build_id(), &result)
     })?;
-    eprintln!("RESEARCH_CACHE_PUBLISHED kind=fit rows={rows}");
+    tracing::debug!("RESEARCH_CACHE_PUBLISHED kind=fit rows={rows}");
     Ok(result)
 }
 

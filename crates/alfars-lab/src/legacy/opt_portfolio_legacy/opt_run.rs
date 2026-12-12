@@ -328,7 +328,10 @@ impl OptAccountSourceBinding {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy Opt account source commitment hashes all canonical Opt binding fields explicitly"
+)]
 fn opt_account_source_commitment(
     request_fingerprint: &str,
     strat_fingerprint: &str,
@@ -429,7 +432,7 @@ fn opt_run_id_from_endpoints(
     comparison: &OptCmpReport,
     book: &Book,
     account_source_commitment: Option<&str>,
-) -> OptRunId {
+) -> Result<OptRunId, LabError> {
     let mut identity = Sha256::new();
     identity.update(b"alfars.opt-run\0");
     for value in [
@@ -446,7 +449,8 @@ fn opt_run_id_from_endpoints(
     if let Some(commitment) = account_source_commitment {
         push_str(&mut identity, commitment);
     }
-    OptRunId::parse(&finish(identity)).expect("SHA-256 OptRunId")
+    OptRunId::parse(&finish(identity))
+        .map_err(|e| LabError::Internal(format!("SHA-256 OptRunId invalid: {e}")))
 }
 
 fn committed_opt_json_error(context: &'static str, error: impl std::fmt::Display) -> LabError {
@@ -680,7 +684,10 @@ fn committed_opt_walk_live_bytes(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy committed Opt DFS stack push checks memory budget alongside frame state"
+)]
 fn push_committed_opt_frame_owned_checked(
     work: &mut Vec<CommittedOptFrame>,
     id: String,
@@ -722,7 +729,10 @@ fn push_committed_opt_frame_owned_checked(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy committed Opt DFS visiting-set insertion tracks explicit memory budget accounting"
+)]
 fn push_committed_opt_visiting_checked(
     work: &Vec<CommittedOptFrame>,
     visiting: &mut Vec<String>,
@@ -754,7 +764,10 @@ fn push_committed_opt_visiting_checked(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy committed Opt DFS visited-set insertion tracks explicit memory budget accounting"
+)]
 fn push_committed_opt_visited_checked(
     work: &Vec<CommittedOptFrame>,
     visiting: &Vec<String>,
@@ -784,7 +797,10 @@ fn push_committed_opt_visited_checked(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy committed Opt DFS frame construction passes bounded traversal accumulators explicitly"
+)]
 fn push_committed_opt_frame(
     work: &mut Vec<CommittedOptFrame>,
     id: &str,
@@ -1235,7 +1251,7 @@ where
             &comparison,
             &book,
             account_commitment,
-        ) != run.id
+        )? != run.id
     {
         return Err(LabError::Internal(
             "OptRun committed endpoint set is incomplete or foreign".into(),
@@ -1821,7 +1837,12 @@ impl OptRunInternalExt for AlfarsLab {
                 .dates
                 .iter()
                 .position(|date| *date == style_date)
-                .expect("validated style row");
+                .ok_or_else(|| {
+                    LabError::Internal(format!(
+                        "style {:?} missing validated rebalance row",
+                        declaration.name
+                    ))
+                })?;
             for asset in 0..n {
                 let source_index = row * n + asset;
                 let target_index = asset * k + dimension;
@@ -2123,7 +2144,7 @@ impl OptRunInternalExt for AlfarsLab {
             &comparison,
             &book,
             Some(&account_source_commitment),
-        );
+        )?;
         let mut account_source = OptAccountSourceBinding {
             opt_run_id: id.clone(),
             request_fingerprint: preparation.request_fingerprint.clone(),
@@ -2564,7 +2585,7 @@ impl OptRunInternalExt for AlfarsLab {
             &recomputed_comparison,
             &recomputed_book,
             account_source_commitment,
-        );
+        )?;
         if recomputed_id != run.id
             || recomputed.output.problem() != &problem
             || recomputed.weight != weight
@@ -2629,8 +2650,9 @@ pub mod tests {
 
     use super::*;
     use crate::legacy::execution_legacy::LegacyLabExecutionExt;
+    use crate::legacy::factor_warehouse::warehouse_state_mut;
     use crate::legacy::opt_portfolio_legacy::LegacyLabOptExt;
-    use crate::legacy::task_graph::LegacyLabTaskGraphExt;
+    use crate::legacy::strat_legacy::LegacyLabStratExt;
 
     #[derive(Debug, Serialize, Deserialize)]
     struct AccountOptDecodeProbe {
@@ -3193,8 +3215,7 @@ pub mod tests {
             ));
         let corporate_owner = fixture
             .lab
-            .data_env
-            .as_ref()
+            .data_env_ref()
             .expect("bound real Data environment")
             .env
             .account_market_snapshot(
@@ -3220,7 +3241,9 @@ pub mod tests {
                     .expect("different Lab session cutoff"),
             )
             .expect("move the Lab session beyond the request-owned cutoff");
-        let rebalance_date = fixture.run.book().rebalance_dates()[0].date();
+        let rebalance_date =
+            alfars_core::time::Date::try_from(fixture.run.book().rebalance_dates()[0])
+                .expect("rebalance date");
         let request = alfars_executor::legacy::account_matrix::AccountBacktestRequest {
             ordered_opt_runs: vec![fixture.run.id().clone()],
             window: alfars_core::time::DateRange::new(rebalance_date, rebalance_date)
@@ -3276,8 +3299,9 @@ pub mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn lab_strat_to_neutral_book_real_data_restart() {
-        let fixture = real_opt_fixture();
+        let fixture = real_opt_fixture().unwrap();
         let reopened = fixture
             .lab
             .get_opt(fixture.run.id())
@@ -3288,28 +3312,38 @@ pub mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn strat_committed_downstream_restart_without_current_state() {
-        let mut fixture = real_opt_fixture();
+        let mut fixture = real_opt_fixture().unwrap();
         let strat_fingerprint = fixture.run.strat_fingerprint.clone();
-        let retained_data = fixture.lab.data_env.take();
-        let retained_warehouse = fixture.lab.factor_warehouse.take();
-        let retained_profile = fixture.lab.factor_research_profile.take();
+        let retained_data = fixture.lab.test_data_env_slot_mut().take();
+        let (retained_warehouse, retained_profile) = {
+            let ws = warehouse_state_mut(&mut fixture.lab);
+            (
+                ws.factor_warehouse.take(),
+                ws.factor_research_profile.take(),
+            )
+        };
         let replay = fixture.lab.reopen_strat_committed_for_portfolio(
             &strat_fingerprint,
             256 * 1024 * 1024,
             2 * 1024 * 1024 * 1024,
             0,
         );
-        fixture.lab.data_env = retained_data;
-        fixture.lab.factor_warehouse = retained_warehouse;
-        fixture.lab.factor_research_profile = retained_profile;
+        *fixture.lab.test_data_env_slot_mut() = retained_data;
+        {
+            let ws = warehouse_state_mut(&mut fixture.lab);
+            ws.factor_warehouse = retained_warehouse;
+            ws.factor_research_profile = retained_profile;
+        }
         replay.expect("committed Strat endpoint replay needs no current Data/config/warehouse");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn opt_restart_foreign_endpoint_and_edge_reject() {
-        let fixture = real_opt_fixture();
+        let fixture = real_opt_fixture().unwrap();
         let checkpoint_store = fixture.lab.checkpoint_store();
         let run_key = Checkpoint::new(format!("lab.opt.run.{}", fixture.run.id().as_str()));
         let original_run = checkpoint_store
@@ -3475,8 +3509,9 @@ pub mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn opt_book_weight_artifact_identity_and_prior_run_restart() {
-        let mut fixture = real_opt_fixture();
+        let mut fixture = real_opt_fixture().unwrap();
         let prior_id = fixture.run.id().clone();
         let prior_weight_id = fixture.run.weights_artifact().clone();
         let mut request = fixture.run.request.clone();
@@ -3546,8 +3581,9 @@ pub mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn lab_opt_to_account_backtest_real_data_restart() {
-        let mut fixture = real_opt_fixture();
+        let mut fixture = real_opt_fixture().unwrap();
         let roots = complete_real_research_bundle_roots(&mut fixture);
         let completed = roots.account;
         let exact_cap = roots.account_exact_cap;
@@ -3566,17 +3602,25 @@ pub mod tests {
         assert_eq!(reopened, completed);
         assert_eq!(reopened.ordered_opt_runs(), &[fixture.run.id().clone()]);
 
-        let retained_data = fixture.lab.data_env.take();
-        let retained_warehouse = fixture.lab.factor_warehouse.take();
-        let retained_profile = fixture.lab.factor_research_profile.take();
+        let retained_data = fixture.lab.test_data_env_slot_mut().take();
+        let (retained_warehouse, retained_profile) = {
+            let ws = warehouse_state_mut(&mut fixture.lab);
+            (
+                ws.factor_warehouse.take(),
+                ws.factor_research_profile.take(),
+            )
+        };
         let owner_only = fixture
             .lab
             .get_account_backtest(completed.id())
             .expect("T3 restart uses only committed owners, not current Data/config/warehouse");
         assert_eq!(owner_only, completed);
-        fixture.lab.data_env = retained_data;
-        fixture.lab.factor_warehouse = retained_warehouse;
-        fixture.lab.factor_research_profile = retained_profile;
+        *fixture.lab.test_data_env_slot_mut() = retained_data;
+        {
+            let ws = warehouse_state_mut(&mut fixture.lab);
+            ws.factor_warehouse = retained_warehouse;
+            ws.factor_research_profile = retained_profile;
+        }
 
         let checkpoints = fixture.lab.checkpoint_store();
         for key in [

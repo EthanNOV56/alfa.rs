@@ -189,14 +189,48 @@ pub(crate) fn write_sidecar_payload(
     payload: &impl serde::Serialize,
     path: &Path,
 ) -> Result<(), LabError> {
-    use std::io::Write;
-    let file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)
-        .map_err(invalid)?;
-    let mut writer = std::io::BufWriter::with_capacity(65536, file);
-    serde_json::to_writer(&mut writer, payload).map_err(invalid)?;
-    writer.flush().map_err(invalid)?;
-    writer.get_ref().sync_all().map_err(invalid)
+    let bytes = serde_json::to_vec(payload).map_err(invalid)?;
+    let options = alfars_persistence::atomic::AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    alfars_persistence::atomic::write_bytes_atomic(path, &bytes, &options).map_err(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_sidecar_payload_is_atomic_and_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("termination_sidecar.json");
+        let payload = serde_json::json!({
+            "policy": "public-termination-exit.v1",
+            "records": 3,
+        });
+        write_sidecar_payload(&payload, &target).unwrap();
+
+        let loaded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(loaded, payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "termination sidecar must be owner-only 0o600");
+        }
+
+        // Atomic overwrite preserves valid JSON with no torn state.
+        let updated = serde_json::json!({
+            "policy": "public-termination-exit.v1",
+            "records": 7,
+        });
+        write_sidecar_payload(&updated, &target).unwrap();
+        let reloaded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(reloaded, updated);
+    }
 }

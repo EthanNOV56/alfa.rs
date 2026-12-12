@@ -1749,7 +1749,6 @@ mod tests {
 
     use alfars_core::time::Date;
 
-    use super::super::LegacyLabStratExt;
     use super::*;
 
     #[derive(Debug, serde::Serialize, serde::Deserialize)]

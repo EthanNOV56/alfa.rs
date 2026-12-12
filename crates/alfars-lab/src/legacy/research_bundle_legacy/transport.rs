@@ -946,7 +946,8 @@ fn plan_archive<'a>(
     Ok(WritePlan {
         entries,
         central_offset,
-        central_size: u32::try_from(central_size).expect("prechecked classic central size"),
+        central_size: u32::try_from(central_size)
+            .map_err(|_| integrity("classic central directory size exceeds u32"))?,
         archive_size,
     })
 }
@@ -985,8 +986,10 @@ fn planned_archive_sha256(plan: &WritePlan<'_>) -> Result<[u8; 32], ResearchBund
 
 fn emit_archive(output: &mut impl Write, plan: &WritePlan<'_>) -> Result<(), ResearchBundleError> {
     for entry in &plan.entries {
-        let size = u32::try_from(entry.bytes.len()).expect("write plan checked member size");
-        let name_len = u16::try_from(entry.name.len()).expect("closed member name fits u16");
+        let size = u32::try_from(entry.bytes.len())
+            .map_err(|_| integrity("bundle member size exceeds u32"))?;
+        let name_len = u16::try_from(entry.name.len())
+            .map_err(|_| integrity("bundle member name length exceeds u16"))?;
         let mut header = [0_u8; LOCAL_HEADER_BYTES as usize];
         put_u32(&mut header, 0, LOCAL_SIGNATURE);
         put_u16(&mut header, 4, VERSION_NEEDED);
@@ -1003,8 +1006,10 @@ fn emit_archive(output: &mut impl Write, plan: &WritePlan<'_>) -> Result<(), Res
             .map_err(|error| io_error(format!("bundle local-member write failed: {error}")))?;
     }
     for entry in &plan.entries {
-        let size = u32::try_from(entry.bytes.len()).expect("write plan checked member size");
-        let name_len = u16::try_from(entry.name.len()).expect("closed member name fits u16");
+        let size = u32::try_from(entry.bytes.len())
+            .map_err(|_| integrity("bundle member size exceeds u32"))?;
+        let name_len = u16::try_from(entry.name.len())
+            .map_err(|_| integrity("bundle member name length exceeds u16"))?;
         let mut header = [0_u8; CENTRAL_HEADER_BYTES as usize];
         put_u32(&mut header, 0, CENTRAL_SIGNATURE);
         put_u16(&mut header, 4, VERSION_MADE_BY);
@@ -1024,7 +1029,8 @@ fn emit_archive(output: &mut impl Write, plan: &WritePlan<'_>) -> Result<(), Res
     }
     let mut eocd = [0_u8; EOCD_BYTES as usize];
     put_u32(&mut eocd, 0, EOCD_SIGNATURE);
-    let count = u16::try_from(plan.entries.len()).expect("write plan checked member count");
+    let count = u16::try_from(plan.entries.len())
+        .map_err(|_| integrity("bundle member count exceeds u16"))?;
     put_u16(&mut eocd, 8, count);
     put_u16(&mut eocd, 10, count);
     put_u32(&mut eocd, 12, plan.central_size);

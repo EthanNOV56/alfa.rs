@@ -989,7 +989,7 @@ impl AssembledDataEnv {
 
     /// Keep legacy unit harnesses independent of the private authenticated map.
     /// This test-only constructor cannot remove an assembled source restriction.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn legacy_test_parts(registry: DatasetRegistry, feed: Feed, archive: Arc<Archive>) -> Self {
         assert!(registry.research_only_sources().is_empty());
         Self {

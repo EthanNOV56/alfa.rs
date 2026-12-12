@@ -895,8 +895,14 @@ pub fn run_closed_loop_opt_backtest(
 
 #[cfg(test)]
 mod af153_154_156_tests {
+    use std::collections::BTreeMap;
+
+    use super::super::spec::{
+        ResearchCovModel, ResearchOptSolver, ResearchOptSpec, RiskBudgetsSpec,
+    };
     use super::*;
     use crate::pipeline::live_predict::{LiveOptExtras, solve_live_opt_step_with_extras};
+    use alfars_book::{GroupRiskBudgetSpec, group_labels_row_from_ids, resolve_group_risk_budgets};
 
     #[test]
     fn af153_ewma_spec_parsing_and_validation() {

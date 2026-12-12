@@ -144,7 +144,10 @@ impl Ord for ResearchBundleRoot {
 #[derive(Clone, Debug, PartialEq)]
 // CR-091 freezes these three unboxed public variants exactly. Boxing only the
 // largest record would change the Rust API and its cross-language projection.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Legacy ResearchBundleRootRecord is constructed once per bundle export/reopen boundary"
+)]
 pub enum ResearchBundleRootRecord {
     StratRun(StratRecord),
     OptRun(OptRunRecord),
@@ -1015,7 +1018,10 @@ fn checked_edge_ordinal(value: usize) -> Result<u32, ResearchBundleError> {
         .map_err(|_| resource_limit_u64("bundle_edge_ordinal", value as u64, u64::from(u32::MAX)))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy ResearchBundle graph builder threads checkpoint, limits, and edge accumulators explicitly"
+)]
 fn add_checkpoint_edge(
     graph: &mut DerivedResearchBundleGraph,
     from_prefix: &str,
@@ -1060,7 +1066,10 @@ fn add_checkpoint_edge(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy ResearchBundle graph builder threads external artifact descriptors and limits explicitly"
+)]
 fn add_external_edge(
     graph: &mut DerivedResearchBundleGraph,
     from_prefix: &str,
@@ -1115,7 +1124,10 @@ fn add_external_edge(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy ResearchBundle graph builder threads code hash metadata and byte budgets explicitly"
+)]
 fn add_code_hash(
     graph: &mut DerivedResearchBundleGraph,
     owner_prefix: &str,
@@ -1253,7 +1265,10 @@ fn canonical_roots(
     Ok(canonical)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy ResearchBundle Strat graph derivation preserves established provenance capture parameters"
+)]
 fn derive_strat_graph_from_source<'a, F>(
     lab: &AlfarsLab,
     fingerprint: &str,
@@ -1463,7 +1478,10 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy ResearchBundle Opt graph derivation preserves established provenance capture parameters"
+)]
 fn derive_opt_graph_from_source<'a, F>(
     lab: &AlfarsLab,
     root_id: &OptRunId,
@@ -1747,7 +1765,10 @@ where
     .map_err(|error| bundle_owner_error("committed Opt dependency walk", error))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy ResearchBundle Account graph derivation preserves established provenance capture parameters"
+)]
 fn derive_account_graph_from_source<'a, F>(
     lab: &AlfarsLab,
     id: &AccountBacktestId,
@@ -2860,12 +2881,20 @@ fn decode_lower_hex_sha256(value: &str) -> Result<[u8; 32], ResearchBundleError>
         let high = match pair[0] {
             b'0'..=b'9' => pair[0] - b'0',
             b'a'..=b'f' => pair[0] - b'a' + 10,
-            _ => unreachable!("validate_sha256 admitted only lowercase hexadecimal"),
+            _ => {
+                return Err(ResearchBundleError::Integrity {
+                    detail: "bundle_sha256 contains non-hexadecimal high nibble".into(),
+                });
+            }
         };
         let low = match pair[1] {
             b'0'..=b'9' => pair[1] - b'0',
             b'a'..=b'f' => pair[1] - b'a' + 10,
-            _ => unreachable!("validate_sha256 admitted only lowercase hexadecimal"),
+            _ => {
+                return Err(ResearchBundleError::Integrity {
+                    detail: "bundle_sha256 contains non-hexadecimal low nibble".into(),
+                });
+            }
         };
         output[index] = (high << 4) | low;
     }

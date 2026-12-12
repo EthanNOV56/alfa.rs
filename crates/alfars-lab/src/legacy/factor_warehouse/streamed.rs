@@ -409,7 +409,10 @@ pub fn checkpoint_incomplete_phase_one(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy streamed W2 phase-one checkpoint writer threads store, lease, and artifact metadata"
+)]
 fn save_phase_one_checkpoint(
     store: &FactorWarehouseStore,
     key: &WarehouseForeignId,
@@ -1338,7 +1341,10 @@ impl W2PhaseOneLoader for CommittedCohortLoader<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy streamed W2 committed cohort replay preserves established multi-input signature"
+)]
 pub(super) fn recompute_streamed_committed_cohort(
     store: &FactorWarehouseStore,
     plan: &W2StatisticalResourcePlan,
@@ -1501,7 +1507,10 @@ pub(super) fn recompute_streamed_committed_cohort(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy streamed W2 checkpoint publisher preserves established public publication signature"
+)]
 pub fn publish_checkpoint_cohort(
     prepared: PreparedW2CohortRun,
     owners: CheckpointCohortOwners,

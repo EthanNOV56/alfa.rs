@@ -4,7 +4,20 @@
 //! legacy W1/W2/W3/CR-082/T4 task-graph workflows (`ADR-020` Stage 1a-iii).
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
+#![deny(unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 pub mod data;
 mod error;

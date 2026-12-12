@@ -66,7 +66,10 @@ fn feature_costs(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy streamed feature evaluation threads pool, data env, cache, and budget bounds"
+)]
 pub(crate) fn feature_stream(
     pool: &ResearchPool,
     jobs: &[FeatureJob<'_>],
@@ -102,7 +105,10 @@ pub(crate) fn feature_stream(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy batched feature evaluation threads pool, data env, cache, and budget bounds"
+)]
 pub(crate) fn feature_batch(
     pool: &ResearchPool,
     jobs: &[FeatureJob<'_>],
@@ -121,7 +127,7 @@ pub(crate) fn feature_batch(
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
     let width = pool.width(&costs)?;
-    eprintln!(
+    tracing::debug!(
         "FEATURE_BATCH first={} width={width} workers={}",
         first + 1,
         pool.workers()

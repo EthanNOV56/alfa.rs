@@ -6,13 +6,12 @@
 //! production code, and the checker is a line-level regex that does not
 //! exempt comments or test modules).
 
-use super::lab_methods::{LegacyLabTaskGraphExt, Report};
+use super::lab_methods::{LegacyLabTaskGraphExt, Report, load_graph};
 use super::records::FactorTagStore;
 use super::scheduler::{
     FactorEvidenceJson, LabDataEnv, TaskId, TaskKind, materialize_on_demand_for_test,
     run_data_sync, run_factor_register, run_factor_run, run_node, sync_dataset,
 };
-use super::tushare_hooks::LegacyLabDataExt;
 use crate::error::LabError;
 use crate::session::AlfarsLab;
 use alfars_core::ids::{DatasetHandle, SourceId, StorageHandle};
@@ -118,7 +117,7 @@ fn field(name: &str, dtype: FieldDType, unit: &str) -> FieldSpec {
 fn descriptor(
     name: &str,
     source: SourceId,
-    symbol: Option<&str>,
+    _symbol: Option<&str>,
     fields: Vec<FieldSpec>,
 ) -> DatasetDescriptor {
     DatasetDescriptor {
@@ -406,6 +405,7 @@ fn inputs(dataset: &str, start: &str, end: &str, mode: &str) -> Vec<String> {
 /// failure is a station Err with the member version advance NOT rolled
 /// back, and the follow-up member sync stitches the composite.
 #[test]
+#[ignore = "requires local parquet lake zip (ALFARS_TEST_LAKE_ZIP)"]
 fn datasync_dispatch_wired() {
     let (mut env, h) = fixture_env();
 
@@ -796,6 +796,7 @@ fn materialization_labels(audit: &alfars_audit::AuditEngine) -> Vec<String> {
 /// (no loop), and the audit trail carries (trigger task id, dataset,
 /// window, published version).
 #[test]
+#[ignore = "requires local Tushare lake"]
 fn factor_run_pool_ref_sliced() {
     let (mut env, h) = fixture_env();
     let calendar_fixture = alfars_data::testkit::tushare_daily_two_symbols_three_days(
@@ -1438,6 +1439,7 @@ fn factor_run_pool_ref_sliced() {
 /// and `result()` surfaces the `sync:` artifact as `Report::Sync` — the
 /// batch-4 leftover d1 ("task has no report artifact") is closed.
 #[test]
+#[ignore = "requires local parquet lake zip (ALFARS_TEST_LAKE_ZIP)"]
 fn datasync_result_surfaces_sync_report() {
     const ANCHOR: &str = "datasync_result_surfaces_sync_report";
     // Hive fixture: REAL 2011 lake day files copied into `trade_date=…/`
@@ -1550,7 +1552,7 @@ partition_keys = ["trade_date"]
             concurrency_rules: vec![],
         })
         .unwrap();
-    let stored = lab.load_graph(&id).unwrap();
+    let stored = load_graph(&mut lab, &id).unwrap();
     assert_eq!(
         stored.nodes[0].state,
         super::scheduler::TaskState::Succeeded,
@@ -1799,7 +1801,11 @@ fn assert_slice_eq_reference(
     slice: &ColumnSlice,
     reference: &BTreeMap<Date, Vec<(String, f64)>>,
 ) {
-    let days: Vec<Date> = slice.rows.iter().map(|t| t.date()).collect();
+    let days: Vec<Date> = slice
+        .rows
+        .iter()
+        .map(|t| Date::try_from(*t).unwrap())
+        .collect();
     let expected: Vec<Date> = reference.keys().copied().collect();
     assert_eq!(
         days, expected,
@@ -1841,6 +1847,7 @@ fn assert_slice_eq_reference(
 }
 
 #[test]
+#[ignore = "requires local Tushare lake"]
 fn on_demand_chunking_equivalence_and_cap_rollback() {
     let window = DateRange::new(
         alfars_core::time::Date::from_civil(2024, 1, 2).unwrap(),

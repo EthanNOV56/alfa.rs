@@ -121,12 +121,13 @@ const BACKEND_REF_MARKERS: &[&str] = &[
 
 /// Package content fingerprint (sha256; canonical serialization after excluding the two
 /// self-referential fields content_fingerprint and metadata.package_fingerprint).
-pub fn content_fingerprint(pkg: &ResearchPackage) -> String {
+pub fn content_fingerprint(pkg: &ResearchPackage) -> Result<String, LabError> {
     let mut clone = pkg.clone();
     clone.content_fingerprint.clear();
     clone.metadata.package_fingerprint.clear();
-    let json = serde_json::to_vec(&clone).expect("package serialize");
-    Sha256Hasher::digest_hex(&json)
+    let json = serde_json::to_vec(&clone)
+        .map_err(|e| LabError::Internal(format!("package serialize: {e}")))?;
+    Ok(Sha256Hasher::digest_hex(&json))
 }
 
 /// cr-046 N-1: zero data-backend references are explicitly forbidden.
@@ -187,7 +188,7 @@ pub fn validate_package(pkg: &ResearchPackage) -> Result<(), LabError> {
     if pkg.package_id.trim().is_empty() || pkg.version.trim().is_empty() {
         return Err(LabError::Internal("package_id/version required".into()));
     }
-    if pkg.content_fingerprint != content_fingerprint(pkg) {
+    if pkg.content_fingerprint != content_fingerprint(pkg)? {
         return Err(LabError::Internal("content fingerprint mismatch".into()));
     }
     if pkg.factor_releases.is_empty() {
@@ -255,7 +256,16 @@ fn validate_sha256(value: &str, name: &str) -> Result<(), LabError> {
 #[cfg(test)]
 mod lane6_tests {
     use super::*;
-    use crate::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
+    use crate::legacy::execution_legacy::LegacyLabExecutionExt;
+    use crate::legacy::local_mine_legacy::mine_phase;
+    use crate::legacy::task_graph::lab_methods::{
+        LegacyLabTaskGraphExt, Report, factor_registry_ref,
+    };
+    use crate::legacy::task_graph::records;
+    use crate::legacy::task_graph::scheduler::{
+        ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+    };
+    use crate::session::AlfarsLab;
     use alfars_core::ids::{DatasetHandle, StorageHandle};
     use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp};
     use alfars_expr::legacy::registry::GateEvidence;
@@ -332,11 +342,24 @@ mod lane6_tests {
             },
             &operators,
         )?;
+        let resolved_universe = alfars_data::legacy::research::universe::UniverseLake::from_root(
+            std::path::PathBuf::new(),
+        )
+        .resolve_selection(
+            &alfars_data::legacy::research::universe::UniverseDefinition {
+                name: "hs300".into(),
+                base_alias: "000300.SH".into(),
+                base: "000300.SH".into(),
+                excludes: Vec::new(),
+                axis_fingerprint: String::new(),
+                ingredients: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
         alfars_expr::legacy::factor_warehouse::CheckedFactorReleaseInput::derive(
             contract,
-            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_test_named_pit(
-                "000300.SH",
-                Vec::<String>::new(),
+            alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_named_pit(
+                &resolved_universe,
             )
             .unwrap(),
             alfars_contracts::domain_ids::expr::FactorDirection::Long,
@@ -382,7 +405,7 @@ mod lane6_tests {
                 "release_ids": [release_id.as_str()],
             }),
             opt_config: serde_json::json!({"objective": "mean_variance"}),
-            portfolio: crate::records::PortfolioRecord {
+            portfolio: records::PortfolioRecord {
                 book_fingerprint: "book-fp".into(),
                 snapshot_hash: "snap".into(),
                 format_version: "v1".into(),
@@ -400,7 +423,7 @@ mod lane6_tests {
             required_capabilities: vec!["tick".into()],
             format_version: "v1".into(),
         };
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
         pkg
     }
@@ -486,7 +509,7 @@ mod lane6_tests {
         pkg.metadata
             .dependency_closure
             .push(FactorReleaseId::parse("f".repeat(64)).unwrap());
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         let err = lab.publish_package_exchange_test(pkg).unwrap_err();
         assert!(format!("{err:?}").contains("closure"), "err = {err:?}");
     }
@@ -496,11 +519,11 @@ mod lane6_tests {
         let mut lab = new_lab();
         lab.bind_profile("production", Some("refresh"));
         assert!(sample_release_input(false).is_err());
-        assert!(lab.registry.list().is_empty());
+        assert!(factor_registry_ref(&lab).is_none_or(|r| r.list().is_empty()));
         let good = sample_package(true);
         let id = lab.import_package(good).unwrap();
         assert_eq!(id, "pkg1");
-        assert!(!lab.registry.list().is_empty());
+        assert!(factor_registry_ref(&lab).is_some_and(|r| !r.list().is_empty()));
     }
 
     #[test]
@@ -508,7 +531,7 @@ mod lane6_tests {
         let mut lab = new_lab();
         lab.bind_profile("production", Some("refresh"));
         assert!(sample_release_input(false).is_err());
-        assert!(lab.registry.list().is_empty());
+        assert!(factor_registry_ref(&lab).is_none_or(|r| r.list().is_empty()));
     }
 
     #[test]
@@ -526,12 +549,13 @@ mod lane6_tests {
         let package = sample_package(true);
         let release = package.factor_releases[0].input.release().id.clone();
         lab.import_package(package).unwrap();
+        let registry = factor_registry_ref(&lab).expect("registry");
         assert_eq!(
-            lab.registry.lifecycle(&release),
+            registry.lifecycle(&release),
             Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Candidate)
         );
-        let scope = lab.registry.use_scope(&release).unwrap();
-        assert!(lab.registry.resolve_active_for(&release, &scope).is_err());
+        let scope = registry.use_scope(&release).unwrap();
+        assert!(registry.resolve_active_for(&release, &scope).is_err());
     }
 
     #[test]
@@ -551,9 +575,11 @@ mod lane6_tests {
         let package = sample_package(true);
         let encoded = serde_json::to_vec(&package).expect("encode frozen ResearchPackage v1");
         let wire_sha256 = Sha256Hasher::digest_hex(&encoded);
+        // Frozen wire SHA-256 of ResearchPackage v1 carrying CheckedFactorReleaseInput format-3
+        // (`expr-construction-v1` + `NamedPit("000300.SH", [])`).
         assert_eq!(
             wire_sha256,
-            "9590a1787788481c9a7e37783b880d0368d580a2abdbf455bac85dfc9bd3eced"
+            "4376898d85983e9a8a4d7e06bbdfa52ffa89f39c8921ca7f0b13641ada548e4d",
         );
 
         let value: serde_json::Value =
@@ -592,7 +618,10 @@ mod lane6_tests {
             serde_json::from_slice(&encoded).expect("decode frozen ResearchPackage v1");
         validate_package(&decoded).expect("validate frozen ResearchPackage v1");
         assert_eq!(decoded, package);
-        assert_eq!(content_fingerprint(&decoded), package.content_fingerprint);
+        assert_eq!(
+            content_fingerprint(&decoded).unwrap(),
+            package.content_fingerprint
+        );
 
         let mut lab = new_lab();
         lab.bind_profile("production", Some("refresh"));
@@ -636,7 +665,7 @@ mod lane6_tests {
         pkg.metadata.dependency_closure = vec![pkg.factor_releases[0].input.release().id.clone()];
         pkg.metadata.reference_data_version = "data-v1".into();
         pkg.reference_data_version = "data-v1".into();
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
         lab.publish_package_exchange_test(pkg).unwrap();
         let good = r#"{"fingerprint_ref":"fp","release_diff_summary":"d","gate_conclusion_ref":"g","approver":"e","at":1000000}"#;
@@ -663,7 +692,7 @@ mod lane6_tests {
         let mut pkg = sample_package(true);
         pkg.package_id = "pkgrb".into();
         pkg.metadata.dependency_closure = vec![pkg.factor_releases[0].input.release().id.clone()];
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
         lab.publish_package_exchange_test(pkg).unwrap();
         let good = r#"{"fingerprint_ref":"fp","release_diff_summary":"d","gate_conclusion_ref":"g","approver":"e","at":1000000}"#;
@@ -679,7 +708,7 @@ mod lane6_tests {
             archive_id: None,
             limit: None,
         };
-        let events = lab.audit.query(&query);
+        let events = lab.audit_engine().query(&query);
         assert!(
             events.events.iter().any(|e| matches!(&e.payload, alfars_audit::AuditPayload::Other(s) if s.contains("rollback:stop-new-orders:"))),
             "rollback must stop new orders and reconcile (I-39)"
@@ -694,15 +723,15 @@ mod lane6_tests {
         let mut pkg = sample_package(true);
         pkg.package_id = "pkgr1".into();
         pkg.metadata.dependency_closure = vec![pkg.factor_releases[0].input.release().id.clone()];
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
         assert!(lab.deploy_package("pkgr1", "1").is_err());
-        let stored = crate::records::StoredPlanJson {
+        let stored = records::StoredPlanJson {
             plan_id: "plan-r1".into(),
             format_version: "v1".into(),
             source: Default::default(),
             data_version: "data-v1".into(),
-            targets: vec![crate::records::StoredTarget {
+            targets: vec![records::StoredTarget {
                 instrument: 1,
                 quantity: 1000.0,
                 at: 86_400_000_000,
@@ -737,12 +766,12 @@ mod lane6_tests {
             )
             .is_err()
         );
-        let stored = crate::records::StoredPlanJson {
+        let stored = records::StoredPlanJson {
             plan_id: "plan-last".into(),
             format_version: "v1".into(),
             source: Default::default(),
             data_version: "data-v1".into(),
-            targets: vec![crate::records::StoredTarget {
+            targets: vec![records::StoredTarget {
                 instrument: 1,
                 quantity: 1000.0,
                 at: 86_400_000_000,
@@ -809,7 +838,7 @@ mod lane6_tests {
         pkg.metadata.dependency_closure = vec![pkg.factor_releases[0].input.release().id.clone()];
         pkg.reference_data_version = "data-v1".into();
         pkg.metadata.reference_data_version = "data-v1".into();
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
         lab.publish_package_exchange_test(pkg).unwrap();
         let good = r#"{"fingerprint_ref":"fp","release_diff_summary":"d","gate_conclusion_ref":"g","approver":"e","at":1000000}"#;
@@ -839,6 +868,7 @@ mod lane6_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_e2e_dual_control_real_tick() {
         // cr-047 core chain (in-crate via pub wiring): real tick prices ->
         // research refresh plan -> publish/approve -> production import/deploy/refresh ->
@@ -943,7 +973,7 @@ mod lane6_tests {
             })
             .unwrap();
         let book_fp = match research.result(&bid).unwrap() {
-            crate::Report::Book(b) => b.fingerprint,
+            Report::Book(b) => b.fingerprint,
             other => panic!("expected Book, got {other:?}"),
         };
         let weights_json = serde_json::to_string(&vec![vec![0.5f64]]).unwrap();
@@ -953,7 +983,7 @@ mod lane6_tests {
             "rebalance_dates": [1],
             "assets": [1],
             "source": "e2e",
-            "weights_artifact": crate::mine_phase::simple_hash(&weights_json).to_string(),
+            "weights_artifact": mine_phase::simple_hash(&weights_json).to_string(),
             "weights": [[0.5]],
         })
         .to_string();
@@ -965,9 +995,9 @@ mod lane6_tests {
             )
             .unwrap();
         // Single-book identity portfolio persisted (research-side refresh consumption channel).
-        let pf_rec = crate::records::PortfolioRecord {
+        let pf_rec = records::PortfolioRecord {
             book_fingerprint: book_fp.clone(),
-            snapshot_hash: crate::mine_phase::simple_hash(&book_fp).to_string(),
+            snapshot_hash: mine_phase::simple_hash(&book_fp).to_string(),
             format_version: "v1".into(),
             at: 0,
         };
@@ -1001,9 +1031,9 @@ mod lane6_tests {
             }],
             synth_config: serde_json::json!({"release_ids": [release_id.as_str()]}),
             opt_config: serde_json::json!({}),
-            portfolio: crate::records::PortfolioRecord {
+            portfolio: records::PortfolioRecord {
                 book_fingerprint: book_fp.clone(),
-                snapshot_hash: crate::mine_phase::simple_hash(&book_fp).to_string(),
+                snapshot_hash: mine_phase::simple_hash(&book_fp).to_string(),
                 format_version: "v1".into(),
                 at: 0,
             },
@@ -1019,7 +1049,7 @@ mod lane6_tests {
             required_capabilities: vec!["tick".into()],
             format_version: "v1".into(),
         };
-        pkg.content_fingerprint = content_fingerprint(&pkg);
+        pkg.content_fingerprint = content_fingerprint(&pkg).unwrap();
         pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
 
         research.publish_package_exchange_test(pkg.clone()).unwrap();
@@ -1155,7 +1185,7 @@ mod lane6_tests {
             })
             .unwrap();
         let rec = match prod.result(&rid).unwrap() {
-            crate::Report::Reconcile(r) => r,
+            Report::Reconcile(r) => r,
             other => panic!("expected Reconcile, got {other:?}"),
         };
         assert!(rec.fill_rate.is_finite() && (0.0..=1.0).contains(&rec.fill_rate));

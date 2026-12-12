@@ -179,7 +179,7 @@ mod w3_anchor_tests {
                     properties.push((exposed, normalize_type(return_type(trimmed, "{"))));
                 } else if constructor || rust_name == "new" {
                     constructor = false;
-                } else {
+                } else if !rust_name.starts_with("__") {
                     methods.push((
                         rust_name.to_string(),
                         normalize_type(return_type(trimmed, "{")),
@@ -249,7 +249,7 @@ mod w3_anchor_tests {
     }
 
     fn python_real_anchor(name: &str) {
-        let source = include_str!("../../../tests/test_factor_warehouse.py");
+        let source = include_str!("../../../../../py-alfars/tests/test_factor_warehouse.py");
         assert!(
             source.contains(&format!("def test_{name}("))
                 || source.contains(&format!("def test_{name}\n")),
@@ -316,20 +316,20 @@ mod w3_anchor_tests {
     #[test]
     fn factor_warehouse_family_growth_pinned_link_lookup_bounded() {
         python_real_anchor("factor_warehouse_family_growth_marks_prior_release_due");
-        let source = include_str!("factor_warehouse.rs");
+        let source = include_str!("../factor_warehouse.rs");
         let start = source.find("fn event_statistics(").unwrap();
         let end = source[start..].find("fn join_event_attempt_link(").unwrap() + start;
         let lookup = &source[start..end];
         assert!(lookup.contains("for evidence_id in &event.evidence_fingerprints"));
         assert!(lookup.contains("committed_rows_for_identity("));
         assert!(!lookup.contains("cohort_id: None"));
-        let audit = include_str!("../audit/factor_warehouse.rs");
-        assert!(audit.contains("fingerprints.len() > 8"));
+        let audit = include_str!("../../../../alfars-audit/src/factor_decision.rs");
+        assert!(audit.contains("fingerprints.len() > maximum"));
     }
 
     #[test]
     fn factor_warehouse_periodic_retest_updates_freshness_without_reregister() {
-        let source = include_str!("../audit/factor_warehouse.rs");
+        let source = include_str!("../../../../alfars-audit/src/factor_decision.rs");
         assert!(
             source
                 .contains("factor_warehouse_periodic_retest_updates_freshness_without_reregister")
@@ -340,7 +340,7 @@ mod w3_anchor_tests {
     #[test]
     fn factor_warehouse_optimize_unused_factor_ids_retired() {
         python_real_anchor("factor_warehouse_optimize_unused_factor_ids_retired");
-        let source = include_str!("../../alfars-py/src/opt.rs");
+        let source = include_str!("../../../../alfars-py/src/opt.rs");
         let start = source.find("pub struct PyOptimizeConfig").unwrap();
         let end = source[start..]
             .find("#[pyclass")
@@ -352,7 +352,7 @@ mod w3_anchor_tests {
     #[test]
     fn factor_warehouse_book_no_unbound_factor_provenance() {
         python_real_anchor("factor_warehouse_book_no_unbound_factor_provenance");
-        let source = include_str!("records.rs");
+        let source = include_str!("../task_graph/records.rs");
         let start = source.find("pub struct BookRecord").unwrap();
         let end = source[start..].find("pub struct PortfolioRecord").unwrap() + start;
         assert!(!source[start..end].contains("factor_ids"));
@@ -801,10 +801,10 @@ mod w3_anchor_tests {
         ];
 
         let pybind = concat!(
-            include_str!("../../alfars-py/src/factor_warehouse.rs"),
-            include_str!("../../alfars-py/src/cluster_warehouse.rs"),
+            include_str!("../../../../alfars-py/src/factor_warehouse.rs"),
+            include_str!("../../../../alfars-py/src/cluster_warehouse.rs"),
         );
-        let stub = include_str!("../../../py-alfars/alfars/__init__.pyi");
+        let stub = include_str!("../../../../../py-alfars/alfars/__init__.pyi");
         for class in manifest {
             assert!(
                 pybind.contains(&format!("#[pyclass(name = \"{}\"", class.python_name)),
@@ -841,7 +841,8 @@ mod w3_anchor_tests {
             );
         }
 
-        let python_anchor = include_str!("../../../tests/test_research_public_surface.py");
+        let python_anchor =
+            include_str!("../../../../../py-alfars/tests/test_research_public_surface.py");
         assert!(
             python_anchor.contains(concat!("def test_factor_frozen_property_roster_exact", "("))
         );
@@ -975,7 +976,10 @@ pub struct FactorCandidateSpec {
 #[serde(deny_unknown_fields)]
 // The frozen W3 task carrier keeps the complete cohort declaration inline;
 // boxing only this variant would change the public Rust construction shape.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Legacy FactorBatchOperation is dispatched once per W2 cohort or policy batch task"
+)]
 pub enum FactorBatchOperation {
     TestCohort {
         candidates: Vec<FactorCandidateSpec>,

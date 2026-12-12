@@ -543,6 +543,7 @@ mod tests {
     use alfars_data::{FieldName, Master, PanelInput, PanelPriceBasis, PanelSpec, SyncMode, Usage};
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn strat_research_label_version_real_data() {
         let mut fixture = alfars_data::testkit::tushare_daily_two_symbols_window(
             "strat_research_label_version_real_data",

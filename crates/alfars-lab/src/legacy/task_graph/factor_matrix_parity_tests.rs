@@ -5,7 +5,6 @@ mod research_driver {
     //! plus per-expression `FMV1` binary matrices. It is compiled only in the
     //! lib-test harness and is not a Python/Rust public API.
 
-    use std::collections::BTreeSet;
     use std::fs::{self, File};
     use std::io::{BufWriter, Write};
     use std::path::{Path, PathBuf};
@@ -23,15 +22,14 @@ mod research_driver {
     use alfars_expr::legacy::registry::GateEvidence;
     use alfars_persistence::PersistenceStore;
 
-    use super::super::lab_methods::LegacyLabTaskGraphExt;
+    use super::super::lab_methods::{LegacyLabTaskGraphExt, LegacyTaskGraphState};
     use super::super::records::FactorValueRecord;
     use super::super::scheduler;
-    use super::super::tushare_hooks::LegacyLabDataExt;
     use crate::error::LabError;
     use crate::factors::matrix::{
-        FactorMatrixCandidate, FactorMatrixFailure, FactorMatrixOutcome, FactorMatrixPanelMeta,
-        FactorMatrixRequest, FactorMatrixResource, FactorMatrixTimings, FactorMatrixValue,
-        FactorMatrixValueMeta, direction_of, run_factor_matrix,
+        FactorMatrixCandidate, FactorMatrixFailure, FactorMatrixPanelMeta, FactorMatrixRequest,
+        FactorMatrixResource, FactorMatrixTimings, FactorMatrixValue, FactorMatrixValueMeta,
+        direction_of, run_factor_matrix,
     };
     use crate::legacy::factor_warehouse::FactorCandidateSpec;
     use crate::session::AlfarsLab;
@@ -42,11 +40,11 @@ mod research_driver {
 
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub struct UniverseSpec {
-        pub name: String,
-        pub base: String,
+    struct UniverseSpec {
+        name: String,
+        base: String,
         #[serde(default)]
-        pub exclude: Vec<String>,
+        exclude: Vec<String>,
     }
 
     #[derive(Debug, Clone, serde::Deserialize)]
@@ -202,7 +200,7 @@ mod research_driver {
         }
     }
 
-    pub fn parse_frequency(label: &str) -> Result<Frequency, LabError> {
+    fn parse_frequency(label: &str) -> Result<Frequency, LabError> {
         match label {
             "1d" => Ok(Frequency::D1),
             "1q" => Ok(Frequency::Q1),
@@ -475,21 +473,24 @@ mod research_driver {
             })?;
             let task_id = scheduler::TaskId::new(format!("factor-matrix-parity-{}", candidate.key));
             let started = std::time::Instant::now();
-            let artifact = scheduler::run_factor_run(
-                &inputs,
-                &lab.registry,
-                lab.data_env.as_mut(),
-                &mut lab.audit,
-                &task_id,
-                research_ctx,
-            )?;
+            let artifact = {
+                let (audit, _clock, data_env, slots) = lab.legacy_execution_parts_mut();
+                let state = slots.get_or_insert_with(LegacyTaskGraphState::default);
+                scheduler::run_factor_run(
+                    &inputs,
+                    &state.registry,
+                    data_env,
+                    audit,
+                    &task_id,
+                    research_ctx,
+                )?
+            };
             let factor_run_seconds = started.elapsed().as_secs_f64();
             let json = artifact.strip_prefix("factorvalue:").ok_or_else(|| {
                 LabError::Internal("factor matrix parity FactorRun artifact missing".into())
             })?;
             let registry = &lab
-                .data_env
-                .as_ref()
+                .data_env_ref()
                 .ok_or_else(|| LabError::Internal("factor matrix data environment missing".into()))?
                 .env
                 .registry;
@@ -818,7 +819,7 @@ mod research_driver {
         }
     }
 
-    pub fn driver_from_request_json(bytes: &[u8]) -> Result<(), LabError> {
+    fn driver_from_request_json(bytes: &[u8]) -> Result<(), LabError> {
         let request: DriverRequest = serde_json::from_slice(bytes).map_err(|error| {
             LabError::Internal(format!("factor matrix request JSON invalid: {error}"))
         })?;
@@ -850,12 +851,15 @@ mod research_driver {
 
 #[cfg(test)]
 mod tests {
-    use super::super::lab_methods::{LegacyLabTaskGraphExt, Report};
+    use super::super::lab_methods::{
+        LegacyLabTaskGraphExt, LegacyTaskGraphState, Report, task_state_mut,
+    };
     use super::super::records as legacy_records;
     use super::super::scheduler as legacy_scheduler;
-    use super::super::tushare_hooks::LegacyLabDataExt;
+    use crate::error::LabError;
     use crate::factors::matrix::{
-        FactorMatrixCandidate, FactorMatrixRequest, FactorMatrixValue, run_factor_matrix,
+        FactorMatrixCandidate, FactorMatrixOutcome, FactorMatrixRequest, FactorMatrixValue,
+        run_factor_matrix,
     };
     use crate::session::AlfarsLab;
     use alfars_audit::{AuditEngine, SignerHandle};
@@ -971,6 +975,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_batch_matches_single_expressions() {
         let (mut lab, _meta) = fixture_lab("factor_matrix_batch_matches_single_expressions");
         let expressions = [
@@ -1017,6 +1022,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_expression_error_isolation() {
         let (mut lab, _meta) = fixture_lab("factor_matrix_expression_error_isolation");
         let candidates = [
@@ -1034,6 +1040,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_ts_cs_share_one_panel() {
         let (mut lab, _meta) = fixture_lab("factor_matrix_ts_cs_share_one_panel");
         let candidates = [
@@ -1054,6 +1061,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_cap_precedes_assembly() {
         let (mut lab, _meta) = fixture_lab("factor_matrix_cap_precedes_assembly");
         let candidates = [candidate("ts", "ts_mean(1d:close,2)")];
@@ -1074,6 +1082,7 @@ mod tests {
             "author": "tester",
         })
         .to_string();
+        let state = task_state_mut(lab);
         let artifact = legacy_scheduler::run_factor_register(
             &[
                 expression.to_string(),
@@ -1081,8 +1090,8 @@ mod tests {
                 "CN".to_string(),
                 "[]".to_string(),
             ],
-            &mut lab.registry,
-            &mut lab.tags,
+            &mut state.registry,
+            &mut state.tags,
         )
         .expect("factor register");
         artifact
@@ -1135,21 +1144,26 @@ mod tests {
         ];
         let research_ctx = lab.research_ctx().expect("research ctx");
         let task_id = legacy_scheduler::TaskId::new("factor-matrix-parity");
-        let artifact = legacy_scheduler::run_factor_run(
-            &inputs,
-            &lab.registry,
-            lab.data_env.as_mut(),
-            &mut lab.audit,
-            &task_id,
-            research_ctx,
-        )
+        let artifact = {
+            let (audit, _clock, data_env, slots) = lab.legacy_execution_parts_mut();
+            let state = slots.get_or_insert_with(LegacyTaskGraphState::default);
+            legacy_scheduler::run_factor_run(
+                &inputs,
+                &state.registry,
+                data_env,
+                audit,
+                &task_id,
+                research_ctx,
+            )
+        }
         .expect("FactorRun");
         let json = artifact.strip_prefix("factorvalue:").expect("factorvalue");
-        let registry = &lab.data_env.as_ref().expect("data env").env.registry;
+        let registry = &lab.data_env_ref().expect("data env").env.registry;
         legacy_records::FactorValueRecord::decode(json, Some(registry)).expect("decode")
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_values_match_factor_run() {
         let (mut lab, meta) = fixture_lab("factor_matrix_values_match_factor_run");
         let expressions = [
@@ -1181,6 +1195,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_single_expression_record_matches_factor_run() {
         let (mut lab, meta) =
             fixture_lab("factor_matrix_single_expression_record_matches_factor_run");
@@ -1204,6 +1219,7 @@ mod tests {
         );
     }
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn factor_matrix_execute_node_injection_matches_direct_factor_run() {
         use alfars_core::time::Duration;
         use legacy_scheduler::{ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};

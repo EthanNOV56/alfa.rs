@@ -1005,7 +1005,7 @@ impl AlfarsLab {
         )
     }
 
-    fn load_pp_acceptance(&self) -> Result<Option<PpAcceptance>, LabError> {
+    pub(crate) fn load_pp_acceptance(&self) -> Result<Option<PpAcceptance>, LabError> {
         let bytes = match self
             .checkpoint_store()
             .load(&Checkpoint::new(PP_ACCEPTANCE_KEY))

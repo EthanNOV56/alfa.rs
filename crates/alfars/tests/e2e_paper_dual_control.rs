@@ -85,7 +85,7 @@ fn e2e_public_exchange_chain_real_data() {
     .to_string();
     let mut pkg: ResearchPackage = serde_json::from_str(&package_json).unwrap();
     pkg.metadata.dependency_closure = vec![package::canonical_key("x = close; x")];
-    pkg.content_fingerprint = package::content_fingerprint(&pkg);
+    pkg.content_fingerprint = package::content_fingerprint(&pkg).unwrap();
     pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
     let id = research.publish(pkg).unwrap();
     assert_eq!(id, "e2e-pub");
@@ -108,7 +108,7 @@ fn e2e_public_exchange_chain_real_data() {
     .unwrap();
     let mut pkg2: ResearchPackage = serde_json::from_str(&package_json).unwrap();
     pkg2.metadata.dependency_closure = vec![package::canonical_key("x = close; x")];
-    pkg2.content_fingerprint = package::content_fingerprint(&pkg2);
+    pkg2.content_fingerprint = package::content_fingerprint(&pkg2).unwrap();
     pkg2.metadata.package_fingerprint = pkg2.content_fingerprint.clone();
     let imported = prod.import_package(pkg2).unwrap();
     assert_eq!(imported, "e2e-pub");

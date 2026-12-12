@@ -63,6 +63,7 @@ mod tests {
     use alfars_data::SyncMode;
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn local_mine_fresh_process_raw_inputs_match_legacy_real_lake() {
         let fixture = alfars_data::testkit::tushare_daily_two_symbols_window(
             "local_mine_fresh_process_inputs",

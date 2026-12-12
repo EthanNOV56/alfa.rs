@@ -92,57 +92,6 @@ impl MinePhaseInputRecord {
         Ok(Sha256Hex::<()>::from_bytes(digest).into_inner())
     }
 
-    #[cfg(test)]
-    pub(crate) fn assert_legacy_fingerprint_parity_for_test(&self) -> Result<(), String> {
-        struct CompareWriter<'a> {
-            expected: &'a [u8],
-            position: usize,
-        }
-
-        impl std::io::Write for CompareWriter<'_> {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                let end = self
-                    .position
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| std::io::Error::other("phase stream length overflow"))?;
-                if self.expected.get(self.position..end) != Some(bytes) {
-                    return Err(std::io::Error::other(
-                        "phase stream differs from legacy bytes",
-                    ));
-                }
-                self.position = end;
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut legacy = self.clone();
-        legacy.deterministic_fingerprint.clear();
-        let bytes = serde_json::to_vec(&legacy).map_err(|error| error.to_string())?;
-        let mut comparison = CompareWriter {
-            expected: &bytes,
-            position: 0,
-        };
-        serde_json::to_writer(&mut comparison, &UnsignedMinePhaseInput(self))
-            .map_err(|error| error.to_string())?;
-        assert_eq!(comparison.position, bytes.len());
-        assert_eq!(
-            alfars_core::codec::canonical_json::canonical_json_exact_len(&UnsignedMinePhaseInput(
-                self
-            ))
-            .map_err(|error| error.to_string())?,
-            bytes.len()
-        );
-        assert_eq!(
-            self.recompute_fingerprint()?,
-            domain_digest(b"alfars.mine-phase-input\0", &bytes)?
-        );
-        Ok(())
-    }
-
     pub(crate) fn seal(mut self) -> Result<Self, String> {
         self.deterministic_fingerprint = self.recompute_fingerprint()?;
         self.validate()?;

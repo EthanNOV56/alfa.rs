@@ -15,7 +15,7 @@ use crate::data::panel_lineage::MarketRolePanel;
 use crate::error::LabError;
 
 /// Checkpoint key of the persisted research epoch record.
-pub(super) const EPOCH_KEY: &str = "lab.epoch";
+pub(crate) const EPOCH_KEY: &str = "lab.epoch";
 /// Checkpoint key of the persisted pseudo-prod acceptance record.
 pub(super) const PP_ACCEPTANCE_KEY: &str = "lab.pp_acceptance";
 
@@ -26,13 +26,13 @@ pub(super) struct LabEpoch {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct PpAcceptance {
-    pub(super) cutoff_micros: u64,
-    pub(super) generation: u32,
-    pub(super) data_version: String,
-    pub(super) git_hash: String,
-    pub(super) eval_start_days: u32,
-    pub(super) eval_end_days: u32,
+pub(crate) struct PpAcceptance {
+    pub(crate) cutoff_micros: u64,
+    pub(crate) generation: u32,
+    pub(crate) data_version: String,
+    pub(crate) git_hash: String,
+    pub(crate) eval_start_days: u32,
+    pub(crate) eval_end_days: u32,
 }
 
 /// Declarative dynamic per-(date, symbol) PIT universe definition (`AF-034`).
@@ -360,7 +360,7 @@ pub(super) type FactorRegistryValidatorFn =
 
 pub(super) struct FactorRegistryValidatorSlot(pub(super) Arc<FactorRegistryValidatorFn>);
 
-pub(super) enum LabPersistence {
+pub(crate) enum LabPersistence {
     Memory(PersistenceStore),
     ResearchLocal(ResearchLocalPersistenceStore),
 }

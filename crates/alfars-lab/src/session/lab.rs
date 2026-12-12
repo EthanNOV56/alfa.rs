@@ -670,8 +670,33 @@ impl AlfarsLab {
     }
 
     #[cfg(test)]
-    pub(crate) fn audit_mut(&mut self) -> &mut AuditEngine {
-        &mut self.audit
+    pub(crate) fn test_data_env_slot_mut(&mut self) -> &mut Option<LabDataEnv> {
+        &mut self.data_env
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cutoff_mut(&mut self) -> &mut Option<Timestamp> {
+        &mut self.cutoff
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_generation_mut(&mut self) -> &mut u32 {
+        &mut self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_data_range(&self) -> Option<DateRange> {
+        self.data_range
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prod_window(&self) -> Option<DateRange> {
+        self.prod_window
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_into_persistence(self) -> LabPersistence {
+        self.persistence
     }
 
     pub(crate) fn data_env_and_audit_mut(
@@ -997,11 +1022,6 @@ impl AlfarsLab {
 
     pub(crate) fn epoch_load_error(&self) -> Option<&str> {
         self.epoch_load_error.as_deref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prod_window(&self) -> Option<DateRange> {
-        self.prod_window
     }
 
     pub(crate) fn data_pool(&self) -> Option<&DataPool> {

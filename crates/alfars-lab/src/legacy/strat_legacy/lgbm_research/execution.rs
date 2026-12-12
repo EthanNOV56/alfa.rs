@@ -147,7 +147,7 @@ fn prepare_execution_prices(
         with_lease_and_product,
         after_lease_drop: budget.held(),
     };
-    eprintln!("EXECUTION_DEMAND_ALLOCATION {allocation:?}");
+    tracing::debug!("EXECUTION_DEMAND_ALLOCATION {allocation:?}");
     Ok((prices, allocation))
 }
 
@@ -253,7 +253,10 @@ fn tradable_qcut2weight(
 
 // Recompute causal missing-score chains from native history, not trading carry.
 // The preceding state is evidence for a missing signal, never a second score lag.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy score-gap analyzer threads research view, tradable state, and exchange metadata"
+)]
 fn explained_score_gaps(
     research: &ResearchScoreView<'_>,
     membership: &[BTreeSet<InstrumentId>],
@@ -301,17 +304,6 @@ fn explained_score_gaps(
         }
     }
     Ok(allowed)
-}
-
-#[cfg(test)]
-fn score_positions(values: &[f64]) -> Result<Vec<f64>, LabError> {
-    if values.iter().any(|value| !value.is_finite()) {
-        return Err(invalid(
-            "position conversion requires finite eligible scores",
-        ));
-    }
-    qcut2weight(&values.iter().copied().map(Some).collect::<Vec<_>>(), 5, 0)?
-        .ok_or_else(|| invalid("position conversion requires all five nominal bins"))
 }
 
 // Only sealed native carriers can supply this borrowed replay input.
@@ -805,7 +797,7 @@ impl LgbmBacktestInternalExt for AlfarsLab {
             .ok_or_else(|| resource("execution cap cannot retain the model and Data owners"))?;
         let selection_summary = selection.summary_json()?;
         let dates = dates.to_vec();
-        eprintln!(
+        tracing::debug!(
             "REPLAY_BUDGET phase=coverage cap={max_task_allocation_bytes} retained={retained} grant={grant}"
         );
         let context = self
@@ -994,7 +986,7 @@ impl LgbmBacktestInternalExt for AlfarsLab {
         let preparation_grant = grant
             .checked_sub(preparation_retained)
             .ok_or_else(|| resource("execution preparation owners exceed cap"))?;
-        eprintln!(
+        tracing::debug!(
             "REPLAY_BUDGET phase=acquisition cap={max_task_allocation_bytes} retained={retained} metadata={preparation_retained} grant={preparation_grant}"
         );
         let inputs = env
@@ -1014,7 +1006,7 @@ impl LgbmBacktestInternalExt for AlfarsLab {
         let history_grant = preparation_grant
             .checked_sub(input_retained)
             .ok_or_else(|| resource("execution Data owners exceed cap"))?;
-        eprintln!(
+        tracing::debug!(
             "REPLAY_BUDGET phase=history cap={max_task_allocation_bytes} retained={retained} metadata={preparation_retained} inputs={input_retained} grant={history_grant}"
         );
         inputs
@@ -1335,17 +1327,21 @@ impl LgbmBacktestInternalExt for AlfarsLab {
                 &explained_gaps,
                 &exchange,
                 &benchmark,
-                benchmark_dependencies.as_ref().expect("Opt dependencies"),
+                benchmark_dependencies
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing Opt benchmark dependencies"))?,
                 &cost,
                 &selection_summary,
                 max_task_allocation_bytes,
                 budget.held(),
-                opt_store.as_ref().expect("Opt warehouse"),
+                opt_store
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing Opt warehouse store"))?,
                 publication_time,
             );
         }
         let (close, execution, raw_close, raw_execution) =
-            legacy_prices.expect("raw replay price panels");
+            legacy_prices.ok_or_else(|| invalid("missing raw replay price panels"))?;
         // Both history checks, all projections and membership-dependent checks
         // are complete. Scales must validate under this same acquisition lease.
         let read_lease = inputs.into_read_lease();
@@ -1587,7 +1583,10 @@ impl LgbmBacktestInternalExt for AlfarsLab {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy research period attribution aggregates kernel outputs, benchmark, and cost metadata"
+)]
 fn research_periods(
     dates: &[TradingDate],
     kernel: &alfars_executor::legacy::serial_matrix::ShareExchangeKernelOutput,
@@ -1673,7 +1672,6 @@ mod tests {
     use super::super::super::LegacyLabStratExt;
     use super::*;
     use crate::legacy::factor_warehouse::LegacyLabWarehouseExt;
-    use crate::legacy::task_graph::{LegacyLabDataExt, LegacyLabTaskGraphExt};
     use alfars_executor::MatrixCostDecl;
     use alfars_executor::legacy::serial_matrix::ShareExchangeKernelOutput;
 

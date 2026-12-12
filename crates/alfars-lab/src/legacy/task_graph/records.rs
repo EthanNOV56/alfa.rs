@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use alfars_contracts::alpha::signal::{MappingShape, SignalMapping};
+use alfars_contracts::alpha::signal::SignalMapping;
 use alfars_contracts::domain_ids::expr::FactorDirection;
 use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 use alfars_core::ids::InstrumentId;
@@ -987,12 +987,11 @@ impl alfars_diag::legacy::factor_evidence::BacktestEvidence for FactorBacktestRe
     }
 
     fn factor_id(&self) -> alfars_contracts::domain_ids::expr::FactorId {
-        let value = self
-            .factor_id
+        self.factor_id
             .parse::<u64>()
             .ok()
-            .and_then(alfars_contracts::domain_ids::expr::FactorId::from_persisted);
-        value.expect("validated FactorBacktestRecord has canonical nonzero factor_id")
+            .and_then(alfars_contracts::domain_ids::expr::FactorId::from_persisted)
+            .unwrap_or_else(alfars_contracts::domain_ids::expr::FactorId::unassigned)
     }
 
     fn factor_key(&self) -> &str {
@@ -1200,11 +1199,6 @@ pub fn default_missing() -> MissingHandling {
         MissingAction::Flat,
         MissingAction::Flat,
     )
-}
-
-#[allow(dead_code)]
-fn _shape_reference() -> Option<MappingShape> {
-    None
 }
 
 pub(crate) mod stage_cache;

@@ -146,7 +146,7 @@ pub fn summarize_backtest(
     summary
 }
 
-fn execute_kernel(
+pub(super) fn execute_kernel(
     req: &ExplicitWeightsRequest,
     resolved: ExplicitMode,
     warmup_days: usize,

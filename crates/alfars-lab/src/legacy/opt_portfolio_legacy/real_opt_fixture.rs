@@ -5,6 +5,7 @@ use alfars_core::ids::StorageHandle;
 use alfars_core::time::FrozenClock;
 use alfars_persistence::PersistenceStore;
 
+use crate::error::LabError;
 use crate::legacy::factor_warehouse::{
     FactorBatchTaskRequest, FactorCandidateSpec, LegacyLabWarehouseExt,
     load_factor_warehouse_config,
@@ -59,13 +60,17 @@ pub struct RealOptFixture {
     _directory: FixtureTempDir,
 }
 
-static REAL_OPT_FIXTURE: std::sync::OnceLock<std::sync::Mutex<RealOptFixture>> =
+static REAL_OPT_FIXTURE: std::sync::OnceLock<Result<std::sync::Mutex<RealOptFixture>, LabError>> =
     std::sync::OnceLock::new();
 
-fn build_real_opt_fixture() -> RealOptFixture {
+fn fixture_err(context: &str, err: impl std::fmt::Display) -> LabError {
+    LabError::Internal(format!("real Opt fixture ({context}): {err}"))
+}
+
+fn build_real_opt_fixture() -> Result<RealOptFixture, LabError> {
     let lake =
         alfars_data::testkit::require_tushare_root("lab_strat_to_neutral_book_real_data_restart");
-    let directory = FixtureTempDir::new().expect("real Opt Lab directory");
+    let directory = FixtureTempDir::new().map_err(|e| fixture_err("temp dir", e))?;
     let warehouse = directory.path().join("warehouse");
     let rule_root =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/rules/cn_cash_equity_v1");
@@ -164,18 +169,23 @@ max_task_allocation_bytes = 2147483648
         rule_root.display(),
         warehouse.display()
     );
-    std::fs::write(&config_path, config).expect("write real Opt config");
+    std::fs::write(&config_path, config).map_err(|e| fixture_err("write config", e))?;
 
-    let env = alfars_data::from_config(&config_path).expect("assemble real Data env");
+    let env = alfars_data::from_config(&config_path)
+        .map_err(|e| fixture_err("assemble real Data env", format!("{e:?}")))?;
     let dataset = env
         .datasets
         .iter()
         .find_map(|(name, handle)| (name == "stock_1d").then_some(*handle))
-        .expect("stock_1d dataset handle");
+        .ok_or_else(|| LabError::Internal("stock_1d dataset handle missing".into()))?;
     let scope = env.scope.clone();
-    let route = env.routes["1d"].clone();
+    let route = env
+        .routes
+        .get("1d")
+        .cloned()
+        .ok_or_else(|| LabError::Internal("1d route missing".into()))?;
     let cutoff = alfars_core::time::Timestamp::from_civil_utc(2026, 8, 27, 23, 59, 59, 999_999)
-        .expect("review cutoff");
+        .ok_or_else(|| LabError::Internal("invalid review cutoff".into()))?;
     let clock = FrozenClock::new(cutoff);
     let persistence = PersistenceStore::new(
         StorageHandle::new(8300),
@@ -192,27 +202,27 @@ max_task_allocation_bytes = 2147483648
     }));
     lab.bind_profile(&scope, None);
     lab.bind_tushare_data_env(env);
-    let (warehouse_config, profile) = load_factor_warehouse_config(&config_path)
-        .expect("load warehouse profile")
-        .expect("warehouse profile present");
-    lab.bind_factor_warehouse(warehouse_config, profile)
-        .expect("bind real factor warehouse");
-    lab.set_cutoff(cutoff).expect("set research cutoff");
-    let data_range = alfars_core::time::DateRange::new(
-        alfars_core::time::Date::from_civil(2024, 1, 2).expect("valid start date"),
-        alfars_core::time::Date::from_civil(2024, 6, 14).expect("valid end date"),
-    )
-    .expect("valid data range");
-    lab.set_data_range(data_range).expect("set factor window");
-    lab.universe_define("hs300_rust_opt", "hs300", Vec::new(), None)
-        .expect("define real benchmark universe");
+    let (warehouse_config, profile) = load_factor_warehouse_config(&config_path)?
+        .ok_or_else(|| LabError::Internal("warehouse profile missing".into()))?;
+    lab.bind_factor_warehouse(warehouse_config, profile)?;
+    lab.set_cutoff(cutoff)?;
+    let start_date = alfars_core::time::Date::from_civil(2024, 1, 2)
+        .ok_or_else(|| LabError::Internal("invalid start date".into()))?;
+    let end_date = alfars_core::time::Date::from_civil(2024, 6, 14)
+        .ok_or_else(|| LabError::Internal("invalid end date".into()))?;
+    let data_range = alfars_core::time::DateRange::new(start_date, end_date)
+        .ok_or_else(|| LabError::Internal("invalid data range".into()))?;
+    lab.set_data_range(data_range)?;
+    lab.universe_define("hs300_rust_opt", "hs300", Vec::new(), None)?;
+    let data_env = lab
+        .data_env_mut()
+        .ok_or_else(|| LabError::Internal("Lab Data env missing".into()))?;
     scheduler::sync_dataset(
-        lab.data_env_mut().expect("Lab Data env"),
+        data_env,
         "stock_1d",
         Some(data_range),
         alfars_data::SyncMode::FullBaseline,
-    )
-    .expect("sync real factor/return dataset");
+    )?;
 
     let evidence = alfars_expr::legacy::registry::GateEvidence {
         definition_doc: "docs/user-guide/expression-engine.md".into(),
@@ -268,40 +278,37 @@ max_task_allocation_bytes = 2147483648
             revision_reason: None,
         })
         .collect();
-    let request = lab
-        .default_factor_batch_request(candidates, None, Some("real Rust Opt owner cohort".into()))
-        .expect("construct factor batch request");
+    let request = lab.default_factor_batch_request(
+        candidates,
+        None,
+        Some("real Rust Opt owner cohort".into()),
+    )?;
     let task = FactorBatchTaskRequest::TestCohort(Box::new(request));
+    let task_wire =
+        serde_json::to_string(&task).map_err(|e| fixture_err("factor batch request wire", e))?;
     crate::legacy::factor_warehouse::research::run_factor_batch_task(
         &mut lab,
-        &[
-            serde_json::to_string(&task).expect("factor batch request wire"), // policy: allow-expect
-            cutoff.micros().to_string(),
-            "1".repeat(64),
-        ],
-    )
-    .expect("publish real factor cohort");
-    let page = lab
-        .factor_list(
-            Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Registered),
-            Some(alfars_contracts::domain_ids::expr::FactorFreshness::Valid),
-            None,
-            &[],
-            None,
-            16,
-        )
-        .expect("list admitted factor owners");
+        &[task_wire, cutoff.micros().to_string(), "1".repeat(64)],
+    )?;
+    let page = lab.factor_list(
+        Some(alfars_contracts::domain_ids::expr::FactorLifecycle::Registered),
+        Some(alfars_contracts::domain_ids::expr::FactorFreshness::Valid),
+        None,
+        &[],
+        None,
+        16,
+    )?;
     let release_ids = page
         .records
         .iter()
         .map(|record| record.release_id.clone())
         .take(2)
         .collect::<Vec<_>>();
-    assert_eq!(
-        release_ids.len(),
-        2,
-        "real cohort must retain two Strat inputs"
-    );
+    if release_ids.len() != 2 {
+        return Err(LabError::Internal(
+            "real cohort must retain two Strat inputs".into(),
+        ));
+    }
 
     let lgbm = alfars_strat::LgbmTrainingDecl::new(
         10,
@@ -329,23 +336,32 @@ max_task_allocation_bytes = 2147483648
         4 * 1024 * 1024,
         32 * 1024 * 1024,
     )
-    .expect("construct pinned native LightGBM declaration");
+    .map_err(|e| {
+        fixture_err(
+            "construct pinned native LightGBM declaration",
+            format!("{e:?}"),
+        )
+    })?;
+    let fit_start = alfars_core::time::Date::from_civil(2024, 1, 2)
+        .ok_or_else(|| LabError::Internal("invalid fit start".into()))?;
+    let fit_end = alfars_core::time::Date::from_civil(2024, 4, 30)
+        .ok_or_else(|| LabError::Internal("invalid fit end".into()))?;
+    let fit_window = alfars_core::time::DateRange::new(fit_start, fit_end)
+        .ok_or_else(|| LabError::Internal("invalid fit window".into()))?;
+    let infer_start = alfars_core::time::Date::from_civil(2024, 5, 6)
+        .ok_or_else(|| LabError::Internal("invalid infer start".into()))?;
+    let infer_end = alfars_core::time::Date::from_civil(2024, 5, 20)
+        .ok_or_else(|| LabError::Internal("invalid infer end".into()))?;
+    let inference_window = alfars_core::time::DateRange::new(infer_start, infer_end)
+        .ok_or_else(|| LabError::Internal("invalid inference window".into()))?;
     let strat_request = alfars_strat::legacy::factor_warehouse::StratRunRequest {
         release_ids: release_ids.clone(),
         method: alfars_strat::legacy::factor_warehouse::SynthesisMethod::Model(
             alfars_strat::legacy::factor_warehouse::native_lightgbm_model_id(),
         ),
         lgbm: Some(lgbm),
-        fit_window: alfars_core::time::DateRange::new(
-            alfars_core::time::Date::from_civil(2024, 1, 2).expect("valid fit start"),
-            alfars_core::time::Date::from_civil(2024, 4, 30).expect("valid fit end"),
-        )
-        .expect("valid fit window"),
-        inference_window: alfars_core::time::DateRange::new(
-            alfars_core::time::Date::from_civil(2024, 5, 6).expect("valid infer start"),
-            alfars_core::time::Date::from_civil(2024, 5, 20).expect("valid infer end"),
-        )
-        .expect("valid inference window"),
+        fit_window,
+        inference_window,
         mapping: alfars_contracts::alpha::signal::SignalMapping::new(
             alfars_contracts::alpha::signal::MappingShape::ZScore,
             None,
@@ -359,21 +375,20 @@ max_task_allocation_bytes = 2147483648
         },
         max_task_allocation_bytes: 2 * 1024 * 1024 * 1024,
     };
-    let strat_preparation = lab
-        .prepare_strat(strat_request)
-        .expect("prepare real Strat");
-    let strat = lab
-        .complete_strat(&strat_preparation.preparation_id)
-        .expect("complete real Strat");
-    assert!(
-        strat.model_artifact_fingerprint.is_some(),
-        "the primary real Factor -> Strat -> Opt journey must use the native LightGBM model"
-    );
+    let strat_preparation = lab.prepare_strat(strat_request)?;
+    let strat = lab.complete_strat(&strat_preparation.preparation_id)?;
+    if strat.model_artifact_fingerprint.is_none() {
+        return Err(LabError::Internal(
+            "the primary real Factor -> Strat -> Opt journey must use the native LightGBM model"
+                .into(),
+        ));
+    }
 
+    let rebalance_at = alfars_core::time::Timestamp::from_civil_utc(2024, 5, 20, 7, 0, 0, 0)
+        .ok_or_else(|| LabError::Internal("invalid rebalance timestamp".into()))?;
     let opt_request = alfars_book::legacy::neutral_qp::OptRunRequest {
         strat_fingerprint: strat.deterministic_fingerprint.clone(),
-        rebalance_at: alfars_core::time::Timestamp::from_civil_utc(2024, 5, 20, 7, 0, 0, 0)
-            .expect("valid rebalance timestamp"),
+        rebalance_at,
         previous_run: None,
         universe_name: "hs300_rust_opt".into(),
         return_dataset_name: "stock_1d".into(),
@@ -413,31 +428,39 @@ max_task_allocation_bytes = 2147483648
         },
         max_task_allocation_bytes: 2 * 1024 * 1024 * 1024,
     };
-    let opt_preparation = lab
-        .prepare_opt(opt_request)
-        .expect("prepare public Opt owner");
-    let completed = lab
-        .complete_opt(&opt_preparation)
-        .expect("complete public Opt owner");
-    let reopened = lab.get_opt(completed.id()).expect("restart-recompute Opt");
-    assert_eq!(reopened, completed);
-    assert_eq!(reopened.comparison().status(), "solved");
-    assert_eq!(
-        reopened.book().weights_artifact(),
-        reopened.weights_artifact().as_str()
-    );
+    let opt_preparation = lab.prepare_opt(opt_request)?;
+    let completed = lab.complete_opt(&opt_preparation)?;
+    let reopened = lab.get_opt(completed.id())?;
+    if reopened != completed {
+        return Err(LabError::Internal(
+            "restart-recomputed Opt run differs from completed run".into(),
+        ));
+    }
+    if reopened.comparison().status() != "solved" {
+        return Err(LabError::Internal(format!(
+            "expected solved Opt comparison status, got {:?}",
+            reopened.comparison().status()
+        )));
+    }
+    if reopened.book().weights_artifact() != reopened.weights_artifact().as_str() {
+        return Err(LabError::Internal(
+            "Opt book weights artifact differs from run weights artifact".into(),
+        ));
+    }
     let portfolio = scheduler::run_portfolio(&[
         serde_json::json!({ "fingerprint": reopened.book().fingerprint() }).to_string(),
-    ])
-    .expect("assemble the accepted T4 single-book Portfolio identity");
-    let record: PortfolioRecord = serde_json::from_str(
-        portfolio
-            .strip_prefix("portfolio:")
-            .expect("portfolio artifact prefix"),
-    )
-    .expect("portfolio owner wire");
-    assert_eq!(record.book_fingerprint, reopened.book().fingerprint());
-    RealOptFixture {
+    ])?;
+    let wire = portfolio
+        .strip_prefix("portfolio:")
+        .ok_or_else(|| LabError::Internal("portfolio artifact prefix missing".into()))?;
+    let record: PortfolioRecord =
+        serde_json::from_str(wire).map_err(|e| fixture_err("portfolio owner wire", e))?;
+    if record.book_fingerprint != reopened.book().fingerprint() {
+        return Err(LabError::Internal(
+            "portfolio record book fingerprint mismatch".into(),
+        ));
+    }
+    Ok(RealOptFixture {
         lab,
         run: reopened,
         #[cfg(test)]
@@ -445,12 +468,15 @@ max_task_allocation_bytes = 2147483648
         #[cfg(test)]
         account_run: None,
         _directory: directory,
-    }
+    })
 }
 
-pub fn real_opt_fixture() -> std::sync::MutexGuard<'static, RealOptFixture> {
-    REAL_OPT_FIXTURE
-        .get_or_init(|| std::sync::Mutex::new(build_real_opt_fixture()))
+pub fn real_opt_fixture() -> Result<std::sync::MutexGuard<'static, RealOptFixture>, LabError> {
+    let mutex = REAL_OPT_FIXTURE
+        .get_or_init(|| build_real_opt_fixture().map(std::sync::Mutex::new))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    mutex
         .lock()
-        .expect("real Opt fixture lock")
+        .map_err(|_| LabError::Internal("real Opt fixture lock poisoned".into()))
 }

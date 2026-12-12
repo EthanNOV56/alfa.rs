@@ -66,7 +66,10 @@ fn filled<T: Clone>(count: usize, value: T) -> Result<Vec<T>, LabError> {
 // Research-only owner bound. Preserve full input/participation/output reserves;
 // only DAG temporaries become slices. This does not call estimate_memory or
 // repay its separately tracked general-estimator debt.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy partitioned feature allocation planner receives candidate, coverage, and window inputs"
+)]
 pub(crate) fn partitioned_feature_allocation(
     candidate: &FactorCandidateSpec,
     expression: &alfars_expr::CheckedExpr,
@@ -192,7 +195,7 @@ pub(crate) fn preflight_library_features<'a>(
         count += 1;
     }
     let (bytes, name) = maximum.ok_or_else(|| invalid("feature preflight roster is empty"))?;
-    eprintln!(
+    tracing::debug!(
         "FEATURE_ALLOCATION candidates={count} maximum_bytes={bytes} factor={name} cap={allocation_cap} scope=cold_preflight_cache_cost_admitted_before_dispatch"
     );
     if bytes > allocation_cap {
@@ -235,36 +238,6 @@ pub(crate) fn factor_cache_unit(
             direction,
             1_u8,
         ),
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "test helper matching library feature signature"
-)]
-#[cfg(test)]
-pub(crate) fn calculate_library_feature(
-    candidate: &FactorCandidateSpec,
-    reservation: &alfars_expr::legacy::registry::FactorReservation,
-    release: &alfars_expr::legacy::factor_warehouse::FactorRelease,
-    env: &alfars_data::AssembledDataEnv,
-    inputs: &alfars_data::legacy::research::factor_inputs::DailyFactorInputs,
-    operators: &OperatorRegistry,
-    calculation_window: DateRange,
-    retained_bytes: u64,
-    allocation_cap: u64,
-) -> Result<FactorValueRecord, LabError> {
-    calculate_library_feature_bound(
-        candidate,
-        reservation,
-        release,
-        &env.registry,
-        &env.symbol_ids,
-        inputs,
-        operators,
-        calculation_window,
-        retained_bytes,
-        allocation_cap,
     )
 }
 
@@ -344,7 +317,7 @@ pub(crate) fn calculate_library_feature_bound(
             return Err(invalid("cached factor binding differs"));
         }
         unit.log_hit("factor");
-        eprintln!("RESEARCH_CACHE_HIT kind=factor name={}", candidate.name);
+        tracing::debug!("RESEARCH_CACHE_HIT kind=factor name={}", candidate.name);
         return Ok(factor);
     }
     if std::env::var("ALFARS_RESEARCH_CACHE_MODE").as_deref() == Ok("require-hit") {
@@ -433,12 +406,12 @@ pub(crate) fn calculate_library_feature_bound(
                 .map_err(|e| scheduler::data_resource_error("factor cache", e))?;
             Ok(factor.deterministic_fingerprint().to_owned())
         })?;
-        eprintln!(
+        tracing::debug!(
             "RESEARCH_CACHE_PUBLISHED kind=factor name={}",
             candidate.name
         );
     }
-    eprintln!(
+    tracing::debug!(
         "FEATURE_TIMING name={} panel={:.6} prepare={:.6} evaluate={:.6} project_bind={:.6} record={:.6} total={:.6}",
         candidate.name,
         panel_done,
@@ -521,7 +494,9 @@ fn dump_catalog_oracle(
         inputs
             .dates()
             .iter()
-            .position(|day| day.date() == fit_window.start)
+            .position(|day| {
+                alfars_core::time::Date::try_from(*day).ok() == Some(fit_window.start())
+            })
             .ok_or_else(|| invalid("test oracle fit start absent"))?
     } else {
         0
@@ -577,8 +552,8 @@ fn dump_catalog_oracle(
         for name in ["close", "prev_close"] {
             let field = FieldName::new(name);
             let raw = inputs
-                .panel(
-                    env,
+                .panel_bound(
+                    &env.registry,
                     std::slice::from_ref(&field),
                     PanelPriceBasis::Raw,
                     true,
@@ -761,58 +736,6 @@ pub(in crate::legacy::strat_legacy) fn research_lgbm_catalog_impl(
     )
 }
 
-#[cfg(test)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "legacy W2 catalog research projection helper preserves exact window and cadence parameters"
-)]
-pub(in crate::legacy::strat_legacy::lgbm_research) fn research_lgbm_catalog_with_projection(
-    lab: &mut AlfarsLab,
-    selection: &StratCatalogSelection,
-    fit_window: DateRange,
-    inference_window: DateRange,
-    cadence_days: usize,
-    n_estimators: usize,
-    max_task_allocation_bytes: usize,
-    projection: super::ResearchProjection,
-) -> Result<StratLgbmResearch, LabError> {
-    lab.research_lgbm_catalog_with_projection_inner(
-        selection,
-        fit_window,
-        inference_window,
-        cadence_days,
-        n_estimators,
-        max_task_allocation_bytes,
-        projection,
-    )
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "legacy W2 catalog admission test helper preserves exact window and cadence parameters"
-)]
-pub(in crate::legacy::strat_legacy::lgbm_research) fn admit_lgbm_catalog_with_projection(
-    lab: &mut AlfarsLab,
-    selection: &StratCatalogSelection,
-    fit_window: DateRange,
-    inference_window: DateRange,
-    cadence_days: usize,
-    n_estimators: usize,
-    max_task_allocation_bytes: usize,
-    projection: super::ResearchProjection,
-) -> Result<usize, LabError> {
-    lab.admit_lgbm_catalog_with_projection_inner(
-        selection,
-        fit_window,
-        inference_window,
-        cadence_days,
-        n_estimators,
-        max_task_allocation_bytes,
-        projection,
-    )
-}
-
 trait LgbmLibraryInternalExt {
     #[allow(
         clippy::too_many_arguments,
@@ -854,21 +777,6 @@ trait LgbmLibraryInternalExt {
         max_task_allocation_bytes: usize,
         projection: super::ResearchProjection,
     ) -> Result<StratLgbmResearch, LabError>;
-    #[cfg(test)]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "legacy W2 catalog admission test helper preserves exact window and cadence parameters"
-    )]
-    fn admit_lgbm_catalog_with_projection_inner(
-        &mut self,
-        selection: &StratCatalogSelection,
-        fit_window: DateRange,
-        inference_window: DateRange,
-        cadence_days: usize,
-        n_estimators: usize,
-        max_task_allocation_bytes: usize,
-        projection: super::ResearchProjection,
-    ) -> Result<usize, LabError>;
     #[allow(
         clippy::too_many_arguments,
         reason = "legacy W2 LightGBM preparation preserves exact window, cadence, and cap parameters"
@@ -969,68 +877,10 @@ impl LgbmLibraryInternalExt for AlfarsLab {
         )
     }
 
-    // The diagnostic retains the authentic selection through the same preparation
-    // checks as production, then drops it without acquiring a panel or fitting.
-    #[cfg(test)]
-    fn admit_lgbm_catalog_with_projection_inner(
-        &mut self,
-        selection: &StratCatalogSelection,
-        fit_window: DateRange,
-        inference_window: DateRange,
-        cadence_days: usize,
-        n_estimators: usize,
-        max_task_allocation_bytes: usize,
-        projection: super::ResearchProjection,
-    ) -> Result<serde_json::Value, LabError> {
-        validate_catalog_windows(selection, fit_window, inference_window)?;
-        let prepared = self.prepare_lgbm_selected(
-            super::ResearchSelection::Catalog(Box::new(selection.clone())),
-            fit_window,
-            inference_window,
-            cadence_days,
-            n_estimators,
-            max_task_allocation_bytes,
-            projection,
-        )?;
-        // Regression anchor on genuine measured geometry. This tests the phase
-        // admission boundary, not a one-byte-tight full Data/feature grant.
-        let phase_peak = prepared.allocation.peak();
-        prepared.allocation.admit(phase_peak)?;
-        let short = prepared.allocation.admit(phase_peak - 1);
-        if !matches!(short, Err(LabError::ResourceLimit { .. })) {
-            return Err(invalid(
-                "phase admission did not reject a one-byte short grant",
-            ));
-        }
-        Ok(serde_json::json!({
-            "schema": "selected-library-preparation-admission.v1",
-            "compiled_source": alfars_core::provenance::source_build_id(),
-            "plan_id": selection.summary.plan_id,
-            "selected_definition_ids": selection.summary.selected.iter()
-                .map(|entry| &entry.definition_id).collect::<Vec<_>>(),
-            "selected_count": prepared.features,
-            "calculation_window": prepared.calculation_window,
-            "fit_window": fit_window, "inference_window": inference_window,
-            "coverage_content_fingerprint": prepared.coverage.content_fingerprint,
-            "calendar_fingerprint": prepared.coverage.calendar_fingerprint,
-            "observation_versions": prepared.coverage.observation_versions,
-            "required_fields": prepared.required,
-            "date_count": prepared.date_count, "assets": prepared.assets,
-            "member_rows": prepared.member_rows, "windows_count": prepared.windows_count,
-            "fit_start": prepared.fit_start, "inference_start": prepared.inference_start,
-            "caller_grant": max_task_allocation_bytes,
-            "effective_grant": prepared.max_task_allocation_bytes,
-            "termination_bytes": prepared.termination_bytes,
-            "termination_policy": super::super::research_termination::tag(
-                prepared.termination_notices.as_deref()),
-            "allocation": prepared.allocation, "feature_peak": prepared.feature_peak,
-            "phase_exact_grant": phase_peak, "phase_one_byte_short_rejected": true,
-            "status": "shared_preparation_admitted_no_materialization_or_fitting",
-            "qualification": "Admission binds this exact selected source and caller grant; source coverage, benchmark pair and campaign launch acceptance remain separate."
-        }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Legacy LightGBM selected preparation threads source, config, and budget parameters"
+    )]
     fn prepare_lgbm_selected(
         &mut self,
         selection: super::ResearchSelection,
@@ -1167,7 +1017,7 @@ impl LgbmLibraryInternalExt for AlfarsLab {
         if env.has_onboarding_inputs() {
             return Err(invalid("another bounded preparation is active on this Lab"));
         }
-        eprintln!(
+        tracing::info!(
             "LightGBM Data preparation: {} features; {:?} through {:?}",
             features,
             calculation_window.start(),
@@ -1262,7 +1112,7 @@ impl LgbmLibraryInternalExt for AlfarsLab {
             max_task_allocation_bytes as u64,
         )?;
         let estimate = allocation.peak().max(feature_peak as usize);
-        eprintln!(
+        tracing::debug!(
             "LightGBM allocation: preparation={} expression_peak={feature_peak} labels={} training={} prediction={} projection={} maximum={estimate}",
             retained,
             allocation.labels,
@@ -1299,7 +1149,10 @@ impl LgbmLibraryInternalExt for AlfarsLab {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Legacy LightGBM selected research runner threads source, config, and budget parameters"
+    )]
     fn research_lgbm_selected(
         &mut self,
         selection: super::ResearchSelection,
@@ -1466,7 +1319,7 @@ impl LgbmLibraryInternalExt for AlfarsLab {
         let mut consume = |feature: usize,
                            factor: crate::legacy::task_graph::records::FactorValueRecord|
          -> Result<(), LabError> {
-            eprintln!("LightGBM feature {}/{}", feature + 1, features);
+            tracing::debug!("LightGBM feature {}/{}", feature + 1, features);
             if factor.dates() != dates || factor.instruments() != instruments {
                 return Err(invalid("factor axes differ from prepared Data"));
             }
@@ -1479,7 +1332,7 @@ impl LgbmLibraryInternalExt for AlfarsLab {
                 &env.env,
                 calculation_window,
                 inference_window,
-                fit_window,
+                _fit_window,
                 remaining,
             )?;
 
@@ -1657,7 +1510,7 @@ impl LgbmLibraryInternalExt for AlfarsLab {
             if y.is_empty() {
                 return Err(invalid("refit has no observed training rows"));
             }
-            eprintln!(
+            tracing::debug!(
                 "LightGBM refit {}/{}: {} training rows; inference {:?} through {:?}",
                 windows.len() + 1,
                 windows_count,

@@ -8013,7 +8013,8 @@ mod tests {
             .expect("authentic distributed Mine must recommend one retained expression");
 
         let mut fixture =
-            alfars_lab::legacy::opt_portfolio_legacy::real_opt_fixture::real_opt_fixture();
+            alfars_lab::legacy::opt_portfolio_legacy::real_opt_fixture::real_opt_fixture()
+                .expect("build real Opt fixture");
         let warehouse = fixture
             .lab
             .factor_warehouse_store()

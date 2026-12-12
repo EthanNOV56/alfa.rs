@@ -97,9 +97,10 @@ impl ReplayAllocation {
 
     pub(super) fn grant(&self, phase: &str) -> usize {
         let grant = self.cap - self.held;
-        eprintln!(
+        tracing::debug!(
             "REPLAY_BUDGET phase={phase} cap={} retained={} grant={grant}",
-            self.cap, self.held
+            self.cap,
+            self.held
         );
         grant
     }

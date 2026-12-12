@@ -471,6 +471,16 @@ pub(crate) fn factor_definition(id: &str) -> Result<LibraryDefinition, LabError>
 mod tests {
     use super::*;
 
+    fn warmup(checked: &CheckedExpr) -> Result<LibraryWarmup, String> {
+        let inferred: WarmupRequirements = checked
+            .warmup_requirements(&OperatorRegistry::platform())
+            .map_err(|e| format!("warmup inference failed: {e:?}"))?;
+        Ok(LibraryWarmup {
+            minimum_observations: inferred.minimum_observations.max(1),
+            all_available_history: inferred.all_available_history,
+        })
+    }
+
     #[test]
     fn factor_library_alpha190_policy_identity() {
         // Regression anchor: original asset at 0ce58f3740c39d9088ec76cf9c27363e7db22a72

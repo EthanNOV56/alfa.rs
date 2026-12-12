@@ -97,7 +97,6 @@ impl PaperSession {
     /// Bar supply channel (cr-045 F-6c/I-30): the lab/caller constructs MarketBar
     /// from real tick slices and injects them; run() verifies data_version == plan.data_version first.
     /// Consumers = cr-045 paper tests + cr-046 lib bindings.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn inject_bars(
         &mut self,
         data_version: DataVersion,
@@ -116,7 +115,6 @@ impl PaperSession {
     /// defaults). Version binding is checked in run() (I-30, same single
     /// checkpoint as inject_bars); mixing with inject_bars or re-injection
     /// sets the conflict flag and run() fails hard.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn inject_stream(
         &mut self,
         data_version: DataVersion,
@@ -323,15 +321,68 @@ pub struct PaperReport {
 #[cfg(test)]
 mod lane5_tests {
     use super::*;
-    use crate::{
-        AlfarsLab, ErrorClass, GateKind, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+    use crate::legacy::execution_legacy::LegacyLabExecutionExt;
+    use crate::legacy::local_mine_legacy::mine_phase;
+    use crate::legacy::task_graph::lab_methods::{
+        LegacyLabTaskGraphExt, Report, factor_registry_ref,
     };
-    use alfars_audit::{AuditQuery, SignerHandle};
+    use crate::legacy::task_graph::records;
+    use crate::legacy::task_graph::scheduler::{
+        ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+    };
+    use crate::session::AlfarsLab;
+    use alfars_audit::{AuditEngine, AuditQuery, SignerHandle};
     use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
     use alfars_core::time::TradingDate;
     use alfars_core::time::{Date, DateRange, FrozenClock};
     use alfars_data::DataPool;
-    use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceStore};
+    use alfars_persistence::{Checkpoint, PersistenceStore};
+
+    fn ingest_replay_to_pool(
+        feed: &alfars_data::Feed,
+        dataset: &alfars_core::ids::DatasetHandle,
+        window: DateRange,
+        ctx: &alfars_core::time::PseudoProdCtx,
+    ) -> Result<(DataPool, alfars_core::ids::DataVersion), LabError> {
+        let version = feed.archive_current_version(dataset).ok_or_else(|| {
+            LabError::Internal(format!("no event archive for {dataset:?} (sync first)"))
+        })?;
+        let stream = feed
+            .replay(
+                &alfars_core::time::VisibilityCtx::PseudoProd(*ctx),
+                dataset,
+                window,
+            )
+            .map_err(|e| LabError::Internal(format!("replay failed: {e:?}")))?;
+        let pool = DataPool::new(version.clone());
+        let mut any = false;
+        while let Some(ev) = stream.pop() {
+            let alfars_data::FeedEvent::Trade { tick, .. } = ev else {
+                continue;
+            };
+            if tick.at.micros() > ctx.water().micros() {
+                break;
+            }
+            let day_civil = tick
+                .at
+                .date_in(alfars_core::time::MarketTz::Utc)
+                .map_err(|e| LabError::Internal(format!("invalid trade timestamp: {e}")))?;
+            let day = alfars_core::time::TradingDate::from(day_civil);
+            pool.insert(
+                tick.instrument,
+                day,
+                tick.price / alfars_executor::legacy::matching::TICK_SCALE as f64,
+            )
+            .map_err(|e| LabError::Internal(format!("data pool insert failed: {e:?}")))?;
+            any = true;
+        }
+        if !any {
+            return Err(LabError::Internal(
+                "empty stream: no prints within the water level (fail-closed)".into(),
+            ));
+        }
+        Ok((pool, version))
+    }
 
     fn new_lab() -> AlfarsLab {
         let clock = Box::new(FrozenClock::new(Timestamp::from_micros(1_000_000)));
@@ -422,7 +473,7 @@ mod lane5_tests {
         };
         let id = lab.submit(&graph).unwrap();
         let fp = match lab.result(&id).unwrap() {
-            crate::Report::Book(b) => b.fingerprint,
+            Report::Book(b) => b.fingerprint,
             other => panic!("expected Book, got {other:?}"),
         };
         // Consumption payload = 0.5 weight (real BookRun w=1 is fully invested with no fee-position
@@ -434,7 +485,7 @@ mod lane5_tests {
             "rebalance_dates": [1],
             "assets": [asset],
             "source": "test",
-            "weights_artifact": crate::mine_phase::simple_hash(&weights_json).to_string(),
+            "weights_artifact": mine_phase::simple_hash(&weights_json).to_string(),
             "weights": [[0.5]],
         })
         .to_string();
@@ -451,9 +502,9 @@ mod lane5_tests {
         // Simulated Portfolio assembly (single-book identity, cr-042): persist the portfolio record
         // for refresh consumption (the real task chain = PortfolioConfig -> BookRun portfolio
         // mode; cr-046 lib wiring follows the same path).
-        let rec = crate::records::PortfolioRecord {
+        let rec = records::PortfolioRecord {
             book_fingerprint: fp.clone(),
-            snapshot_hash: crate::mine_phase::simple_hash(&fp).to_string(),
+            snapshot_hash: mine_phase::simple_hash(&fp).to_string(),
             format_version: "v1".into(),
             at: 0,
         };
@@ -586,7 +637,7 @@ mod lane5_tests {
             archive_id: None,
             limit: None,
         };
-        let events = lab.audit.query(&query);
+        let events = lab.audit_engine().query(&query);
         assert!(
             events
                 .events
@@ -608,10 +659,13 @@ mod lane5_tests {
         // lab I-18: refresh never calls research-side entries — no new factors in the registry, no research tasks in audit.
         let mut lab = new_lab();
         configure(&mut lab);
-        let registered_before = lab.registry.list().len();
+        let registered_before = factor_registry_ref(&lab).map_or(0, |r| r.list().len());
         let fp = seed_book(&mut lab);
         let plan_id = lab.refresh(&fp, window()).unwrap();
-        assert_eq!(lab.registry.list().len(), registered_before);
+        assert_eq!(
+            factor_registry_ref(&lab).map_or(0, |r| r.list().len()),
+            registered_before
+        );
         let query = AuditQuery {
             period: None,
             kinds: vec![alfars_audit::AuditEventKind::ParamChange],
@@ -620,7 +674,7 @@ mod lane5_tests {
             archive_id: None,
             limit: None,
         };
-        let events = lab.audit.query(&query);
+        let events = lab.audit_engine().query(&query);
         assert!(
             events
                 .events
@@ -689,6 +743,7 @@ mod lane5_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane5_paper_smoke_real_tick() {
         // cr-052: real chain — register/sync/replay/ingest/refresh/paper
         // tick/reconcile (the manual parquet row reader is retired; the
@@ -728,9 +783,7 @@ mod lane5_tests {
         lab.set_capital(1_000_000.0);
         let day_end = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(day_end);
-        let (pool, dv) = lab
-            .ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx)
-            .expect("ingest");
+        let (pool, dv) = ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx).expect("ingest");
         lab.bind_data_pool(pool);
         let fp = seed_book_for(&mut lab, fx.instrument.0);
         let plan_id = lab.refresh(&fp, win).unwrap();
@@ -789,7 +842,7 @@ mod lane5_tests {
             })
             .unwrap();
         let report = match lab.result(&gid).unwrap() {
-            crate::Report::Reconcile(r) => r,
+            Report::Reconcile(r) => r,
             other => panic!("expected Reconcile, got {other:?}"),
         };
         assert!(
@@ -856,9 +909,7 @@ mod lane5_tests {
         lab.set_capital(1_000_000.0);
         let day_end = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(day_end);
-        let (pool, dv) = lab
-            .ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx)
-            .expect("ingest");
+        let (pool, dv) = ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx).expect("ingest");
         lab.bind_data_pool(pool);
         let fp = seed_book_for(&mut lab, fx.instrument.0);
         let plan_id = lab.refresh(&fp, win).unwrap();
@@ -872,6 +923,7 @@ mod lane5_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_streaming_ingest_watermark() {
         // lab I-42: only events at <= cutoff feed the reference price.
         // Hand-locked (pyarrow): 600731.SH 2025-12-31 last print before
@@ -949,9 +1001,8 @@ mod lane5_tests {
         );
         let day_end = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx2 = lab.enter_pseudo_prod(day_end);
-        let (pool2, _) = lab
-            .ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx2)
-            .expect("ingest full day");
+        let (pool2, _) =
+            ingest_replay_to_pool(&fx.feed, &fx.dataset, win, &ctx2).expect("ingest full day");
         let view2 = pool2
             .prices(
                 &alfars_core::time::VisibilityCtx::PseudoProd(ctx2),
@@ -963,6 +1014,7 @@ mod lane5_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_paper_tick_window_isolation() {
         // Window outside the archived day -> empty archive -> ingest fails
         // closed (no fabricated reference price).
@@ -996,16 +1048,16 @@ mod lane5_tests {
         .unwrap();
         let water = alfars_core::time::Timestamp::from_civil_utc(2026, 1, 1, 0, 0, 0, 0).unwrap();
         let ctx = lab.enter_pseudo_prod(water);
-        let err = lab
-            .ingest_replay_to_pool(&fx.feed, &fx.dataset, outside, &ctx)
+        let err = ingest_replay_to_pool(&fx.feed, &fx.dataset, outside, &ctx)
             .map(|_| ())
             .unwrap_err();
         assert!(matches!(err, LabError::Internal(_)), "empty window = Err");
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_paper_channel_conflict() {
-        let (mut fx, mut lab, plan_id, dv, win, ctx) = real_tick_chain();
+        let (fx, mut lab, plan_id, dv, win, ctx) = real_tick_chain();
         // Mixed channels: stream then bars -> run() hard error (F-1).
         let mut session = lab.paper_session(plan_id.as_str(), win).unwrap();
         let stream = fx
@@ -1044,8 +1096,9 @@ mod lane5_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_paper_tick_version_binding() {
-        let (mut fx, mut lab, plan_id, _dv, win, ctx) = real_tick_chain();
+        let (fx, mut lab, plan_id, _dv, win, ctx) = real_tick_chain();
         let mut session = lab.paper_session(plan_id.as_str(), win).unwrap();
         let stream = fx
             .feed
@@ -1071,8 +1124,9 @@ mod lane5_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_paper_tick_single_run() {
-        let (mut fx, mut lab, plan_id, dv, win, ctx) = real_tick_chain();
+        let (fx, mut lab, plan_id, dv, win, ctx) = real_tick_chain();
         let mut session = lab.paper_session(plan_id.as_str(), win).unwrap();
         let stream = fx
             .feed
@@ -1092,10 +1146,11 @@ mod lane5_tests {
     }
 
     #[test]
+    #[ignore = "requires local tick data"]
     fn lane6_reconcile_scale_consistent() {
         // lab I-43: reference price and fill price share one scale — a
         // 1e4 caliber mix would blow slippage to ~1e8 bps.
-        let (mut fx, mut lab, plan_id, dv, win, ctx) = real_tick_chain();
+        let (fx, mut lab, plan_id, dv, win, ctx) = real_tick_chain();
         let mut session = lab.paper_session(plan_id.as_str(), win).unwrap();
         let stream = fx
             .feed
@@ -1136,7 +1191,7 @@ mod lane5_tests {
             })
             .unwrap();
         let report = match lab.result(&gid).unwrap() {
-            crate::Report::Reconcile(r) => r,
+            Report::Reconcile(r) => r,
             other => panic!("expected Reconcile, got {other:?}"),
         };
         assert!(
@@ -1159,12 +1214,12 @@ mod lane5_tests {
         let mut lab = new_lab();
         configure(&mut lab);
         // Persist a single-instrument subset plan directly (skip refresh; verify execution-plane subset semantics).
-        let stored = crate::records::StoredPlanJson {
+        let stored = records::StoredPlanJson {
             plan_id: "plan-sub".into(),
             format_version: "v1".into(),
             source: Default::default(),
             data_version: "paper-v1".into(),
-            targets: vec![crate::records::StoredTarget {
+            targets: vec![records::StoredTarget {
                 instrument: 1,
                 quantity: 50_000.0,
                 at: 86_400_000_000,

@@ -1549,7 +1549,10 @@ fn proposed_transition(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W2 factor decision issuer binds release, evidence, and policy inputs explicitly"
+)]
 fn issue_factor_decision(
     release: &FactorRelease,
     prior: Option<&FactorDecisionEvent>,
@@ -2500,7 +2503,10 @@ pub fn prepare_w2_cohort_run(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W2 cohort completion aggregates family, policy, evidence, and decision outputs"
+)]
 fn finish_w2_cohort_run(
     family: &FactorFamily,
     family_alias: &FactorFamilyAlias,
@@ -2861,7 +2867,10 @@ pub fn publish_pre_admission_w2_cohort_run(
 
 // The owner-complete W3 boundary keeps each independently validated owner
 // explicit; bundling them would weaken the call-site join audit.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W3 cohort publish-and-apply preserves established public warehouse publication contract"
+)]
 pub fn publish_and_apply_w3_cohort_run(
     prepared: PreparedW2CohortRun,
     phase_one: Vec<PreparedPhaseOneArtifacts>,
@@ -2890,7 +2899,10 @@ pub fn publish_and_apply_w3_cohort_run(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W3 cohort owner application threads prepared batch, registry, and audit context"
+)]
 fn publish_and_apply_w3_cohort_owners(
     prepared: PreparedW2CohortRun,
     phase_one: Vec<PhaseOnePublication>,
@@ -3003,28 +3015,30 @@ fn publish_and_apply_w3_cohort_owners(
                         FactorDecisionKind::ConfirmValid
                         | FactorDecisionKind::ConfirmDue
                         | FactorDecisionKind::MarkDue => FactorAdmissionDisposition::Register,
-                        _ => unreachable!(),
+                        other => {
+                            return Err(owner_error(
+                                "committed registry transition",
+                                format!("unexpected registry admission decision {other:?}"),
+                            ));
+                        }
                     },
                     lifecycle: event.to_lifecycle,
                     freshness: event.to_freshness,
                 };
                 match event.decision {
-                    FactorDecisionKind::Register
-                    | FactorDecisionKind::Revalidate
-                    | FactorDecisionKind::Reject => {
+                    FactorDecisionKind::Register | FactorDecisionKind::Revalidate => {
                         let evidence =
                             CommittedAdmissionEvidence::issue(evidence_input).map_err(|error| {
                                 owner_error("committed admission", format!("{error:?}"))
                             })?;
-                        match event.decision {
-                            FactorDecisionKind::Register | FactorDecisionKind::Revalidate => {
-                                registry.admit(&release, &evidence)
-                            }
-                            FactorDecisionKind::Reject => {
-                                registry.reject_committed(&release, &evidence)
-                            }
-                            _ => unreachable!(),
-                        }
+                        registry.admit(&release, &evidence)
+                    }
+                    FactorDecisionKind::Reject => {
+                        let evidence =
+                            CommittedAdmissionEvidence::issue(evidence_input).map_err(|error| {
+                                owner_error("committed admission", format!("{error:?}"))
+                            })?;
+                        registry.reject_committed(&release, &evidence)
                     }
                     FactorDecisionKind::ConfirmValid
                     | FactorDecisionKind::ConfirmDue
@@ -3037,7 +3051,12 @@ fn publish_and_apply_w3_cohort_owners(
                                 CommittedMaintenanceTransition::ConfirmDue
                             }
                             FactorDecisionKind::MarkDue => CommittedMaintenanceTransition::MarkDue,
-                            _ => unreachable!(),
+                            other => {
+                                return Err(owner_error(
+                                    "committed maintenance",
+                                    format!("unexpected maintenance decision {other:?}"),
+                                ));
+                            }
                         };
                         let evidence =
                             CommittedMaintenanceEvidence::issue(CommittedMaintenanceInput {
@@ -3049,7 +3068,12 @@ fn publish_and_apply_w3_cohort_owners(
                             })?;
                         registry.apply_committed_maintenance(&release, &evidence)
                     }
-                    _ => unreachable!(),
+                    other => {
+                        return Err(owner_error(
+                            "committed registry transition",
+                            format!("unexpected registry transition decision {other:?}"),
+                        ));
+                    }
                 }
                 .map_err(|error| {
                     owner_error("committed registry transition", format!("{error:?}"))
@@ -3698,7 +3722,10 @@ fn publish_w2_cohort_owners(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W2 publication roster validator checks all prepared artifacts against store policy"
+)]
 fn validate_prepared_w2_publication_roster(
     artifacts: &[PreparedW2Artifact],
     plan: &W2StatisticalResourcePlan,
@@ -3829,7 +3856,10 @@ pub fn publish_pre_admission_w2_policy_run(
 }
 
 // The policy publication seam mirrors the frozen owner roster field by field.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W3 policy publish-and-apply preserves established public warehouse publication contract"
+)]
 pub fn publish_and_apply_w3_policy_run(
     prepared: PreparedW2PolicyRun,
     input: &W2PolicyResourcePlanInput<'_>,
@@ -4516,7 +4546,10 @@ fn validate_policy_dependencies(
     validate_exact_outgoing_dependencies(store, &source_ids, &expected_edge_ids)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy W2 cohort replay expectation builder threads plan, policy, and statistical thresholds"
+)]
 fn cohort_replay_expectations(
     plan: &W2StatisticalResourcePlan,
     family: &FactorFamily,
@@ -5428,7 +5461,10 @@ fn current_event_for_release<'a>(
 
 // Projection inputs deliberately remain explicit so every persisted owner
 // join is visible at the only record-construction site.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy factor warehouse record projection threads store, registry, and view metadata"
+)]
 fn projected_record(
     store: &FactorWarehouseStore,
     registry: &FactorRegistry,
@@ -6237,28 +6273,26 @@ fn apply_committed_factor_event(
             FactorDecisionKind::ConfirmValid
             | FactorDecisionKind::ConfirmDue
             | FactorDecisionKind::MarkDue => FactorAdmissionDisposition::Register,
-            FactorDecisionKind::Reserve
-            | FactorDecisionKind::Invalidate
-            | FactorDecisionKind::Retire => unreachable!(),
+            other => {
+                return Err(owner_error(
+                    "W3 restart registry",
+                    format!("unexpected restart admission decision {other:?}"),
+                ));
+            }
         },
         lifecycle: event.to_lifecycle,
         freshness: event.to_freshness,
     };
     match event.decision {
-        FactorDecisionKind::Register
-        | FactorDecisionKind::Reject
-        | FactorDecisionKind::Revalidate => {
+        FactorDecisionKind::Register | FactorDecisionKind::Revalidate => {
             let evidence = CommittedAdmissionEvidence::issue(evidence_input)
                 .map_err(|error| owner_error("W3 restart admission", format!("{error:?}")))?;
-            match event.decision {
-                FactorDecisionKind::Register | FactorDecisionKind::Revalidate => {
-                    registry.admit(release_input.release(), &evidence)
-                }
-                FactorDecisionKind::Reject => {
-                    registry.reject_committed(release_input.release(), &evidence)
-                }
-                _ => unreachable!(),
-            }
+            registry.admit(release_input.release(), &evidence)
+        }
+        FactorDecisionKind::Reject => {
+            let evidence = CommittedAdmissionEvidence::issue(evidence_input)
+                .map_err(|error| owner_error("W3 restart admission", format!("{error:?}")))?;
+            registry.reject_committed(release_input.release(), &evidence)
         }
         FactorDecisionKind::ConfirmValid
         | FactorDecisionKind::ConfirmDue
@@ -6267,7 +6301,12 @@ fn apply_committed_factor_event(
                 FactorDecisionKind::ConfirmValid => CommittedMaintenanceTransition::ConfirmValid,
                 FactorDecisionKind::ConfirmDue => CommittedMaintenanceTransition::ConfirmDue,
                 FactorDecisionKind::MarkDue => CommittedMaintenanceTransition::MarkDue,
-                _ => unreachable!(),
+                other => {
+                    return Err(owner_error(
+                        "W3 restart maintenance",
+                        format!("unexpected restart maintenance decision {other:?}"),
+                    ));
+                }
             };
             let evidence = CommittedMaintenanceEvidence::issue(CommittedMaintenanceInput {
                 admission: evidence_input,
@@ -6276,7 +6315,12 @@ fn apply_committed_factor_event(
             .map_err(|error| owner_error("W3 restart maintenance", format!("{error:?}")))?;
             registry.apply_committed_maintenance(release_input.release(), &evidence)
         }
-        _ => unreachable!(),
+        other => {
+            return Err(owner_error(
+                "W3 restart registry",
+                format!("unexpected restart registry transition decision {other:?}"),
+            ));
+        }
     }
     .map(|_| ())
     .map_err(|error| owner_error("W3 restart registry", format!("{error:?}")))
@@ -6436,7 +6480,10 @@ pub fn factor_warehouse_history(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy factor_warehouse_list preserves established multi-axis query API for alfars-py"
+)]
 pub fn factor_warehouse_list(
     store: &FactorWarehouseStore,
     registry: &FactorRegistry,
@@ -6829,7 +6876,10 @@ fn replay_phase_one_peer_owner(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy phase-one owner replay threads store, context, and expected statistical digests"
+)]
 fn replay_phase_one_owner(
     store: &FactorWarehouseStore,
     release_id: &alfars_contracts::domain_ids::expr::FactorReleaseId,
@@ -7218,7 +7268,10 @@ fn semantic_kind_for_artifact(artifact_kind: &str) -> Option<WarehouseEntityKind
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy semantic owner row builder threads deduplication index and provenance metadata"
+)]
 fn push_semantic_owner_row_if_new(
     rows: &mut Vec<WarehouseRow>,
     owner: &PreparedW2Artifact,
@@ -7497,7 +7550,10 @@ fn dependency_row(
     .map_err(|error| owner_error("W2 dependency row", error.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy phase-one task artifact builder preserves established public warehouse contract"
+)]
 pub fn prepare_phase_one_task_artifacts(
     release_input: &FactorReleaseInput,
     operators: &OperatorRegistry,
@@ -7593,7 +7649,10 @@ pub fn phase_one_packaging_allocation<const N: usize>(
     Ok(peak)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy phase-one artifact builder preserves established public warehouse contract"
+)]
 pub fn prepare_phase_one_artifacts(
     release_input: &FactorReleaseInput,
     operators: &OperatorRegistry,
@@ -7617,7 +7676,10 @@ pub fn prepare_phase_one_artifacts(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Legacy phase-one inner artifact builder threads release, backtest, and policy parameters"
+)]
 fn prepare_phase_one_artifacts_inner(
     release_input: &FactorReleaseInput,
     operators: &OperatorRegistry,
@@ -8063,8 +8125,8 @@ mod relocated_persistence_projection_tests {
     }
     fn context(ts: u64) -> ArtifactWriteContext {
         ArtifactWriteContext {
-            at_micros: ts,
-            actor: "test".into(),
+            attempted_at_micros: ts,
+            code_git_hash: "test".into(),
         }
     }
     fn store(name: &str) -> (tempfile::TempDir, FactorWarehouseStore, WarehouseForeignId) {
@@ -8081,7 +8143,7 @@ mod relocated_persistence_projection_tests {
             max_query_rows: 1024,
             orphan_grace_micros: 60_000_000,
         };
-        let s = FactorWarehouseStore::open(cfg).unwrap();
+        let s = FactorWarehouseStore::open(&cfg).unwrap();
         let fam = WarehouseForeignId::parse(hex('1')).unwrap();
         (dir, s, fam)
     }
@@ -8115,7 +8177,7 @@ mod relocated_persistence_projection_tests {
         )
         .unwrap();
         assert!(PreparedFamilyProjectionDelta::w1_empty_audit(&draft, &head, Vec::new()).is_err());
-        let projection = prepare_pre_admission_family_projection(&draft, &head).unwrap();
+        let projection = super::prepare_pre_admission_family_projection(&draft, &head).unwrap();
         store
             .prepare_batch(draft, projection, &[], &context(2))
             .unwrap();

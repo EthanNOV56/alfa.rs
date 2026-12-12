@@ -1999,6 +1999,7 @@ fn portfolio_rule_maxima(
 mod tests {
     use super::super::LegacyLabOptExt;
     use super::super::opt_run::{self, CommittedOptAccountProjection};
+    use crate::legacy::strat_legacy::LegacyLabStratExt;
     use crate::session::AlfarsLab;
     use alfars_core::time::{DateRange, Timestamp};
     use alfars_executor::legacy::matching::{
@@ -2075,7 +2076,10 @@ mod tests {
             Some(at),
             "recursive accepted OptRun shares the exact rebalance instant"
         );
-        let window = DateRange::new(at.date(), at.date()).expect("one-day accepted B19 window");
+        let at_date = at
+            .date_in(alfars_core::time::MarketTz::Utc)
+            .expect("valid B19 rebalance date");
+        let window = DateRange::new(at_date, at_date).expect("one-day accepted B19 window");
         PortfolioRunRequest::new(
             vec![
                 PortfolioSleeveInput::new("alpha".into(), vec![projections.first.run.id().clone()])
@@ -2268,8 +2272,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn portfolio_t4_composed_research_chain_exact() {
-        let mut fixture = opt_run::tests::real_opt_fixture();
+        let mut fixture = opt_run::tests::real_opt_fixture().unwrap();
         let accepted = fixture
             .lab
             .get_opt(fixture.run.id())
@@ -2311,8 +2316,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn portfolio_t4_opt_restart_target_projection_and_current_drift() {
-        let mut fixture = opt_run::tests::real_opt_fixture();
+        let mut fixture = opt_run::tests::real_opt_fixture().unwrap();
         let before_projections = accepted_projections(&mut fixture);
         let first_id = before_projections.first.run.id().clone();
         let second_id = before_projections.second.run.id().clone();
@@ -2326,12 +2332,18 @@ mod tests {
         let before = build_portfolio_target(&request, &resolved_sleeves(&before_projections))
             .expect("accepted deterministic target projection before drift");
 
-        let retained_data = fixture.lab.data_env.take();
-        let retained_warehouse = fixture.lab.factor_warehouse.take();
-        let retained_profile = fixture.lab.factor_research_profile.take();
-        let retained_cutoff = fixture.lab.cutoff;
-        let retained_generation = fixture.lab.generation;
-        fixture.lab.cutoff = Some(
+        let retained_data = fixture.lab.test_data_env_slot_mut().take();
+        let retained_warehouse =
+            crate::legacy::factor_warehouse::warehouse_state_mut(&mut fixture.lab)
+                .factor_warehouse
+                .take();
+        let retained_profile =
+            crate::legacy::factor_warehouse::warehouse_state_mut(&mut fixture.lab)
+                .factor_research_profile
+                .take();
+        let retained_cutoff = *fixture.lab.test_cutoff_mut();
+        let retained_generation = fixture.lab.epoch_generation();
+        *fixture.lab.test_cutoff_mut() = Some(
             Timestamp::from_civil_utc(2026, 8, 29, 12, 0, 0, 0)
                 .expect("valid current-state drift timestamp"),
         );
@@ -2349,11 +2361,13 @@ mod tests {
         }
         let after = build_portfolio_target(&request, &resolved_sleeves(&after_projections))
             .expect("deterministic target projection ignores current Data/config/cutoff drift");
-        fixture.lab.data_env = retained_data;
-        fixture.lab.factor_warehouse = retained_warehouse;
-        fixture.lab.factor_research_profile = retained_profile;
-        fixture.lab.cutoff = retained_cutoff;
-        assert_eq!(fixture.lab.generation, retained_generation);
+        *fixture.lab.test_data_env_slot_mut() = retained_data;
+        crate::legacy::factor_warehouse::warehouse_state_mut(&mut fixture.lab).factor_warehouse =
+            retained_warehouse;
+        crate::legacy::factor_warehouse::warehouse_state_mut(&mut fixture.lab)
+            .factor_research_profile = retained_profile;
+        *fixture.lab.test_cutoff_mut() = retained_cutoff;
+        assert_eq!(fixture.lab.epoch_generation(), retained_generation);
 
         assert_eq!(after_projections.first.run, before_projections.first.run);
         assert_eq!(after_projections.second.run, before_projections.second.run);
@@ -2368,8 +2382,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn portfolio_t4_cross_source_scope_cutoff_reject() {
-        let mut fixture = opt_run::tests::real_opt_fixture();
+        let mut fixture = opt_run::tests::real_opt_fixture().unwrap();
         let projections = accepted_projections(&mut fixture);
         let n = projections.first.run.book().assets().len();
         let cutoff = Timestamp::from_micros(projections.first.research_cutoff_micros);
@@ -2451,8 +2466,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn portfolio_t4_target_caps_and_request_decode_failpoint() {
-        let mut fixture = opt_run::tests::real_opt_fixture();
+        let mut fixture = opt_run::tests::real_opt_fixture().unwrap();
         let projections = accepted_projections(&mut fixture);
         let n = projections.first.run.book().assets().len();
         let cutoff = Timestamp::from_micros(projections.first.research_cutoff_micros);

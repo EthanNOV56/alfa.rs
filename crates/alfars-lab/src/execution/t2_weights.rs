@@ -50,14 +50,17 @@ pub(crate) use types::{check_lookahead, enrich_executor_coords, explicit_executi
 
 #[cfg(test)]
 mod tests {
-    use super::explicit::{additive_nav, compound_nav};
-    use super::market::{decode_states, select_execution_prices};
-    use super::quantile_types::build_quantile_weights;
-    use super::types::validate;
+    use super::explicit::{compound_nav, execute_kernel};
+    use super::quantile_types::{build_quantile_weights, summarize_compact_group};
+    use super::types::{format_trading_ymd, validate};
     use super::*;
+    use crate::error::LabError;
+    use alfars_book::{SignalAllocation, SignalMatrixView, signal_to_weights};
     use alfars_core::ids::InstrumentId;
-    use alfars_core::time::{Timestamp, TradingDate};
-    use alfars_executor::{LotRoundingPolicy, MatrixCostDecl, NavSlippageModel};
+    use alfars_core::time::{Date, Timestamp, TradingDate};
+    use alfars_diag::ic::summarize_rank_ic_streaming;
+    use alfars_diag::quantile::build_quantile_assignment;
+    use alfars_executor::{LotRoundingPolicy, MatrixCostDecl, NavSlippageModel, TradableState};
 
     fn sample_request(weights: Vec<f64>) -> ExplicitWeightsRequest {
         ExplicitWeightsRequest {

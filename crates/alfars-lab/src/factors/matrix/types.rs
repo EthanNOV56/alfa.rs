@@ -203,7 +203,7 @@ pub(super) struct ValidCandidate {
     pub(super) raw_cache_key: Option<String>,
 }
 
-pub(super) fn direction_of(candidate: &FactorMatrixCandidate) -> Result<FactorDirection, LabError> {
+pub(crate) fn direction_of(candidate: &FactorMatrixCandidate) -> Result<FactorDirection, LabError> {
     match candidate.direction.as_str() {
         "long" => Ok(FactorDirection::Long),
         "reverse" => Ok(FactorDirection::Reverse),

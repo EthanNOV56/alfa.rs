@@ -20,9 +20,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use alfars_persistence::PersistenceError;
+use alfars_persistence::atomic::lock::ExclusiveFileLock;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use alfars_risk::effective_rank_eigen;
 
@@ -30,6 +33,9 @@ use crate::error::LabError;
 
 const LEDGER_SCHEMA_VERSION: u32 = 1;
 const PERIODS_PER_YEAR: f64 = 252.0;
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const LOCK_MAX_BACKOFF: Duration = Duration::from_millis(50);
 
 const FACTOR_LEDGER_FILE: &str = "factor_ledger.json";
 const STRATEGY_LEDGER_FILE: &str = "strategy_ledger.json";
@@ -40,7 +46,7 @@ const TEST_UNSEAL_LEDGER_FILE: &str = "test_unseal_ledger.json";
 mod serde_f64_or_nan {
     use super::*;
 
-    pub fn serialize<S: Serializer>(val: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(val: &f64, serializer: S) -> Result<S::Ok, S::Error> {
         if val.is_finite() {
             serializer.serialize_f64(*val)
         } else {
@@ -48,7 +54,7 @@ mod serde_f64_or_nan {
         }
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
         let opt = Option::<f64>::deserialize(deserializer)?;
         Ok(opt.unwrap_or(f64::NAN))
     }
@@ -58,7 +64,7 @@ mod serde_f64_or_nan {
 mod serde_vec_f64_or_nan {
     use super::*;
 
-    pub fn serialize<S: Serializer>(vals: &[f64], serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(vals: &[f64], serializer: S) -> Result<S::Ok, S::Error> {
         let mapped: Vec<Option<f64>> = vals
             .iter()
             .map(|&v| if v.is_finite() { Some(v) } else { None })
@@ -66,7 +72,9 @@ mod serde_vec_f64_or_nan {
         mapped.serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<f64>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<f64>, D::Error> {
         let mapped = Vec::<Option<f64>>::deserialize(deserializer)?;
         Ok(mapped.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect())
     }
@@ -381,15 +389,16 @@ fn sanitize_asset_class(raw: &str) -> Result<String, LabError> {
 }
 
 fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, LabError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let bytes = fs::read(path).map_err(|e| {
-        LabError::Internal(format!(
-            "trial ledger read failed ({}): {e}",
-            path.display()
-        ))
-    })?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(LabError::Internal(format!(
+                "trial ledger read failed ({}): {e}",
+                path.display()
+            )));
+        }
+    };
     let parsed = serde_json::from_slice::<T>(&bytes).map_err(|e| {
         LabError::Internal(format!(
             "trial ledger parse failed ({}): {e}",
@@ -397,6 +406,51 @@ fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Opti
         ))
     })?;
     Ok(Some(parsed))
+}
+
+fn acquire_file_lock_with_timeout(
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<ExclusiveFileLock, LabError> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            LabError::Internal(format!(
+                "trial ledger create directory failed ({}): {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut backoff = LOCK_INITIAL_BACKOFF;
+    loop {
+        match ExclusiveFileLock::try_acquire(lock_path) {
+            Ok(lock) => return Ok(lock),
+            Err(PersistenceError::Busy(reason)) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(LabError::Internal(format!(
+                        "trial ledger cross-process lock timed out ({}): {reason}",
+                        lock_path.display()
+                    )));
+                };
+                if remaining.is_zero() {
+                    return Err(LabError::Internal(format!(
+                        "trial ledger cross-process lock timed out ({}): {reason}",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = backoff.saturating_mul(2).min(LOCK_MAX_BACKOFF);
+            }
+            Err(err) => {
+                return Err(LabError::Internal(format!(
+                    "trial ledger cross-process lock failed ({}): {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), LabError> {
@@ -545,6 +599,20 @@ impl TrialLedger {
         Ok(self.config.store_dir.join(safe).join(filename))
     }
 
+    fn acquire_ledger_lock(
+        &self,
+        asset_class: &str,
+        filename: &str,
+    ) -> Result<ExclusiveFileLock, LabError> {
+        let safe = sanitize_asset_class(asset_class)?;
+        let lock_path = self
+            .config
+            .store_dir
+            .join(safe)
+            .join(format!("{filename}.lock"));
+        acquire_file_lock_with_timeout(&lock_path, LOCK_ACQUIRE_TIMEOUT)
+    }
+
     fn enforce_is_val_boundary(&self, eval_end: &str, role: &str) -> Result<(), LabError> {
         if let Some(ref max_date) = self.config.is_val_max_date
             && !max_date.is_empty()
@@ -581,6 +649,7 @@ impl TrialLedger {
             .io_lock
             .lock()
             .map_err(|_| LabError::Internal("trial ledger lock poisoned".into()))?;
+        let _file_lock = self.acquire_ledger_lock(&self.config.asset_class, FACTOR_LEDGER_FILE)?;
         let path = self.ledger_path(&self.config.asset_class, FACTOR_LEDGER_FILE)?;
         let mut file_data =
             read_json_if_exists::<FactorLedgerFile>(&path)?.unwrap_or_else(|| FactorLedgerFile {
@@ -690,6 +759,8 @@ impl TrialLedger {
             .io_lock
             .lock()
             .map_err(|_| LabError::Internal("trial ledger lock poisoned".into()))?;
+        let _file_lock =
+            self.acquire_ledger_lock(&self.config.asset_class, STRATEGY_LEDGER_FILE)?;
         let path = self.ledger_path(&self.config.asset_class, STRATEGY_LEDGER_FILE)?;
         let mut file_data =
             read_json_if_exists::<StrategyLedgerFile>(&path)?.unwrap_or_else(|| {
@@ -898,6 +969,8 @@ impl TrialLedger {
             .io_lock
             .lock()
             .map_err(|_| LabError::Internal("trial ledger lock poisoned".into()))?;
+        let _file_lock =
+            self.acquire_ledger_lock(&self.config.asset_class, TEST_UNSEAL_LEDGER_FILE)?;
         let path = self.ledger_path(&self.config.asset_class, TEST_UNSEAL_LEDGER_FILE)?;
         let mut file_data =
             read_json_if_exists::<TestUnsealLedgerFile>(&path)?.unwrap_or_else(|| {
@@ -941,5 +1014,176 @@ impl TrialLedger {
             n_test_unseals,
             entries: file_data.records,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn multi_instance_concurrent_rmw_loses_zero_factor_strategy_or_unseal_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("trial_store");
+        let n_threads = 8usize;
+        let per_thread_factors = 6usize;
+        let per_thread_strategies = 4usize;
+        let per_thread_unseals = 3usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let store_dir = store_dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Each thread constructs its own distinct `TrialLedger` handle targeting
+                // the same `store_dir`, exercising cross-instance `ExclusiveFileLock` RMW.
+                let ledger = TrialLedger::new(TrialLedgerConfig {
+                    store_dir,
+                    mode: TrialLedgerMode::Record,
+                    asset_class: "cn_ashare".to_string(),
+                    is_val_max_date: Some("2024-12-31".to_string()),
+                })
+                .unwrap();
+                barrier.wait();
+
+                let mut factor_appends = 0usize;
+                for idx in 0..per_thread_factors {
+                    let rec = FactorTrialRecord {
+                        dataset_fingerprint: "ds_fp_v1".to_string(),
+                        eval_window: ("2024-01-02".to_string(), "2024-06-28".to_string()),
+                        label_spec: "fwd_ret_1d".to_string(),
+                        canonical_expr_ast_hash: format!("ast_t{tid}_i{idx}"),
+                        factor_name: format!("fac_t{tid}_i{idx}"),
+                        mean_ic: 0.03 + 0.001 * (idx as f64),
+                        hac_t: 2.5,
+                        p_value: 0.01 * ((idx + 1) as f64),
+                        recorded_at: "2024-07-01T00:00:00Z".to_string(),
+                    };
+                    if ledger.record_factor_trial(rec.clone()).unwrap() {
+                        factor_appends += 1;
+                    }
+                    // Duplicate retry must be deduplicated cleanly.
+                    assert!(!ledger.record_factor_trial(rec).unwrap());
+                }
+
+                let mut strat_appends = 0usize;
+                for idx in 0..per_thread_strategies {
+                    let s = StrategyTrialRecord {
+                        dataset_fingerprint: "ds_fp_v1".to_string(),
+                        eval_window: ("2024-07-01".to_string(), "2024-12-31".to_string()),
+                        pipeline_fingerprint: format!("pipe_t{tid}_i{idx}"),
+                        exec_fingerprint: "exec_v1".to_string(),
+                        strategy_name: format!("strat_t{tid}_i{idx}"),
+                        sharpe_ann: 1.2 + 0.05 * (tid as f64) + 0.01 * (idx as f64),
+                        skewness: 0.0,
+                        excess_kurtosis: 0.0,
+                        n_obs: 60,
+                        daily_dates: vec![
+                            "2024-07-01".to_string(),
+                            "2024-07-02".to_string(),
+                            "2024-07-03".to_string(),
+                            "2024-07-04".to_string(),
+                        ],
+                        daily_returns: vec![
+                            0.01 * ((tid + 1) as f64),
+                            -0.005 * ((idx + 1) as f64),
+                            0.008,
+                            0.002 * ((tid + idx + 1) as f64),
+                        ],
+                        recorded_at: "2025-01-02T00:00:00Z".to_string(),
+                    };
+                    if ledger.record_strategy_trial(s).unwrap() {
+                        strat_appends += 1;
+                    }
+                }
+
+                let mut unseal_appends = 0usize;
+                for idx in 0..per_thread_unseals {
+                    let u = TestUnsealRecord {
+                        strategy_fingerprint: format!("strat_t{tid}_i{idx}"),
+                        eval_window: ("2025-01-02".to_string(), "2025-06-30".to_string()),
+                        pre_registered_gate_meta: "gate_v1".to_string(),
+                        recorded_at: "2025-07-01T00:00:00Z".to_string(),
+                    };
+                    if ledger.record_test_unseal(u).unwrap() {
+                        unseal_appends += 1;
+                    }
+                }
+                (factor_appends, strat_appends, unseal_appends)
+            }));
+        }
+
+        let mut total_factors = 0usize;
+        let mut total_strats = 0usize;
+        let mut total_unseals = 0usize;
+        for h in handles {
+            let (f, s, u) = h.join().unwrap();
+            total_factors += f;
+            total_strats += s;
+            total_unseals += u;
+        }
+        assert_eq!(total_factors, n_threads * per_thread_factors);
+        assert_eq!(total_strats, n_threads * per_thread_strategies);
+        assert_eq!(total_unseals, n_threads * per_thread_unseals);
+
+        let reader = TrialLedger::new(TrialLedgerConfig {
+            store_dir,
+            mode: TrialLedgerMode::Readonly,
+            asset_class: "cn_ashare".to_string(),
+            is_val_max_date: Some("2024-12-31".to_string()),
+        })
+        .unwrap();
+
+        let factor_summary = reader
+            .query_factor_ledger(&TrialScopeKey {
+                asset_class: "cn_ashare".to_string(),
+                split_role: TrialSplitRole::Train,
+                window_start: String::new(),
+                window_end: String::new(),
+            })
+            .unwrap();
+        assert_eq!(factor_summary.m_cum, n_threads * per_thread_factors);
+        assert_eq!(factor_summary.entries.len(), n_threads * per_thread_factors);
+
+        let strategy_summary = reader
+            .query_strategy_ledger(&TrialScopeKey {
+                asset_class: "cn_ashare".to_string(),
+                split_role: TrialSplitRole::Val,
+                window_start: String::new(),
+                window_end: String::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            strategy_summary.n_strategies,
+            n_threads * per_thread_strategies
+        );
+
+        let unseal_summary = reader.query_test_unseals("cn_ashare").unwrap();
+        assert_eq!(
+            unseal_summary.n_test_unseals,
+            n_threads * per_thread_unseals
+        );
+    }
+
+    #[test]
+    fn contended_cross_process_lock_fails_closed_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("cn_ashare").join("factor_ledger.json.lock");
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let held = ExclusiveFileLock::try_acquire(&lock_path).unwrap();
+
+        let err = acquire_file_lock_with_timeout(&lock_path, Duration::from_millis(40))
+            .err()
+            .expect("contended lock must fail closed");
+        assert!(
+            format!("{err:?}").contains("timed out"),
+            "expected lock timeout error, got: {err:?}"
+        );
+
+        drop(held);
+        let reacquired = acquire_file_lock_with_timeout(&lock_path, Duration::from_millis(200));
+        assert!(reacquired.is_ok(), "lock must succeed once released");
     }
 }

@@ -13,6 +13,8 @@
 //! - Round-trip import fails closed on `bundle_id`, shape, or permutation mismatch.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -21,9 +23,21 @@ use serde::{Deserialize, Serialize};
 use crate::Sha256Hasher;
 use crate::error::LabError;
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes};
+#[cfg(unix)]
+use alfars_persistence::fs::unix::UnixDirectoryChain;
+#[cfg(windows)]
+use alfars_persistence::fs::windows::WindowsStableDirectory;
 
 const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
 const BUNDLE_ID_DOMAIN: &[u8] = b"alfars.desensitized-bundle.v1\0";
+const PRIVATE_KEY_READ_POLICY: CredentialReadPolicy = CredentialReadPolicy {
+    max_bytes: 64 * 1024 * 1024,
+    allowed_unix_modes: &[0o400, 0o600],
+    require_same_owner: true,
+    reject_nul_bytes: true,
+};
 
 /// Causal cross-sectional feature transform applied per `(t, f)` during desensitized export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -156,7 +170,7 @@ impl SplitMix64 {
 // Path containment safety guard
 // ---------------------------------------------------------------------------
 
-fn normalize_path_best_effort(path: &Path) -> Result<PathBuf, LabError> {
+fn lexical_absolute(path: &Path) -> Result<PathBuf, LabError> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -165,7 +179,6 @@ fn normalize_path_best_effort(path: &Path) -> Result<PathBuf, LabError> {
             .join(path)
     };
 
-    // Lexical normalization first.
     let mut lex = PathBuf::new();
     for comp in abs.components() {
         match comp {
@@ -178,6 +191,11 @@ fn normalize_path_best_effort(path: &Path) -> Result<PathBuf, LabError> {
             Component::Normal(s) => lex.push(s),
         }
     }
+    Ok(lex)
+}
+
+fn normalize_path_best_effort(path: &Path) -> Result<PathBuf, LabError> {
+    let lex = lexical_absolute(path)?;
 
     // Resolve symlinks on the longest existing ancestor prefix.
     let mut existing = lex.as_path();
@@ -201,6 +219,150 @@ fn normalize_path_best_effort(path: &Path) -> Result<PathBuf, LabError> {
         out.push(part);
     }
     Ok(out)
+}
+
+fn write_bundle_file_atomic(path: &Path, bytes: &[u8], label: &str) -> Result<(), LabError> {
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent: true,
+    };
+    write_bytes_atomic(path, bytes, &options).map_err(|e| {
+        LabError::Internal(format!(
+            "ml_bundle: failed to atomically write {label} {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Anchored bundle directory reader enforcing `O_NOFOLLOW` and anti-TOCTOU file
+/// identity checks on every bundle member read (ADR-020 Stage 1b Defect #8).
+struct AnchoredBundleDir {
+    #[cfg(unix)]
+    chain: UnixDirectoryChain,
+    #[cfg(windows)]
+    guard: WindowsStableDirectory,
+    #[cfg(windows)]
+    root: PathBuf,
+    display_root: PathBuf,
+}
+
+impl AnchoredBundleDir {
+    fn open(bundle_dir: &Path) -> Result<Self, LabError> {
+        #[cfg(unix)]
+        {
+            let abs_dir = lexical_absolute(bundle_dir)?;
+            let chain = UnixDirectoryChain::open(&abs_dir).map_err(|e| {
+                LabError::Internal(format!(
+                    "ml_bundle: failed to anchor bundle_dir {} without following symlinks: {e}",
+                    bundle_dir.display()
+                ))
+            })?;
+            Ok(Self {
+                chain,
+                display_root: bundle_dir.to_path_buf(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let abs_dir =
+                alfars_persistence::fs::windows_lexical_absolute(bundle_dir).map_err(|e| {
+                    LabError::Internal(format!(
+                        "ml_bundle: invalid Windows bundle_dir {}: {e}",
+                        bundle_dir.display()
+                    ))
+                })?;
+            let guard = WindowsStableDirectory::open(&abs_dir).map_err(|e| {
+                LabError::Internal(format!(
+                    "ml_bundle: failed to anchor Windows bundle_dir {}: {e}",
+                    bundle_dir.display()
+                ))
+            })?;
+            Ok(Self {
+                guard,
+                root: abs_dir,
+                display_root: bundle_dir.to_path_buf(),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(LabError::Internal(format!(
+                "ml_bundle: no-follow bundle verification unsupported on this platform ({})",
+                bundle_dir.display()
+            )))
+        }
+    }
+
+    fn read_regular_file(&self, file_name: &str) -> Result<Vec<u8>, LabError> {
+        #[cfg(unix)]
+        {
+            self.chain
+                .read_regular_file_verified_with_hook(&[OsStr::new(file_name)], || {})
+                .map_err(|e| {
+                    LabError::Internal(format!(
+                        "ml_bundle: failed to read {file_name} in {} via O_NOFOLLOW: {e}",
+                        self.display_root.display()
+                    ))
+                })
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Read;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            self.guard.revalidate().map_err(|e| {
+                LabError::Internal(format!(
+                    "ml_bundle: bundle_dir {} revalidation failed: {e}",
+                    self.display_root.display()
+                ))
+            })?;
+            let path = self.root.join(file_name);
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .open(&path)
+                .map_err(|e| {
+                    LabError::Internal(format!(
+                        "ml_bundle: failed to open {file_name} in {}: {e}",
+                        self.display_root.display()
+                    ))
+                })?;
+            let meta = file.metadata().map_err(|e| {
+                LabError::Internal(format!(
+                    "ml_bundle: failed to stat opened {file_name} in {}: {e}",
+                    self.display_root.display()
+                ))
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(LabError::Internal(format!(
+                    "ml_bundle: {file_name} in {} must be a regular file",
+                    self.display_root.display()
+                )));
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(|e| {
+                LabError::Internal(format!(
+                    "ml_bundle: failed to read {file_name} in {}: {e}",
+                    self.display_root.display()
+                ))
+            })?;
+            self.guard.revalidate().map_err(|e| {
+                LabError::Internal(format!(
+                    "ml_bundle: bundle_dir {} changed during read of {file_name}: {e}",
+                    self.display_root.display()
+                ))
+            })?;
+            Ok(bytes)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file_name;
+            Err(LabError::Internal(format!(
+                "ml_bundle: no-follow bundle verification unsupported on this platform ({})",
+                self.display_root.display()
+            )))
+        }
+    }
 }
 
 fn ensure_key_outside_bundle_dir(bundle_dir: &Path, key_path: &Path) -> Result<(), LabError> {
@@ -711,32 +873,26 @@ pub fn export_desensitized_bundle(
         &mask_npy,
     );
 
-    // 8. Persist `.npy` payloads and zero-PII `manifest.json` in `bundle_dir`.
-    fs::create_dir_all(req.bundle_dir).map_err(|e| {
-        LabError::Internal(format!(
-            "ml_bundle: failed to create bundle_dir {}: {e}",
-            req.bundle_dir.display()
-        ))
-    })?;
-
+    // 8. Atomically persist `.npy` payloads and zero-PII `manifest.json` in `bundle_dir`
+    //    via L1 `write_bytes_atomic` (`manifest.json` published last as commit barrier).
     let mut files = Vec::new();
     let mut sha256_map = BTreeMap::new();
 
-    fs::write(req.bundle_dir.join("features.npy"), &features_npy)
-        .map_err(|e| LabError::Internal(format!("ml_bundle: failed to write features.npy: {e}")))?;
+    write_bundle_file_atomic(
+        &req.bundle_dir.join("features.npy"),
+        &features_npy,
+        "features.npy",
+    )?;
     files.push("features.npy".to_string());
     sha256_map.insert("features.npy".to_string(), sha256_hex(&features_npy));
 
     if let Some(ref l_bytes) = labels_npy {
-        fs::write(req.bundle_dir.join("labels.npy"), l_bytes).map_err(|e| {
-            LabError::Internal(format!("ml_bundle: failed to write labels.npy: {e}"))
-        })?;
+        write_bundle_file_atomic(&req.bundle_dir.join("labels.npy"), l_bytes, "labels.npy")?;
         files.push("labels.npy".to_string());
         sha256_map.insert("labels.npy".to_string(), sha256_hex(l_bytes));
     }
 
-    fs::write(req.bundle_dir.join("mask.npy"), &mask_npy)
-        .map_err(|e| LabError::Internal(format!("ml_bundle: failed to write mask.npy: {e}")))?;
+    write_bundle_file_atomic(&req.bundle_dir.join("mask.npy"), &mask_npy, "mask.npy")?;
     files.push("mask.npy".to_string());
     sha256_map.insert("mask.npy".to_string(), sha256_hex(&mask_npy));
 
@@ -752,21 +908,13 @@ pub fn export_desensitized_bundle(
         LabError::Internal(format!("ml_bundle: manifest serialization failed: {e}"))
     })?;
     let manifest_sha256 = sha256_hex(&manifest_bytes);
-    fs::write(req.bundle_dir.join("manifest.json"), &manifest_bytes).map_err(|e| {
-        LabError::Internal(format!("ml_bundle: failed to write manifest.json: {e}"))
-    })?;
+    write_bundle_file_atomic(
+        &req.bundle_dir.join("manifest.json"),
+        &manifest_bytes,
+        "manifest.json",
+    )?;
 
-    // 9. Persist `private_key.json` separately at `key_path`.
-    if let Some(parent) = req.key_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            LabError::Internal(format!(
-                "ml_bundle: failed to create key_path parent {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
+    // 9. Atomically persist `private_key.json` separately at `key_path` with owner-only `0o600`.
     let priv_key = BundlePrivateKey {
         bundle_id: bundle_id.clone(),
         cutoff: req.cutoff.to_string(),
@@ -780,12 +928,7 @@ pub fn export_desensitized_bundle(
     let key_bytes = serde_json::to_vec_pretty(&priv_key).map_err(|e| {
         LabError::Internal(format!("ml_bundle: private key serialization failed: {e}"))
     })?;
-    fs::write(req.key_path, &key_bytes).map_err(|e| {
-        LabError::Internal(format!(
-            "ml_bundle: failed to write private key {}: {e}",
-            req.key_path.display()
-        ))
-    })?;
+    write_bundle_file_atomic(req.key_path, &key_bytes, "private key")?;
 
     Ok(DesensitizedExportResult {
         bundle_id,
@@ -833,13 +976,13 @@ pub fn import_desensitized_predictions(
     expected_bundle_id: &str,
     key_path: &Path,
 ) -> Result<DesensitizedImportResult, LabError> {
-    let key_bytes = fs::read(key_path).map_err(|e| {
+    let key_secret = read_secret_bytes(key_path, &PRIVATE_KEY_READ_POLICY).map_err(|e| {
         LabError::Internal(format!(
             "ml_bundle: failed to read private key {}: {e}",
             key_path.display()
         ))
     })?;
-    let key: BundlePrivateKey = serde_json::from_slice(&key_bytes).map_err(|e| {
+    let key: BundlePrivateKey = serde_json::from_slice(key_secret.as_slice()).map_err(|e| {
         LabError::Internal(format!(
             "ml_bundle: invalid private key JSON {}: {e}",
             key_path.display()
@@ -918,29 +1061,12 @@ pub fn verify_desensitized_bundle_dir(
     bundle_dir: &Path,
     expected_bundle_id: Option<&str>,
 ) -> Result<VerifiedBundleFiles, LabError> {
-    let manifest_path = bundle_dir.join("manifest.json");
-    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|e| {
-        LabError::Internal(format!(
-            "ml_bundle: failed to stat manifest.json {}: {e}",
-            manifest_path.display()
-        ))
-    })?;
-    if !manifest_meta.file_type().is_file() {
-        return Err(LabError::Internal(format!(
-            "ml_bundle: manifest.json {} must be a regular file",
-            manifest_path.display()
-        )));
-    }
-    let manifest_bytes = fs::read(&manifest_path).map_err(|e| {
-        LabError::Internal(format!(
-            "ml_bundle: failed to read manifest.json {}: {e}",
-            manifest_path.display()
-        ))
-    })?;
+    let anchored = AnchoredBundleDir::open(bundle_dir)?;
+    let manifest_bytes = anchored.read_regular_file("manifest.json")?;
     let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
         LabError::Internal(format!(
             "ml_bundle: invalid manifest.json {}: {e}",
-            manifest_path.display()
+            bundle_dir.join("manifest.json").display()
         ))
     })?;
 
@@ -1003,25 +1129,7 @@ pub fn verify_desensitized_bundle_dir(
                 "ml_bundle: manifest missing sha256 entry for {fname:?}"
             ))
         })?;
-        let file_path = bundle_dir.join(fname);
-        let file_meta = fs::symlink_metadata(&file_path).map_err(|e| {
-            LabError::Internal(format!(
-                "ml_bundle: failed to stat manifest file {}: {e}",
-                file_path.display()
-            ))
-        })?;
-        if !file_meta.file_type().is_file() {
-            return Err(LabError::Internal(format!(
-                "ml_bundle: manifest file {} must be a regular file",
-                file_path.display()
-            )));
-        }
-        let bytes = fs::read(&file_path).map_err(|e| {
-            LabError::Internal(format!(
-                "ml_bundle: failed to read manifest file {}: {e}",
-                file_path.display()
-            ))
-        })?;
+        let bytes = anchored.read_regular_file(fname)?;
         let actual_sha = sha256_hex(&bytes);
         if &actual_sha != expected_sha {
             return Err(LabError::Internal(format!(
@@ -1419,5 +1527,102 @@ mod tests {
                 assert_eq!(a, b);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_key_has_0o600_and_bundle_and_key_reject_symlinks_and_world_readable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_dir = tmp.path().join("bundle");
+        let key_path = tmp.path().join("secrets").join("private_key.json");
+
+        let dates = vec!["2024-04-01".to_string(), "2024-04-02".to_string()];
+        let codes = vec!["000001.SZ".to_string(), "600519.SH".to_string()];
+        let feature_names = vec!["f0".to_string()];
+        let features = vec![1.0, 2.0, 3.0, 4.0];
+        let labels = vec![0.1, 0.2, 0.3, 0.4];
+
+        let req = DesensitizedExportRequest {
+            features: &features,
+            labels: Some(&labels),
+            mask: None,
+            dates: &dates,
+            codes: &codes,
+            feature_names: &feature_names,
+            cutoff: "2024-04-02",
+            purge_gap: 1,
+            transform: BundleTransform::CsRank,
+            seed: 55,
+            bundle_dir: &bundle_dir,
+            key_path: &key_path,
+        };
+        let res = export_desensitized_bundle(&req).unwrap();
+
+        // 1. private_key.json must be strictly owner-only 0o600.
+        let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600, "private_key.json must have mode 0o600");
+
+        // 2. Hard-linked features.npy inside bundle_dir must be rejected fail-closed.
+        let hardlink_alias = tmp.path().join("feat_hardlink.npy");
+        fs::hard_link(bundle_dir.join("features.npy"), &hardlink_alias).unwrap();
+        let err = verify_desensitized_bundle_dir(&bundle_dir, Some(&res.bundle_id)).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("hard-link"),
+            "expected hard-link rejection, got: {err:?}"
+        );
+        fs::remove_file(&hardlink_alias).unwrap();
+        assert!(verify_desensitized_bundle_dir(&bundle_dir, Some(&res.bundle_id)).is_ok());
+
+        // 3. Symlink bundle_dir must be rejected via O_NOFOLLOW directory chain.
+        let bundle_link = tmp.path().join("bundle_symlink");
+        symlink(&bundle_dir, &bundle_link).unwrap();
+        assert!(
+            verify_desensitized_bundle_dir(&bundle_link, Some(&res.bundle_id)).is_err(),
+            "symlink bundle_dir must fail closed"
+        );
+
+        // 4. Symlink member inside bundle_dir (features.npy -> external target) must be rejected.
+        let ext_feat = tmp.path().join("external_features.npy");
+        fs::copy(bundle_dir.join("features.npy"), &ext_feat).unwrap();
+        fs::remove_file(bundle_dir.join("features.npy")).unwrap();
+        symlink(&ext_feat, bundle_dir.join("features.npy")).unwrap();
+        let err = verify_desensitized_bundle_dir(&bundle_dir, Some(&res.bundle_id)).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("symlink"),
+            "expected symlink rejection for features.npy, got: {err:?}"
+        );
+        fs::remove_file(bundle_dir.join("features.npy")).unwrap();
+        fs::copy(&ext_feat, bundle_dir.join("features.npy")).unwrap();
+
+        // 5. Symlink manifest.json must be rejected.
+        let ext_manifest = tmp.path().join("external_manifest.json");
+        fs::copy(bundle_dir.join("manifest.json"), &ext_manifest).unwrap();
+        fs::remove_file(bundle_dir.join("manifest.json")).unwrap();
+        symlink(&ext_manifest, bundle_dir.join("manifest.json")).unwrap();
+        assert!(
+            verify_desensitized_bundle_dir(&bundle_dir, Some(&res.bundle_id)).is_err(),
+            "symlink manifest.json must fail closed"
+        );
+
+        // 6. Symlink private_key.json must be rejected on import.
+        let key_link = tmp.path().join("key_symlink.json");
+        symlink(&key_path, &key_link).unwrap();
+        assert!(
+            import_desensitized_predictions(&[0.0; 4], 2, 2, &res.bundle_id, &key_link).is_err(),
+            "symlink key_path must fail closed"
+        );
+
+        // 7. World-readable (0o644) private_key.json must be rejected by CredentialReadPolicy.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            import_desensitized_predictions(&[0.0; 4], 2, 2, &res.bundle_id, &key_path).is_err(),
+            "0o644 private_key.json must fail closed"
+        );
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            import_desensitized_predictions(&[0.0; 4], 2, 2, &res.bundle_id, &key_path).is_ok()
+        );
     }
 }

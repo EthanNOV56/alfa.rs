@@ -689,7 +689,7 @@ impl StratCatalogInternalExt for AlfarsLab {
         if env.has_onboarding_inputs() {
             return Err(invalid("another bounded preparation is active on this Lab"));
         }
-        eprintln!(
+        tracing::info!(
             "Catalog selection: {} definitions, {} distinct expressions; genuine Data preparation",
             summary.pool.len(),
             work.len()
@@ -806,7 +806,7 @@ impl StratCatalogInternalExt for AlfarsLab {
         let mut consume = |ordinal: usize, factor: FactorValueRecord| -> Result<(), LabError> {
             let (_, pool_index, _) = &work[ordinal];
             let row = &summary.pool[*pool_index];
-            eprintln!(
+            tracing::debug!(
                 "Catalog feature {}/{}: {}",
                 ordinal + 1,
                 work.len(),
@@ -970,7 +970,7 @@ impl StratCatalogInternalExt for AlfarsLab {
                 }
                 summary.selected.push(row.clone());
             }
-            eprintln!(
+            tracing::debug!(
                 "Catalog correlation {}/{}: {} retained",
                 ordinal + 1,
                 correlation_candidates,

@@ -159,7 +159,7 @@ pub struct DiagReport {
     pub strict: Option<alfars_diag::legacy::factor_evidence::StrictFactorTestReport>,
 }
 
-fn checkpoint_key(id: &TaskId) -> Checkpoint {
+pub(crate) fn checkpoint_key(id: &TaskId) -> Checkpoint {
     Checkpoint::new(format!("lab.graph.{}", id.as_str()))
 }
 

@@ -151,7 +151,10 @@ impl BenchmarkAllocation {
 }
 
 impl ResearchAllocation {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Legacy LightGBM memory planner binds coverage, window, and model geometry explicitly"
+    )]
     pub(crate) fn new(
         coverage: &DailyFactorCoverage,
         fit_start: usize,
