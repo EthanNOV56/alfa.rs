@@ -20,7 +20,7 @@ use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
 use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec_bounded};
 use alfars_core::ids::{Sha256Hex, StorageHandle};
 use alfars_core::time::{Date, DateRange, FrozenClock, Timestamp, TradingDate};
-use alfars_data::legacy::research::MiningDataSnapshotId;
+use alfars_data::storage::sources::tushare::mining_snapshot::MiningDataSnapshotId;
 use alfars_distributed::coordination_audit::{
     RESEARCH_COORDINATION_AUDIT_SCHEMA, ResearchCoordinationAudit, ResearchCoordinationAuditKind,
     replay_research_coordination,
@@ -31,9 +31,7 @@ use alfars_distributed::{
     ResearchWorkerOperatingSystem, ResearchWorkerState, open_distributed_coordinator_from_toml,
     run_research_coordinator_until,
 };
-use alfars_lab::legacy::factor_warehouse::FactorResearchProfile;
-use alfars_lab::legacy::task_graph::records::{ChronologicalFold, FactorDateRange};
-use alfars_lab::{AlfarsLab, LabError};
+use alfars_lab::{AlfarsLab, ChronologicalFold, FactorDateRange, FactorResearchProfile, LabError};
 use alfars_mine::{MineRunRequest, MineRunSourceDecl};
 use alfars_persistence::PersistenceStore;
 use alfars_warehouse::FalseDiscoveryRateMethod;

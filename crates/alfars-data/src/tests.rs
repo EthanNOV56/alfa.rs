@@ -307,7 +307,7 @@ fn expr_reference_clickhouse_longer_presence() {
 #[test]
 #[ignore = "explicit one-shot trend13 support-only preflight"]
 fn expr_reference_trend13_support_preflight() {
-    use super::legacy::research::universe::{UniverseError, UniverseLake};
+    use super::storage::sources::tushare::universe::{UniverseError, UniverseLake};
     use alfars_core::time::{ResearchCtx, ResearchCutoff};
     use std::collections::BTreeSet;
     use std::io::Write;

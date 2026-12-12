@@ -14,13 +14,9 @@ use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_core::ids::StorageHandle;
 #[cfg(target_os = "linux")]
 use alfars_core::time::{Clock, SystemClock, Timestamp};
-#[cfg(target_os = "linux")]
-use alfars_lab::FactorResearchProfile;
-#[cfg(target_os = "linux")]
-use alfars_lab::legacy::factor_warehouse::{LegacyLabWarehouseExt, load_factor_warehouse_config};
-#[cfg(target_os = "linux")]
-use alfars_lab::legacy::task_graph::LegacyLabDataExt;
 use alfars_lab::{AlfarsLab, LabError};
+#[cfg(target_os = "linux")]
+use alfars_lab::{FactorResearchProfile, load_factor_warehouse_config};
 
 #[cfg(target_os = "linux")]
 use crate::config::DistributedResearchLaunchConfig;
@@ -62,7 +58,7 @@ fn from_distributed_config(
     let mut lab = AlfarsLab::new(clock, persistence, audit);
     lab.bind_data_pool(alfars_data::DataPool::new(version));
     lab.bind_profile(&profile_name, None);
-    lab.bind_tushare_data_env(data_env);
+    lab.bind_data_env(data_env);
     let warehouse = alfars_warehouse::FactorWarehouseStore::open(&factor_warehouse)
         .map_err(|error| LabError::Internal(format!("factor warehouse open: {error}")))?;
     warehouse

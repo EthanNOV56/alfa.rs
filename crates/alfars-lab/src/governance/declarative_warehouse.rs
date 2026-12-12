@@ -1365,3 +1365,267 @@ pub fn run_declarative_test_batch(
         decision_event_ids,
     })
 }
+
+fn value_type_tag(value: alfars_expr::ValueType) -> u16 {
+    match value {
+        alfars_expr::ValueType::Scalar => 1,
+        alfars_expr::ValueType::Vector => 2,
+    }
+}
+
+fn operator_dependency_key(dependency: &alfars_expr::OperatorDep) -> (u16, String, String) {
+    match &dependency.kind {
+        alfars_expr::OperatorDepKind::Field(field) => {
+            (1, field.0.clone(), dependency.reference.clone())
+        }
+        alfars_expr::OperatorDepKind::Operator(operator) => {
+            (2, operator.0.clone(), dependency.reference.clone())
+        }
+    }
+}
+
+fn operator_contract_fingerprint(
+    contract: &alfars_expr::OperatorContract,
+) -> Result<String, String> {
+    use alfars_expr::{
+        AllMissing, EmptyInput, NegativeValue, OperatorDepKind, RankStability, TieRule,
+        ValueDomain, WindowFill, ZeroDivision,
+    };
+
+    use super::research_profile::CanonicalBytes;
+
+    let mut out = CanonicalBytes::domain(b"alfars.operator-contract\0");
+    out.string(&contract.id.0);
+    out.u32(contract.version.0);
+    let mut aliases = contract.aliases.clone();
+    aliases.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    aliases.dedup();
+    out.len(aliases.len())?;
+    for alias in aliases {
+        out.string(&alias);
+    }
+    out.len(contract.input_schema.len())?;
+    for input in &contract.input_schema {
+        out.string(&input.name);
+        out.u16(value_type_tag(input.dtype));
+        out.boolean(input.is_parameter);
+        out.boolean(input.optional);
+    }
+    out.u16(value_type_tag(contract.output_schema.dtype));
+    out.u16(match contract.output_schema.value_domain {
+        ValueDomain::Numeric => 1,
+        ValueDomain::Boolean => 2,
+    });
+    let mut dependencies = contract.dependencies.clone();
+    dependencies.sort_by_key(operator_dependency_key);
+    out.len(dependencies.len())?;
+    for dependency in dependencies {
+        match dependency.kind {
+            OperatorDepKind::Field(field) => {
+                out.u16(1);
+                out.string(&field.0);
+            }
+            OperatorDepKind::Operator(operator) => {
+                out.u16(2);
+                out.string(&operator.0);
+            }
+        }
+        out.string(&dependency.reference);
+    }
+    match contract.boundary.window_fill {
+        WindowFill::NaN => out.u16(1),
+        WindowFill::Partial { min_periods } => {
+            out.u16(2);
+            out.u64(u64::try_from(min_periods).map_err(|_| "min_periods overflow".to_string())?);
+        }
+        WindowFill::Reject => out.u16(3),
+    }
+    out.u16(match contract.boundary.empty_input {
+        EmptyInput::NaN => 1,
+        EmptyInput::Reject => 2,
+    });
+    out.u16(match contract.boundary.all_missing {
+        AllMissing::NaN => 1,
+        AllMissing::Reject => 2,
+        AllMissing::Zero => 3,
+        AllMissing::One => 4,
+    });
+    out.u16(match contract.domain.zero_division {
+        ZeroDivision::NaN => 1,
+        ZeroDivision::Reject => 2,
+    });
+    out.u16(match contract.domain.negative_value {
+        NegativeValue::Allow => 1,
+        NegativeValue::SignSensitive => 2,
+    });
+    out.u16(match contract.rank_semantics.tie_rule {
+        TieRule::Average => 1,
+        TieRule::Competition => 2,
+        TieRule::StableBreak => 3,
+    });
+    out.u16(match contract.rank_semantics.rank_stability {
+        RankStability::Stable => 1,
+        RankStability::Unstable => 2,
+    });
+    Ok(Sha256Hasher::digest_hex(out.as_bytes()))
+}
+
+struct OperatorClosureEntry {
+    operator_id: alfars_expr::OperatorId,
+    operator_version: alfars_expr::OperatorVersion,
+    contract_fingerprint: String,
+    construction_schema_version: u16,
+    construction_fingerprint: String,
+}
+
+fn collect_operator_closure(
+    roots: &[alfars_expr::OperatorId],
+    registry: &alfars_expr::OperatorRegistry,
+) -> Result<Vec<OperatorClosureEntry>, String> {
+    fn visit(
+        id: &alfars_expr::OperatorId,
+        registry: &alfars_expr::OperatorRegistry,
+        visiting: &mut BTreeSet<String>,
+        finished: &mut BTreeMap<String, OperatorClosureEntry>,
+    ) -> Result<(), String> {
+        if finished.contains_key(&id.0) {
+            return Ok(());
+        }
+        if !visiting.insert(id.0.clone()) {
+            return Err(format!("operator dependency cycle at '{}'", id.0));
+        }
+        let contract = registry
+            .get(id)
+            .ok_or_else(|| format!("unknown operator '{}'", id.0))?;
+        let mut dependencies = contract
+            .dependencies
+            .iter()
+            .filter_map(|dependency| match &dependency.kind {
+                alfars_expr::OperatorDepKind::Operator(operator) => Some(operator.clone()),
+                alfars_expr::OperatorDepKind::Field(_) => None,
+            })
+            .collect::<Vec<_>>();
+        dependencies.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        dependencies.dedup_by(|left, right| left.0 == right.0);
+        for dependency in dependencies {
+            visit(&dependency, registry, visiting, finished)?;
+        }
+        visiting.remove(&id.0);
+        let descriptor = registry
+            .descriptor(&id.0)
+            .ok_or_else(|| format!("unknown operator descriptor '{}'", id.0))?;
+        finished.insert(
+            id.0.clone(),
+            OperatorClosureEntry {
+                operator_id: id.clone(),
+                operator_version: contract.version,
+                contract_fingerprint: operator_contract_fingerprint(contract)?,
+                construction_schema_version: descriptor.construction_schema_version(),
+                construction_fingerprint: descriptor.construction_fingerprint().to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    let mut roots = roots.to_vec();
+    roots.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    roots.dedup_by(|left, right| left.0 == right.0);
+    let mut visiting = BTreeSet::new();
+    let mut finished = BTreeMap::new();
+    for root in roots {
+        visit(&root, registry, &mut visiting, &mut finished)?;
+    }
+    Ok(finished.into_values().collect())
+}
+
+/// Derive the canonical format-3 `(FactorDefinitionId, canonical_expression)`
+/// pair directly from clean core `alfars_expr` AST/operator contracts (zero
+/// `alfars_expr::legacy` dependencies).
+pub fn derive_canonical_factor_definition_id(
+    expression: &str,
+    market: &str,
+) -> Result<(String, String), LabError> {
+    use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
+    use alfars_contracts::domain_ids::expr::FactorDefinitionId;
+
+    use super::research_profile::{CanonicalBytes, canonical_text, frequency_tag};
+
+    let err = |detail: String| LabError::DistributedResearch {
+        code: DistributedResearchErrorCode::InvalidResult,
+        detail,
+    };
+    let _ = canonical_text(market, "market").map_err(err)?;
+    let operators = alfars_expr::OperatorRegistry::platform();
+    let checked = alfars_expr::parse_checked_program(expression, &operators).map_err(|error| {
+        err(format!(
+            "recommended factor expression is invalid: {error:?}"
+        ))
+    })?;
+    checked
+        .exact_matches_registry(&operators)
+        .map_err(|error| {
+            err(format!(
+                "recommended factor definition is invalid: {error:?}"
+            ))
+        })?;
+    checked.require_executable(&operators).map_err(|error| {
+        err(format!(
+            "recommended factor definition is invalid: {error:?}"
+        ))
+    })?;
+    let expr = checked.normalized();
+    expr.admit().map_err(|error| {
+        err(format!(
+            "recommended factor definition is invalid: {error:?}"
+        ))
+    })?;
+    let canonical_expression =
+        expr.canonical_for_version("expr-canonical-v2")
+            .map_err(|error| {
+                err(format!(
+                    "recommended factor definition is invalid: {error:?}"
+                ))
+            })?;
+    let closure = collect_operator_closure(&expr.operators(), &operators).map_err(|detail| {
+        err(format!(
+            "recommended factor definition is invalid: {detail}"
+        ))
+    })?;
+    let mut dependency_fields = expr.inputs();
+    for entry in &closure {
+        let operator = operators.get(&entry.operator_id).ok_or_else(|| {
+            err(format!(
+                "recommended factor definition unknown operator '{}'",
+                entry.operator_id.0
+            ))
+        })?;
+        for dependency in &operator.dependencies {
+            if let alfars_expr::OperatorDepKind::Field(field) = &dependency.kind {
+                dependency_fields.push(field.clone());
+            }
+        }
+    }
+    dependency_fields.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    dependency_fields.dedup_by(|left, right| left.0 == right.0);
+
+    let mut identity = CanonicalBytes::domain(b"alfars.factor-definition\0");
+    identity.string(&canonical_expression);
+    identity.string("expr-canonical-v2");
+    identity.string("expr-construction-v1");
+    identity.len(closure.len()).map_err(err)?;
+    for entry in &closure {
+        identity.string(&entry.operator_id.0);
+        identity.u32(entry.operator_version.0);
+        identity.string(&entry.contract_fingerprint);
+        identity.u16(entry.construction_schema_version);
+        identity.string(&entry.construction_fingerprint);
+    }
+    identity.u16(frequency_tag(checked.root_frequency()));
+    identity.u8(0); // cs_pipeline = None
+    identity.len(dependency_fields.len()).map_err(err)?;
+    for field in &dependency_fields {
+        identity.string(&field.0);
+    }
+    let id = FactorDefinitionId::from_digest(identity.as_bytes());
+    Ok((id.as_str().to_string(), canonical_expression))
+}

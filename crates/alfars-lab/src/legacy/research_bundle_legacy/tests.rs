@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::legacy::factor_warehouse::LegacyLabWarehouseExt;
 use crate::legacy::opt_portfolio_legacy::opt_run::tests::{
     complete_real_research_bundle_roots, real_opt_fixture,
 };

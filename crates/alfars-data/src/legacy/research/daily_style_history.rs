@@ -1,9 +1,19 @@
 //! Leased source reuse; each decision still projects its own untouched window.
-use super::*;
-use crate::legacy::research::factor_inputs::DailyFactorInputs;
-use crate::legacy::research::universe::{ResolvedUniverseSelection, UniverseLake};
-use alfars_core::time::TradingDate;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::legacy::research::LegacyResearchEnvExt;
+use crate::legacy::research::factor_inputs::DailyFactorInputs;
+use crate::legacy::research::pit_neutral_snapshots::BenchmarkUniverseSnapshot;
+use crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot;
+use crate::legacy::research::universe::{
+    ResolvedUniverseSelection, UniverseLake, shanghai_trading_date,
+};
+use crate::{AdjustmentAnchor, FieldName, InstrumentId, MissingReason, PanelPriceBasis};
+use alfars_core::time::{Date, DateRange, ResearchCutoff, TradingDate};
 
 pub struct DailyStyleHistory<'a> {
     env: &'a AssembledDataEnv,

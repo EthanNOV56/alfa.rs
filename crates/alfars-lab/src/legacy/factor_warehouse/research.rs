@@ -20,7 +20,6 @@ use alfars_warehouse::{
     HypothesisAttemptId, HypothesisFamilyId, MultipleTestingTrigger, OutOfSampleVerdict,
     PerformanceSnapshotId, PowerStatus, WarehouseBatchId,
 };
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::onboarding;
@@ -198,7 +197,9 @@ impl FactorBatchTaskRequest {
     }
 }
 
-pub use crate::governance::research_profile::FactorResearchProfile;
+pub use crate::governance::research_profile::{
+    FactorResearchProfile, derive_cn_daily_research_scope_id, load_factor_warehouse_config,
+};
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -402,171 +403,8 @@ pub struct FactorBatchReport {
     pub source_batch_digest: String,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SharedConfigFile {
-    version: u32,
-    env: toml::Value,
-    instrument: Option<toml::Value>,
-    data: toml::Value,
-    tushare: Option<toml::Value>,
-    paths: Option<toml::Value>,
-    mine: Option<toml::Value>,
-    factor_warehouse: Option<RawFactorWarehouseConfig>,
-    distributed_research: Option<toml::Value>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFactorWarehouseConfig {
-    format_version: u16,
-    research_namespace: String,
-    root: PathBuf,
-    max_artifact_bytes: u64,
-    max_inline_metadata_bytes: usize,
-    max_batch_metadata_bytes: usize,
-    max_batch_metadata_rows: usize,
-    max_batch_candidates: usize,
-    max_query_rows: usize,
-    orphan_grace_micros: u64,
-    research: RawFactorResearchProfile,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawFactorResearchProfile {
-    family_alias: String,
-    family_description: String,
-    market: String,
-    universe: String,
-    fdr_method: String,
-    fdr_alpha: f64,
-    minimum_effect: f64,
-    desired_power: f64,
-    actor: String,
-    window: [String; 2],
-    folds: Vec<[[String; 2]; 2]>,
-    final_holdout: [String; 2],
-    bins: usize,
-    booksize: f64,
-    capacity_booksize: f64,
-    participation_cap: f64,
-    max_task_allocation_bytes: u64,
-}
-
 fn profile_error(detail: impl Into<String>) -> LabError {
     LabError::Internal(format!("factor warehouse config: {}", detail.into()))
-}
-
-fn parse_profile_date(value: &str) -> Result<alfars_core::time::Date, LabError> {
-    let parsed = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map_err(|error| profile_error(format!("invalid date {value:?}: {error}")))?;
-    alfars_core::time::Date::from_civil(
-        chrono::Datelike::year(&parsed),
-        chrono::Datelike::month(&parsed) as u8,
-        chrono::Datelike::day(&parsed) as u8,
-    )
-    .ok_or_else(|| profile_error(format!("invalid date {value:?}")))
-}
-
-fn parse_profile_range(values: &[String; 2]) -> Result<DateRange, LabError> {
-    DateRange::new(
-        parse_profile_date(&values[0])?,
-        parse_profile_date(&values[1])?,
-    )
-    .ok_or_else(|| profile_error("date range start must not follow end"))
-}
-
-pub fn load_factor_warehouse_config(
-    path: &Path,
-) -> Result<
-    Option<(
-        alfars_warehouse::FactorWarehouseConfig,
-        FactorResearchProfile,
-    )>,
-    LabError,
-> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| profile_error(format!("read failed: {error}")))?;
-    let shared: SharedConfigFile = toml::from_str(&text)
-        .map_err(|error| profile_error(format!("TOML parse failed: {error}")))?;
-    let _ = (
-        shared.env,
-        shared.instrument,
-        shared.data,
-        shared.tushare,
-        shared.paths,
-        shared.mine,
-        shared.distributed_research,
-    );
-    if shared.version != 1 {
-        return Err(profile_error("shared config version must be 1"));
-    }
-    let Some(raw) = shared.factor_warehouse else {
-        return Ok(None);
-    };
-    let config = alfars_warehouse::FactorWarehouseConfig {
-        format_version: raw.format_version,
-        research_namespace: raw.research_namespace,
-        root: raw.root,
-        max_artifact_bytes: raw.max_artifact_bytes,
-        max_inline_metadata_bytes: raw.max_inline_metadata_bytes,
-        max_batch_metadata_bytes: raw.max_batch_metadata_bytes,
-        max_batch_metadata_rows: raw.max_batch_metadata_rows,
-        max_batch_candidates: raw.max_batch_candidates,
-        max_query_rows: raw.max_query_rows,
-        orphan_grace_micros: raw.orphan_grace_micros,
-    };
-    config
-        .validate()
-        .map_err(|error| profile_error(format!("store declaration invalid: {error}")))?;
-    let fdr_method = match raw.research.fdr_method.as_str() {
-        "bh" => FalseDiscoveryRateMethod::BenjaminiHochberg,
-        "by" => FalseDiscoveryRateMethod::BenjaminiYekutieli,
-        _ => return Err(profile_error("fdr_method must be bh|by")),
-    };
-    let folds = raw
-        .research
-        .folds
-        .iter()
-        .map(|fold| {
-            let train = parse_profile_range(&fold[0])?;
-            let validation = parse_profile_range(&fold[1])?;
-            Ok(ChronologicalFold {
-                train: records::FactorDateRange {
-                    start: alfars_core::time::TradingDate::from(train.start()),
-                    end: alfars_core::time::TradingDate::from(train.end()),
-                },
-                validation: records::FactorDateRange {
-                    start: alfars_core::time::TradingDate::from(validation.start()),
-                    end: alfars_core::time::TradingDate::from(validation.end()),
-                },
-            })
-        })
-        .collect::<Result<Vec<_>, LabError>>()?;
-    let mut profile = FactorResearchProfile {
-        family_alias: raw.research.family_alias,
-        family_description: raw.research.family_description,
-        market: raw.research.market,
-        universe: raw.research.universe,
-        fdr_method,
-        fdr_alpha: raw.research.fdr_alpha,
-        minimum_effect: raw.research.minimum_effect,
-        desired_power: raw.research.desired_power,
-        actor: raw.research.actor,
-        window: parse_profile_range(&raw.research.window)?,
-        folds,
-        final_holdout: parse_profile_range(&raw.research.final_holdout)?,
-        bins: raw.research.bins,
-        booksize: raw.research.booksize,
-        capacity_booksize: raw.research.capacity_booksize,
-        participation_cap: raw.research.participation_cap,
-        max_task_allocation_bytes: raw.research.max_task_allocation_bytes,
-        deterministic_fingerprint: String::new(),
-    };
-    profile.deterministic_fingerprint = profile.computed_fingerprint()?;
-    profile.validate()?;
-    Ok(Some((config, profile)))
 }
 
 pub fn checkpoint_factor_batch_tasks(
@@ -1836,37 +1674,6 @@ impl FactorResearchInternalExt for AlfarsLab {
             audit_ids: Vec::new(),
         })
     }
-}
-
-/// Derive the canonical CN 1d `FactorResearchScopeId` for a resolved PIT universe
-/// selection and market name (relocated from `alfars-distributed` under ADR-021 Stage 1a).
-pub fn derive_cn_daily_research_scope_id(
-    selection: &alfars_data::legacy::research::universe::ResolvedUniverseSelection,
-    market: &str,
-) -> Result<alfars_contracts::domain_ids::expr::FactorResearchScopeId, LabError> {
-    let stable_universe =
-        alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_named_pit(selection)
-            .map_err(|error| LabError::DistributedResearch {
-                code: alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode::ScopeMismatch,
-                detail: format!("stable universe projection failed: {error:?}"),
-            })?;
-    let market_params = alfars_expr::legacy::registry::MarketParamsDecl {
-        markets: vec![alfars_expr::legacy::registry::MarketParams {
-            market: market.to_string(),
-            params: Vec::new(),
-            version: "cn-equity-daily".into(),
-        }],
-    };
-    alfars_expr::legacy::factor_warehouse::derive_research_scope_id(
-        &market_params,
-        &stable_universe,
-        alfars_core::time::Frequency::D1,
-    )
-    .map_err(|error| LabError::DistributedResearch {
-        code:
-            alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode::ScopeMismatch,
-        detail: format!("research scope derivation failed: {error:?}"),
-    })
 }
 
 /// Build a governed `FactorCandidateSpec` with canonical distributed-mining

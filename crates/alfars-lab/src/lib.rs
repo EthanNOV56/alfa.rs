@@ -56,10 +56,14 @@ pub use governance::declarative_warehouse::{
     DeclarativePowerStatus, DeclarativeReservation, DeclarativeWarehouseConfig,
     DeclarativeWarehouseSummary, DistributionSummaryPayload, FactorRole, IcDecayHorizonStats,
     NearestPeerEntry, PersistedCorrMatrixView, QuantileBucketStats, QuantileProfilePayload,
-    YearlyIcStats, run_declarative_revise_policy, run_declarative_test_batch,
+    YearlyIcStats, derive_canonical_factor_definition_id, run_declarative_revise_policy,
+    run_declarative_test_batch,
 };
 pub use governance::factor_board::{FactorBoardConfig, FactorBoardServer};
-pub use governance::research_profile::{ChronologicalFold, FactorDateRange, FactorResearchProfile};
+pub use governance::research_profile::{
+    ChronologicalFold, FactorDateRange, FactorResearchProfile, derive_cn_daily_research_scope_id,
+    load_factor_warehouse_config,
+};
 pub use governance::trial_ledger::{
     FactorBatchTrialOutcome, FactorLedgerEntryWithFdr, FactorLedgerSummary, FactorTrialRecord,
     StrategyBatchTrialInput, StrategyLedgerEntryWithDsr, StrategyLedgerSummary,

@@ -915,8 +915,10 @@ pub struct AssembledDataEnv {
     pub tushare_roots: BTreeMap<String, String>,
     /// Product family (`Stock` | `Fund`) declared for each registered Tushare source.
     pub tushare_products: BTreeMap<String, TushareProduct>,
-    security_code_histories:
-        BTreeMap<String, Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>>,
+    security_code_histories: BTreeMap<
+        String,
+        Arc<crate::storage::sources::tushare::security_code_history::SecurityCodeHistory>,
+    >,
     code_change_catalogs: BTreeMap<String, Arc<super::sources::tushare::CodeChangeCatalog>>,
     pub datasets: Vec<(String, DatasetHandle)>,
     /// Dataset registry key -> its declared physical source key. Auxiliary
@@ -1071,7 +1073,8 @@ impl AssembledDataEnv {
     pub fn security_code_history(
         &self,
         source: &str,
-    ) -> Option<&Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>> {
+    ) -> Option<&Arc<crate::storage::sources::tushare::security_code_history::SecurityCodeHistory>>
+    {
         self.security_code_histories.get(source)
     }
 
@@ -1087,7 +1090,9 @@ impl AssembledDataEnv {
         source: &str,
         inclusive_as_of: Option<alfars_core::time::Timestamp>,
     ) -> Result<
-        Option<crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot>,
+        Option<
+            crate::storage::sources::tushare::security_code_history::SecurityCodeHistorySnapshot,
+        >,
         DataError,
     > {
         self.security_code_history(source)
@@ -1114,7 +1119,7 @@ impl AssembledDataEnv {
         simultaneous_snapshots: usize,
         cap: u64,
     ) -> Result<u64, DataError> {
-        use crate::legacy::research::security_code_history::{
+        use crate::storage::sources::tushare::security_code_history::{
             SNAPSHOT_DECODE_BYTES, SNAPSHOT_OWNER_MAX_BYTES,
         };
         if self.security_code_history(source).is_none() {
@@ -1596,12 +1601,12 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
             (None, None) => {}
             (Some(path), Some(digest)) if source.kind == SourceKind::Tushare => {
                 let owner =
-                    crate::legacy::research::security_code_history::load_security_code_history(
+                    crate::storage::sources::tushare::security_code_history::load_security_code_history(
                         Path::new(path),
                         digest,
                         &source.name,
                         second,
-                        crate::legacy::research::security_code_history::ACQUISITION_MAX_BYTES,
+                        crate::storage::sources::tushare::security_code_history::ACQUISITION_MAX_BYTES,
                     )?;
                 if security_code_histories
                     .insert(source.name.clone(), owner)

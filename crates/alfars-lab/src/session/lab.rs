@@ -19,6 +19,7 @@ use alfars_data::panel::dataspec::{
 use alfars_persistence::{
     PersistenceStore, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
 };
+use alfars_warehouse::FactorWarehouseStore;
 use alfars_warehouse::declarative::DeclarativeFactorWarehouse;
 
 use super::runtime::{TelemetryEvent, TelemetryKind};
@@ -37,6 +38,7 @@ use crate::data::dataspec::{
     naive_date_to_core_date,
 };
 use crate::error::{LabError, ResearchBundleError};
+use crate::governance::research_profile::FactorResearchProfile;
 use crate::governance::trial_ledger::TrialLedger;
 
 /// Metadata retained for direct in-memory `AlfarsLab` instances.
@@ -101,6 +103,8 @@ pub struct AlfarsLab {
     pub(super) field_universes: BTreeMap<String, DynamicUniverseDef>,
     pub(super) trial_ledger: Option<TrialLedger>,
     pub(super) declarative_factor_warehouse: Option<DeclarativeFactorWarehouse>,
+    pub(super) factor_warehouse_store: Option<FactorWarehouseStore>,
+    pub(super) factor_research_profile: Option<FactorResearchProfile>,
     pub(super) static_calendar_days: Option<Arc<[i32]>>,
     pub(super) in_memory_state: Option<InMemoryLabState>,
     pub(super) data_spec_origin: Option<DataSpecOrigin>,
@@ -189,6 +193,8 @@ impl AlfarsLab {
         self.field_universes.clear();
         self.trial_ledger = None;
         self.declarative_factor_warehouse = None;
+        self.factor_warehouse_store = None;
+        self.factor_research_profile = None;
         self.static_calendar_days = None;
         self.in_memory_state = None;
         self.data_spec_origin = None;
@@ -228,6 +234,8 @@ impl AlfarsLab {
             field_universes: BTreeMap::new(),
             trial_ledger: None,
             declarative_factor_warehouse: None,
+            factor_warehouse_store: None,
+            factor_research_profile: None,
             static_calendar_days: None,
             in_memory_state: None,
             data_spec_origin: None,
@@ -272,6 +280,8 @@ impl AlfarsLab {
             field_universes: BTreeMap::new(),
             trial_ledger: None,
             declarative_factor_warehouse: None,
+            factor_warehouse_store: None,
+            factor_research_profile: None,
             static_calendar_days: None,
             in_memory_state: None,
             data_spec_origin: None,

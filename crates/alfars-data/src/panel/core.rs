@@ -742,7 +742,7 @@ impl PanelVersion {
         dates: &[TradingDate],
         instruments: &[InstrumentId],
         security_code_history: Option<
-            crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot,
+            crate::storage::sources::tushare::security_code_history::SecurityCodeHistorySnapshot,
         >,
     ) -> Result<Self, DataError> {
         if let Some(context) = &security_code_history {
@@ -1057,7 +1057,7 @@ impl PanelVersion {
                 hash_len_prefixed(&mut hasher, fingerprint.as_bytes());
             }
         }
-        crate::legacy::research::security_code_history::hash_context(
+        crate::storage::sources::tushare::security_code_history::hash_context(
             &mut hasher,
             "panel-version-code-history.v1",
             security_code_history.as_ref(),
@@ -1145,7 +1145,8 @@ impl PanelVersion {
 
     pub fn security_code_history(
         &self,
-    ) -> Option<&crate::legacy::research::security_code_history::SecurityCodeHistorySnapshot> {
+    ) -> Option<&crate::storage::sources::tushare::security_code_history::SecurityCodeHistorySnapshot>
+    {
         self.security_code_history.as_ref()
     }
 

@@ -543,13 +543,16 @@ relative_path = "documents/szse_rules_2026_citation.txt"
 
 pub fn tushare_daily_two_symbols_returns(
     anchor: &str,
-) -> crate::legacy::research::DailyReturnSnapshot {
+) -> crate::storage::sources::tushare::DailyReturnSnapshot {
     tushare_daily_two_symbols_returns_with_expected(anchor).0
 }
 
 pub fn tushare_daily_two_symbols_returns_with_expected(
     anchor: &str,
-) -> (crate::legacy::research::DailyReturnSnapshot, Vec<f64>) {
+) -> (
+    crate::storage::sources::tushare::DailyReturnSnapshot,
+    Vec<f64>,
+) {
     let mut fixture = tushare_daily_two_symbols_window(
         anchor,
         Date::from_civil(2024, 1, 2).expect("valid real fixture start"),
@@ -577,7 +580,6 @@ pub fn tushare_daily_two_symbols_returns_with_expected(
     axis.sort_unstable();
     let at =
         Timestamp::from_civil_utc(2024, 6, 17, 7, 0, 0, 0).expect("2024-06-17 15:00 Asia/Shanghai");
-    use crate::legacy::research::LegacyResearchPoolExt;
     let owner = pool
         .daily_simple_returns_for_axis(
             &VisibilityCtx::Research(ResearchCtx::new(

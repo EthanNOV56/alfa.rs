@@ -11,7 +11,7 @@ use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, ResearchTaskId, ResearchWorkerId, ResearchWorkerSessionId,
 };
 use alfars_core::time::Timestamp;
-use alfars_lab::legacy::factor_warehouse::LegacyLabWarehouseExt;
+use alfars_data::storage::sources::tushare::mining_snapshot::MiningDataSnapshotManifest;
 use alfars_lab::{AlfarsLab, FactorResearchProfile, LabError};
 use alfars_persistence::{Checkpoint, CheckpointStore, ResearchLocalPersistenceStore};
 
@@ -157,18 +157,17 @@ impl DistributedResearchCoordinator {
         for (snapshot_id, descriptor) in &journal.snapshot_descriptors {
             let bytes = transfer_store
                 .read_blob_exact(descriptor, launch.journal_max_task_allocation_bytes)?;
-            let manifest =
-                alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
-                    &bytes,
-                    descriptor.byte_len,
-                    launch.journal_max_task_allocation_bytes,
+            let manifest = MiningDataSnapshotManifest::decode_canonical(
+                &bytes,
+                descriptor.byte_len,
+                launch.journal_max_task_allocation_bytes,
+            )
+            .map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::Integrity,
+                    format!("snapshot manifest restart validation failed: {error}"),
                 )
-                .map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Integrity,
-                        format!("snapshot manifest restart validation failed: {error}"),
-                    )
-                })?;
+            })?;
             if &manifest.id != snapshot_id {
                 return Err(distributed_error(
                     DistributedResearchErrorCode::Integrity,

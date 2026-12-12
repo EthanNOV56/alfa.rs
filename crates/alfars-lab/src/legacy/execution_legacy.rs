@@ -12,7 +12,7 @@ use alfars_executor::legacy::matching::ExecSessionId;
 use alfars_persistence::{Checkpoint, CheckpointStore};
 
 use crate::error::LabError;
-use crate::legacy::factor_warehouse::{self, LegacyLabWarehouseExt};
+use crate::legacy::factor_warehouse;
 use crate::legacy::task_graph::lab_methods::{
     empty_factor_registry, factor_registry_mut, factor_registry_ref, task_state, task_state_mut,
 };

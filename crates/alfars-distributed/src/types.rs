@@ -1,18 +1,20 @@
 //! Canonical distributed wave, task, worker, lease, checkpoint, and receipt DTOs
 //! (Depth-1 module, ADR-021).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, MiningWaveId, MiningWaveSpecId, ResearchTaskCheckpointId,
     ResearchTaskId, ResearchTaskReceiptId, ResearchWorkerId, ResearchWorkerSessionId,
 };
-use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
+use alfars_contracts::domain_ids::expr::{FactorDirection, FactorResearchScopeId};
 use alfars_core::time::{Duration, Timestamp};
-use alfars_data::legacy::research::{MiningDataSnapshotId, MiningDateImage};
-use alfars_lab::FactorResearchProfile;
-use alfars_lab::LabError;
-use alfars_lab::legacy::task_graph::TaskId;
+use alfars_data::storage::sources::tushare::mining_snapshot::{
+    MiningDataSnapshotId, MiningDateImage,
+};
+use alfars_lab::{FactorResearchProfile, LabError, derive_canonical_factor_definition_id};
 use alfars_mine::MineRunRequest;
 use alfars_warehouse::WarehouseBatchId;
 
@@ -150,7 +152,7 @@ impl DistributedTaskLimits {
 }
 
 /// Clean core summary DTO returned by [`DistributedResearchCoordinator::admit_mining_wave_summary`],
-/// projecting wave admission outcomes without exposing legacy `FactorBatchReport` types.
+/// projecting wave admission outcomes across Rust and Python surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiningWaveAdmissionSummary {
     pub family_id: String,
@@ -697,11 +699,94 @@ pub(crate) struct MiningWaveAdmissionRecord {
     pub(crate) wave_id: MiningWaveId,
     pub(crate) predecessor_sequence: u64,
     pub(crate) sequence: u64,
-    pub(crate) factor_task_id: TaskId,
+    pub(crate) factor_task_id: String,
     pub(crate) request_fingerprint: String,
     pub(crate) state: MiningWaveAdmissionState,
     pub(crate) warehouse_batch_id: Option<WarehouseBatchId>,
     pub(crate) report_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) summary: Option<MiningWaveAdmissionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectedMineCandidate {
+    pub(crate) definition_id: String,
+    pub(crate) expression: String,
+    pub(crate) direction: FactorDirection,
+    pub(crate) source_owner_id: String,
+}
+
+pub(crate) fn directed_definition(
+    expression: &str,
+    market: &str,
+) -> Result<(String, String), LabError> {
+    derive_canonical_factor_definition_id(expression, market)
+}
+
+pub(crate) fn insert_directed_definition(
+    definitions: &mut BTreeMap<String, (String, String, String)>,
+    expression: &str,
+    source_owner_id: &str,
+    market: &str,
+) -> Result<(), LabError> {
+    let (definition_id, canonical_expression) = directed_definition(expression, market)?;
+    match definitions.entry(definition_id) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert((
+                expression.to_string(),
+                canonical_expression,
+                source_owner_id.to_string(),
+            ));
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            let (existing_expression, existing_canonical, existing_source) = entry.get_mut();
+            if existing_canonical != &canonical_expression {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::Integrity,
+                    "one factor definition maps to different canonical expressions",
+                ));
+            }
+            if (source_owner_id, expression)
+                < (existing_source.as_str(), existing_expression.as_str())
+            {
+                *existing_expression = expression.to_string();
+                *existing_source = source_owner_id.to_string();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn expand_directed_definitions(
+    definitions: BTreeMap<String, (String, String, String)>,
+    maximum: usize,
+) -> Result<Vec<DirectedMineCandidate>, LabError> {
+    let limit_err = |detail: &'static str| {
+        distributed_error(DistributedResearchErrorCode::ResourceLimit, detail)
+    };
+    let directed_count = definitions
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("directed candidate count overflow"))?;
+    if directed_count > maximum {
+        return Err(limit_err("directed candidate cohort exceeds its cap"));
+    }
+    let mut directed = Vec::new();
+    directed
+        .try_reserve_exact(directed_count)
+        .map_err(|_| limit_err("directed candidate cohort reservation failed"))?;
+    for (definition_id, (expression, _, source_owner_id)) in definitions {
+        for direction in [FactorDirection::Long, FactorDirection::Reverse] {
+            directed.push(DirectedMineCandidate {
+                definition_id: definition_id.clone(),
+                expression: expression.clone(),
+                direction,
+                source_owner_id: source_owner_id.clone(),
+            });
+        }
+    }
+    Ok(directed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

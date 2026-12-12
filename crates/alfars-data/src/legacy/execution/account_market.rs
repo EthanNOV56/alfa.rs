@@ -6,13 +6,11 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(not(windows))]
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use alfars_core::time::{Frequency, ResearchCutoff, TradingDate, VisibilityCtx};
-use chrono::{Datelike, NaiveDateTime, TimeZone, Utc};
+use chrono::Datelike;
 
 use crate::legacy::research::{
     SourceRevision, SourceVersion, StableCalendarVersion, StablePanelInputVersion,
@@ -760,165 +758,7 @@ pub(crate) fn read_regular_nofollow(
     relative: &str,
     maximum_bytes: usize,
 ) -> Result<Vec<u8>, DataError> {
-    use rustix::fs::{Mode, OFlags, openat};
-    let root_fd = openat(
-        rustix::fs::CWD,
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| owner_error(format!("rule catalog root open failed: {error}")))?;
-    let mut current = root_fd;
-    let mut components = Path::new(relative).components().peekable();
-    if components.peek().is_none() {
-        return Err(owner_error("empty rule catalog relative path"));
-    }
-    while let Some(component) = components.next() {
-        let std::path::Component::Normal(name) = component else {
-            return Err(owner_error("unsafe rule catalog path component"));
-        };
-        let final_component = components.peek().is_none();
-        let flags = if final_component {
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-        } else {
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
-        };
-        current = openat(&current, name, flags, Mode::empty())
-            .map_err(|error| owner_error(format!("rule catalog path open failed: {error}")))?;
-    }
-    let stat = rustix::fs::fstat(&current)
-        .map_err(|error| owner_error(format!("rule catalog stat failed: {error}")))?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile
-        || stat.st_nlink != 1
-    {
-        return Err(owner_error(
-            "rule catalog input must be a single-link regular file",
-        ));
-    }
-    let length = usize::try_from(stat.st_size)
-        .map_err(|_| owner_error("rule catalog file size exceeds usize"))?;
-    if length > maximum_bytes {
-        return Err(DataError::ResourceLimit {
-            detail: format!(
-                "account rule input {relative:?} needs {length} bytes above its {maximum_bytes}-byte stage budget"
-            ),
-        });
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| DataError::ResourceLimit {
-            detail: format!("account rule input allocation failed for {length} bytes"),
-        })?;
-    bytes.resize(length, 0);
-    let mut file = File::from(current);
-    file.read_exact(&mut bytes)
-        .map_err(|error| owner_error(format!("rule catalog read failed: {error}")))?;
-    let mut extra = [0_u8; 1];
-    if file
-        .read(&mut extra)
-        .map_err(|error| owner_error(format!("rule catalog trailing read failed: {error}")))?
-        != 0
-    {
-        return Err(owner_error("rule catalog file changed during bounded read"));
-    }
-    Ok(bytes)
-}
-
-#[cfg(windows)]
-fn windows_volume_or_share_root(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return false;
-    };
-    if !matches!(
-        prefix.kind(),
-        Prefix::Disk(_) | Prefix::UNC(_, _) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)
-    ) {
-        return false;
-    }
-    matches!(components.next(), Some(Component::RootDir)) && components.next().is_none()
-}
-
-#[cfg(windows)]
-fn validate_windows_rule_catalog_root(root: &Path) -> Result<(), DataError> {
-    use std::path::{Component, Prefix};
-
-    let mut components = root.components().peekable();
-    match components.peek() {
-        Some(Component::Prefix(prefix)) => {
-            if !matches!(
-                prefix.kind(),
-                Prefix::Disk(_)
-                    | Prefix::UNC(_, _)
-                    | Prefix::VerbatimDisk(_)
-                    | Prefix::VerbatimUNC(_, _)
-            ) {
-                return Err(owner_error(
-                    "rule catalog root uses an unsupported Windows device namespace",
-                ));
-            }
-            components.next();
-            if !matches!(components.next(), Some(Component::RootDir)) {
-                return Err(owner_error(
-                    "rule catalog root must not use a drive-relative Windows prefix",
-                ));
-            }
-        }
-        Some(Component::RootDir) => {
-            return Err(owner_error(
-                "rule catalog root must not use a drive-relative Windows root",
-            ));
-        }
-        Some(_) => {}
-        None => return Err(owner_error("empty rule catalog root")),
-    }
-    for component in root.components() {
-        if let Component::Normal(name) = component {
-            let name = name
-                .to_str()
-                .ok_or_else(|| owner_error("non-UTF-8 rule catalog root component"))?;
-            if name.contains(':') {
-                return Err(owner_error(
-                    "rule catalog root component must not name a Windows alternate stream",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn open_rule_catalog_root_nofollow(root: &Path) -> Result<cap_std::fs::Dir, DataError> {
-    use cap_fs_ext::DirExt as _;
-    use cap_std::{ambient_authority, fs::Dir};
-    use std::path::Component;
-
-    validate_windows_rule_catalog_root(root)?;
-    match root.components().next_back() {
-        Some(Component::Normal(root_name)) => {
-            let mut parent = root
-                .parent()
-                .ok_or_else(|| owner_error("rule catalog root has no ambient parent"))?;
-            if parent.as_os_str().is_empty() {
-                parent = Path::new(".");
-            }
-            let ambient_parent =
-                Dir::open_ambient_dir(parent, ambient_authority()).map_err(|error| {
-                    owner_error(format!("rule catalog parent open failed: {error}"))
-                })?;
-            ambient_parent
-                .open_dir_nofollow(root_name)
-                .map_err(|error| owner_error(format!("rule catalog root open failed: {error}")))
-        }
-        _ if windows_volume_or_share_root(root) => Dir::open_ambient_dir(root, ambient_authority())
-            .map_err(|error| owner_error(format!("rule catalog root open failed: {error}"))),
-        _ => Err(owner_error(
-            "rule catalog root must end in a normal component or name a volume/share root",
-        )),
-    }
+    crate::storage::fs_read::read_relative_regular_nofollow(root, relative, maximum_bytes)
 }
 
 #[cfg(windows)]
@@ -927,10 +767,11 @@ pub(crate) fn read_regular_nofollow(
     relative: &str,
     maximum_bytes: usize,
 ) -> Result<Vec<u8>, DataError> {
-    read_regular_nofollow_windows_with_hook(root, relative, maximum_bytes, || Ok(()))
+    crate::storage::fs_read::read_relative_regular_nofollow(root, relative, maximum_bytes)
 }
 
 #[cfg(windows)]
+#[cfg(test)]
 fn read_regular_nofollow_windows_with_hook<F>(
     root: &Path,
     relative: &str,
@@ -940,84 +781,12 @@ fn read_regular_nofollow_windows_with_hook<F>(
 where
     F: FnOnce() -> Result<(), DataError>,
 {
-    use cap_fs_ext::{DirExt as _, FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt as _};
-    use cap_std::fs::OpenOptions;
-    use std::path::Component;
-
-    let mut current = open_rule_catalog_root_nofollow(root)?;
-    let mut components = Path::new(relative).components().peekable();
-    if components.peek().is_none() {
-        return Err(owner_error("empty rule catalog relative path"));
-    }
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return Err(owner_error("unsafe rule catalog path component"));
-        };
-        let name = name
-            .to_str()
-            .ok_or_else(|| owner_error("non-UTF-8 rule catalog path component"))?;
-        if name.contains(':') {
-            return Err(owner_error(
-                "rule catalog path component must not name a Windows alternate stream",
-            ));
-        }
-        if components.peek().is_some() {
-            current = current
-                .open_dir_nofollow(name)
-                .map_err(|error| owner_error(format!("rule catalog path open failed: {error}")))?;
-            continue;
-        }
-
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        let mut file = current
-            .open_with(name, &options)
-            .map_err(|error| owner_error(format!("rule catalog path open failed: {error}")))?;
-        let before = file
-            .metadata()
-            .map_err(|error| owner_error(format!("rule catalog stat failed: {error}")))?;
-        if !before.is_file() || before.nlink() != 1 {
-            return Err(owner_error(
-                "rule catalog input must be a single-link regular file",
-            ));
-        }
-        let length = usize::try_from(before.len())
-            .map_err(|_| owner_error("rule catalog file size exceeds usize"))?;
-        if length > maximum_bytes {
-            return Err(DataError::ResourceLimit {
-                detail: format!(
-                    "account rule input {relative:?} needs {length} bytes above its {maximum_bytes}-byte stage budget"
-                ),
-            });
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| DataError::ResourceLimit {
-                detail: format!("account rule input allocation failed for {length} bytes"),
-            })?;
-        bytes.resize(length, 0);
-
-        after_pre_read_metadata()?;
-        file.read_exact(&mut bytes)
-            .map_err(|error| owner_error(format!("rule catalog read failed: {error}")))?;
-        let mut extra = [0_u8; 1];
-        if file
-            .read(&mut extra)
-            .map_err(|error| owner_error(format!("rule catalog trailing read failed: {error}")))?
-            != 0
-        {
-            return Err(owner_error("rule catalog file changed during bounded read"));
-        }
-        let after = file
-            .metadata()
-            .map_err(|error| owner_error(format!("rule catalog post-read stat failed: {error}")))?;
-        if !after.is_file() || after.nlink() != 1 || after.len() != before.len() {
-            return Err(owner_error("rule catalog file changed during bounded read"));
-        }
-        return Ok(bytes);
-    }
-    Err(owner_error("empty rule catalog relative path"))
+    crate::storage::fs_read::read_relative_regular_nofollow_windows_with_hook(
+        root,
+        relative,
+        maximum_bytes,
+        after_pre_read_metadata,
+    )
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
@@ -1598,61 +1367,15 @@ impl AccountMarketEnvImpl for AssembledDataEnv {
 }
 
 pub fn compact_cutoff(research_cutoff_micros: u64) -> Result<String, DataError> {
-    let micros = i64::try_from(research_cutoff_micros)
-        .map_err(|_| owner_error("account research cutoff is outside chrono range"))?;
-    let instant = Utc
-        .timestamp_micros(micros)
-        .single()
-        .ok_or_else(|| owner_error("account research cutoff is outside chrono range"))?;
-    Ok(instant.format("%Y%m%dT%H%M%S%fZ").to_string())
+    crate::storage::sources::tushare::pit_helpers::compact_cutoff(research_cutoff_micros)
 }
 
 pub fn observed_at_micros(observed_at: &str) -> Result<u64, DataError> {
-    let parsed = NaiveDateTime::parse_from_str(observed_at, "%Y%m%dT%H%M%S%fZ")
-        .map_err(|error| owner_error(format!("invalid PIT observed_at: {error}")))?;
-    u64::try_from(parsed.and_utc().timestamp_micros())
-        .map_err(|_| owner_error("PIT observed_at is before the supported epoch"))
+    crate::storage::sources::tushare::pit_helpers::observed_at_micros(observed_at)
 }
 
 pub fn pit_config(root: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(root)
-}
-
-fn pit_content_fingerprint(
-    logical_path: &str,
-    snapshot: &crate::storage::sources::tushare::PitSnapshot,
-) -> Result<String, DataError> {
-    fn update_bytes(hash: &mut Sha256, bytes: &[u8]) -> Result<(), DataError> {
-        hash.update(
-            u64::try_from(bytes.len())
-                .map_err(|_| owner_error("PIT fingerprint field exceeds u64"))?
-                .to_be_bytes(),
-        );
-        hash.update(bytes);
-        Ok(())
-    }
-
-    let mut hash = Sha256::new();
-    hash.update(b"alfars-account-pit-source-v1\0");
-    update_bytes(&mut hash, logical_path.as_bytes())?;
-    update_bytes(&mut hash, snapshot.observed_at.as_bytes())?;
-    hash.update([u8::from(snapshot.is_deleted)]);
-    update_bytes(
-        &mut hash,
-        format!("{:?}", snapshot.batch.schema()).as_bytes(),
-    )?;
-    {
-        let mut writer = arrow::ipc::writer::StreamWriter::try_new(
-            OwnerDigest(&mut hash),
-            snapshot.batch.schema().as_ref(),
-        )
-        .map_err(|error| owner_error(format!("PIT schema encoding failed: {error}")))?;
-        writer
-            .write(&snapshot.batch)
-            .and_then(|_| writer.finish())
-            .map_err(|error| owner_error(format!("PIT content encoding failed: {error}")))?;
-    }
-    Ok(format!("{:x}", hash.finalize()))
+    crate::storage::sources::tushare::pit_helpers::pit_config(root)
 }
 
 pub(crate) fn required_pit_snapshot(
@@ -1661,26 +1384,12 @@ pub(crate) fn required_pit_snapshot(
     logical_path: &str,
     allow_observed_empty: bool,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
-    let snapshot = query
-        .run(root)
-        .map_err(|error| owner_error(format!("PIT read {logical_path} failed: {error:#}")))?
-        .ok_or_else(|| {
-            owner_error(format!(
-                "PIT source {logical_path} was not observed by cutoff"
-            ))
-        })?;
-    if snapshot.is_deleted && !allow_observed_empty {
-        return Err(owner_error(format!(
-            "PIT source {logical_path} is deleted/empty at cutoff"
-        )));
-    }
-    let fingerprint = pit_content_fingerprint(logical_path, &snapshot)?;
-    let observed_micros = observed_at_micros(&snapshot.observed_at)?;
-    let identity = (
-        format!("{logical_path}@{}", snapshot.observed_at),
-        fingerprint,
-    );
-    Ok((snapshot.batch, identity, observed_micros))
+    crate::storage::sources::tushare::pit_helpers::required_pit_snapshot(
+        query,
+        root,
+        logical_path,
+        allow_observed_empty,
+    )
 }
 
 pub fn full_pit_snapshot(
@@ -1688,10 +1397,7 @@ pub fn full_pit_snapshot(
     cutoff: &str,
     root: &Path,
 ) -> Result<(arrow::record_batch::RecordBatch, (String, String), u64), DataError> {
-    let logical = format!("{table}/{table}.parquet");
-    let query = crate::storage::sources::tushare::PitQuery::full(table, cutoff)
-        .map_err(|error| owner_error(format!("PIT full query {table} rejected: {error:#}")))?;
-    required_pit_snapshot(query, root, &logical, false)
+    crate::storage::sources::tushare::pit_helpers::full_pit_snapshot(table, cutoff, root)
 }
 
 fn partition_pit_snapshot(

@@ -476,7 +476,7 @@ impl LegacyLabWarehouseExt for AlfarsLab {
         store
             .initialize()
             .map_err(|error| LabError::Internal(format!("factor warehouse initialize: {error}")))?;
-        self.bind_factor_warehouse_store(store, profile)
+        LegacyLabWarehouseExt::bind_factor_warehouse_store(self, store, profile)
     }
 
     fn bind_factor_warehouse_store(
@@ -493,6 +493,7 @@ impl LegacyLabWarehouseExt for AlfarsLab {
                 })?;
         }
         restore_registry_from_committed_w3(&store, factor_registry_mut(self))?;
+        AlfarsLab::bind_factor_warehouse_store(self, store.clone(), profile.clone())?;
         let state = warehouse_state_mut(self);
         state.factor_warehouse = Some(store);
         state.factor_research_profile = Some(profile);
@@ -500,11 +501,13 @@ impl LegacyLabWarehouseExt for AlfarsLab {
     }
 
     fn factor_warehouse_store(&self) -> Option<&FactorWarehouseStore> {
-        warehouse_state(self).and_then(|s| s.factor_warehouse.as_ref())
+        AlfarsLab::factor_warehouse_store(self)
+            .or_else(|| warehouse_state(self).and_then(|s| s.factor_warehouse.as_ref()))
     }
 
     fn has_legacy_factor_warehouse(&self) -> bool {
-        warehouse_state(self).is_some_and(|s| s.factor_warehouse.is_some())
+        AlfarsLab::factor_warehouse_store(self).is_some()
+            || warehouse_state(self).is_some_and(|s| s.factor_warehouse.is_some())
     }
 
     fn factor_get(&self, release_id: &FactorReleaseId) -> Result<FactorWarehouseRecord, LabError> {

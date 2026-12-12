@@ -4,7 +4,10 @@
 use std::io::Read;
 
 use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
-use alfars_data::legacy::research::MiningDataSnapshotId;
+use alfars_data::storage::sources::tushare::mining_snapshot::{
+    MiningDataSnapshotId, MiningDataSnapshotMember, MiningDateImageRole,
+    MiningSnapshotMemberSource, MiningTaskDataView,
+};
 use alfars_lab::LabError;
 
 use crate::error::{FORMAT_VERSION, distributed_error, hash_canonical, sha256_hex_bytes};
@@ -40,10 +43,10 @@ pub(crate) fn execute_cached_research_task(
         cache: &'a ResearchTransferStore,
     }
 
-    impl alfars_data::legacy::research::MiningSnapshotMemberSource for CacheSource<'_> {
+    impl MiningSnapshotMemberSource for CacheSource<'_> {
         fn open_member(
             &self,
-            member: &alfars_data::legacy::research::MiningDataSnapshotMember,
+            member: &MiningDataSnapshotMember,
         ) -> Result<Box<dyn Read + Send>, alfars_data::DataError> {
             self.cache
                 .open_blob(&ResearchTransferBlobDescriptor {
@@ -86,7 +89,7 @@ pub(crate) fn execute_cached_research_task(
             "cached Mine payload differs from its task envelope",
         ));
     }
-    let data = alfars_data::legacy::research::MiningTaskDataView::from_verified_cache(
+    let data = MiningTaskDataView::from_verified_cache(
         &manifest_bytes,
         &lease.envelope.data_snapshot_id,
         &lease.envelope.permitted_date_images,
@@ -119,7 +122,7 @@ pub(crate) fn execute_cached_research_task(
             "distributed Mine task requires exactly two permitted date images",
         ));
     }
-    let to_portable = |role: alfars_data::legacy::research::MiningDateImageRole,
+    let to_portable = |role: MiningDateImageRole,
                        window: alfars_core::time::DateRange|
      -> Result<alfars_mine::PortableMiningPhase, LabError> {
         let phase = data
@@ -143,14 +146,9 @@ pub(crate) fn execute_cached_research_task(
             calendar_fingerprint: phase.calendar_fingerprint,
         })
     };
-    let train_phase = to_portable(
-        alfars_data::legacy::research::MiningDateImageRole::Train,
-        payload.request.train,
-    )?;
-    let validation_phase = to_portable(
-        alfars_data::legacy::research::MiningDateImageRole::Validation,
-        payload.request.validation,
-    )?;
+    let train_phase = to_portable(MiningDateImageRole::Train, payload.request.train)?;
+    let validation_phase =
+        to_portable(MiningDateImageRole::Validation, payload.request.validation)?;
     let record = if let Some(bytes) = prior_checkpoint {
         let restored =
             alfars_mine::DistributedMineCheckpoint::decode_canonical(bytes).map_err(|error| {

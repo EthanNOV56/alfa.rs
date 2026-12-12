@@ -16,7 +16,6 @@ use alfars_core::codec::canonical_json::canonical_json_exact_len;
 use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
 use alfars_core::time::{ResearchCutoff, VisibilityCtx};
 use alfars_data::legacy::execution::LegacyExecutionEnvExt;
-use alfars_data::legacy::research::LegacyResearchPoolExt;
 use alfars_data::legacy::research::universe::UniverseLake;
 use alfars_diag::{OptCmpReport, OptNeutralityInput, verify_opt_neutrality};
 use alfars_persistence::{Checkpoint, CheckpointInsert};

@@ -46,65 +46,9 @@ pub struct DirectedMineCandidate {
 }
 
 pub fn directed_definition(expression: &str, market: &str) -> Result<(String, String), LabError> {
-    use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
-
-    let err = |detail: String| LabError::DistributedResearch {
-        code: DistributedResearchErrorCode::InvalidResult,
-        detail,
-    };
-    let operators = alfars_expr::OperatorRegistry::platform();
-    let expression =
-        alfars_expr::parse_checked_program(expression, &operators).map_err(|error| {
-            err(format!(
-                "recommended factor expression is invalid: {error:?}"
-            ))
-        })?;
-    let output_freq = expression.root_frequency();
-    let operator_refs = expression
-        .operator_construction_closure()
-        .iter()
-        .map(|entry| entry.operator().clone())
-        .collect();
-    let contract = alfars_expr::legacy::registry::FactorContract {
-        id: alfars_contracts::domain_ids::expr::FactorId::unassigned(),
-        output_freq,
-        market_params: alfars_expr::legacy::registry::MarketParamsDecl {
-            markets: vec![alfars_expr::legacy::registry::MarketParams {
-                market: market.to_string(),
-                params: Vec::new(),
-                version: "cn-equity-daily".to_string(),
-            }],
-        },
-        coverage: alfars_expr::legacy::registry::CoverageDecl {
-            covered_range: None,
-            min_coverage: 0.0,
-            expected_missing_ratio: 0.0,
-            changes_watch: false,
-        },
-        premise: alfars_expr::legacy::registry::PremiseDecl {
-            premises: Vec::new(),
-        },
-        dependencies: Vec::new(),
-        cs_pipeline: None,
-        operator_refs,
-        expression: expression.normalized().clone(),
-    };
-    let checked_contract =
-        alfars_expr::legacy::registry::CheckedFactorContract::check(contract, &operators)
-            .map_err(|error| err(format!("recommended factor contract is invalid: {error:?}")))?;
-    let definition = alfars_expr::legacy::factor_warehouse::FactorDefinition::derive_checked(
-        &checked_contract,
-        &operators,
+    crate::governance::declarative_warehouse::derive_canonical_factor_definition_id(
+        expression, market,
     )
-    .map_err(|error| {
-        err(format!(
-            "recommended factor definition is invalid: {error:?}"
-        ))
-    })?;
-    Ok((
-        definition.id.as_str().to_string(),
-        definition.canonical_expression,
-    ))
 }
 
 pub fn insert_directed_definition(

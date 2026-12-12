@@ -140,11 +140,11 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["heavy_deps"]["zeroize"] == ["alfars-persistence"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::research"] == [
         "alfars-diag",
-        "alfars-distributed",
         "alfars-executor",
         "alfars-expr",
         "alfars-lab",
     ]
+    assert cfg["architecture"].get("legacy_internal_seams", {}) == {}
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::factor_warehouse"] == [
         "alfars-lab",
         "alfars-warehouse",
@@ -237,18 +237,12 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"]["alfars_warehouse::legacy::w2_diag"] == [
         "alfars-lab",
     ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::task_graph"] == [
-        "alfars-distributed",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::factor_warehouse"] == [
-        "alfars-distributed",
-    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::task_graph"] == []
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::factor_warehouse"] == []
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::strat_legacy"] == []
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::opt_portfolio_legacy"] == []
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::execution_legacy"] == []
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::local_mine_legacy"] == [
-        "alfars-distributed",
-    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::local_mine_legacy"] == []
     assert (
         cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::research_bundle_legacy"]
         == []
@@ -577,7 +571,7 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "crates/alfars-persistence/src/legacy"
         not in cfg["architecture"]["legacy_forbid_inherent_impls"]
     )
-    # ADR-021 Stage 1a: alfars-distributed has zero legacy/ module and retains only 4 active bridges.
+    # ADR-024 Stage 1: alfars-distributed is 100% legacy-free (0 consumed allowlists, 0 legacy/).
     assert not any(
         k.startswith("alfars_distributed::legacy")
         for k in cfg["architecture"]["legacy_quarantine"]
@@ -591,12 +585,7 @@ def test_repo_policy_covers_all_21_crates() -> None:
         for prefix, allowlist in cfg["architecture"]["legacy_quarantine"].items()
         if "alfars-distributed" in allowlist
     }
-    assert distributed_allowlists == {
-        "alfars_data::legacy::research",
-        "alfars_lab::legacy::task_graph",
-        "alfars_lab::legacy::factor_warehouse",
-        "alfars_lab::legacy::local_mine_legacy",
-    }
+    assert distributed_allowlists == set()
 
 
 def test_independent_siblings_blocks_both_directions() -> None:

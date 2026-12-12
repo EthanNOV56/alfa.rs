@@ -3,8 +3,7 @@
 //! styles, fetch-state fencing, and PIT universe masks (ADR-023 Seam B2/B3).
 //!
 //! Strictly acyclic (`session::state ← session::tushare_hooks ← session::lifecycle`),
-//! zero `crate::legacy::*` imports, zero `alfars_data::legacy::execution` imports,
-//! using clean L1 `alfars_data::storage::sources::tushare::state::{FetchState, get_str}`.
+//! using clean L1 `alfars_data::storage::sources::tushare::*`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -12,14 +11,14 @@ use std::sync::Arc;
 
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, ResearchCtx, Timestamp, TradingDate, VisibilityCtx};
-use alfars_data::legacy::research::universe::{
+use alfars_data::storage::sources::tushare::state::{FetchState, get_str};
+use alfars_data::storage::sources::tushare::universe::{
     ShenwanLevel, UniverseDefinition, UniverseError, UniverseLake, exclude_is_valid,
 };
-use alfars_data::legacy::research::{
-    LegacyResearchEnvExt, MarketTradableState, ParticipationState, StateBenchmark,
+use alfars_data::storage::sources::tushare::{
+    DailyStyleInput, MarketTradableState, ParticipationState, StablePanelVersion, StateBenchmark,
     VersionedPanelInput, daily_listing_dates,
 };
-use alfars_data::storage::sources::tushare::state::{FetchState, get_str};
 use alfars_executor::TradableState;
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError};
 use alfars_risk::{
@@ -95,9 +94,9 @@ fn format_compact_cutoff(research_cutoff_micros: u64) -> Result<String, LabError
     Ok(instant.format("%Y%m%dT%H%M%S%fZ").to_string())
 }
 
-fn lineage_to_legacy_panel_version(
+fn lineage_to_stable_panel_version(
     lineage: &FactorPanelLineage,
-) -> Result<alfars_data::legacy::research::StablePanelVersion, LabError> {
+) -> Result<StablePanelVersion, LabError> {
     let bytes = serde_json::to_vec(lineage).map_err(|error| {
         LabError::Internal(format!("backtest raw open lineage encode: {error}"))
     })?;
@@ -127,7 +126,7 @@ impl DefaultTushareLegacyHooks {
         rebalance_at: Timestamp,
         declaration: &DailyStyleDeclaration,
         max_task_allocation_bytes: usize,
-        compute: impl FnOnce(&alfars_data::legacy::research::DailyStyleInput) -> Result<T, RiskError>,
+        compute: impl FnOnce(&DailyStyleInput) -> Result<T, RiskError>,
     ) -> Result<T, LabError> {
         let definitions = load_universes_from_store(checkpoint_store)?;
         let universe = match definitions.get(universe_name) {
@@ -333,10 +332,10 @@ impl TushareLegacyHooks for DefaultTushareLegacyHooks {
                 }
             }
         }
-        let legacy_version = lineage_to_legacy_panel_version(&raw_open.version)?;
+        let stable_version = lineage_to_stable_panel_version(&raw_open.version)?;
         let versioned_open = VersionedPanelInput {
             core: raw_open.core.clone(),
-            version: legacy_version,
+            version: stable_version,
         };
         let daily = env
             .env

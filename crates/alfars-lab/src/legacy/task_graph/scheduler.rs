@@ -12,8 +12,8 @@ use alfars_core::ids::{DataVersion, DatasetHandle, InstrumentId, SchemaVersion};
 use alfars_core::time::{Clock, Frequency, ResearchCtx, TradingDate};
 use alfars_core::time::{Date, DateRange, Duration, ResearchCutoff, Timestamp};
 use alfars_data::legacy::research::{
-    LegacyResearchBoundCalendarExt, LegacyResearchEnvExt, ParticipationState,
-    StablePanelVersion as DataStablePanelVersion, StateBenchmark, VersionedPanelInput,
+    LegacyResearchEnvExt, ParticipationState, StablePanelVersion as DataStablePanelVersion,
+    StateBenchmark, VersionedPanelInput,
 };
 use alfars_data::{
     ColumnSlice, FieldName, PanelInput, PanelPriceBasis, PanelSpec, PanelWire, Permission,

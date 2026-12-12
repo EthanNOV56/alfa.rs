@@ -7,20 +7,14 @@ use std::io::Cursor;
 use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, MiningWaveId, ResearchTaskId,
 };
-use alfars_core::time::Duration;
-use alfars_data::legacy::research::LegacyResearchEnvExt;
-use alfars_lab::legacy::factor_warehouse::{
-    FactorBatchReport, FactorBatchTaskRequest, LegacyLabWarehouseExt,
-    distributed_mine_candidate_spec,
+use alfars_contracts::domain_ids::expr::FactorDirection;
+use alfars_data::storage::sources::tushare::mining_snapshot::MiningDateImageRole;
+use alfars_lab::{
+    AlfarsLab, DeclarativeBatchOptions, DeclarativeCandidateInput, DeclarativeWarehouseConfig,
+    FactorRole, LabError, run_declarative_test_batch,
 };
-use alfars_lab::legacy::local_mine_legacy::{
-    directed_definition, expand_directed_definitions, insert_directed_definition,
-};
-use alfars_lab::legacy::task_graph::{
-    ErrorClass, LegacyLabTaskGraphExt, Report, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
-    scheduler,
-};
-use alfars_lab::{AlfarsLab, LabError};
+use alfars_mine::{MineRunSourceDecl, derive_gp_seed};
+use alfars_warehouse::{FalseDiscoveryRateMethod, WarehouseBatchId};
 
 use crate::authority::PendingCoordinationAudit;
 use crate::coordination_audit::ResearchCoordinationAuditKind;
@@ -34,7 +28,8 @@ use crate::types::{
     MiningWave, MiningWaveAdmissionRecord, MiningWaveAdmissionState, MiningWaveAdmissionSummary,
     MiningWaveSpec, MiningWaveState, ResearchTaskEnvelope, ResearchTaskInputKind,
     ResearchTaskInputOwner, ResearchTaskKind, ResearchTaskState, ResearchTaskStatus,
-    ResearchWorkerCapability,
+    ResearchWorkerCapability, directed_definition, expand_directed_definitions,
+    insert_directed_definition,
 };
 
 impl DistributedResearchCoordinator {
@@ -209,13 +204,92 @@ impl DistributedResearchCoordinator {
                     "discovery task ordinal exceeds u32",
                 )
             })?;
-            let (seed, _train_fingerprint, _validation_fingerprint) =
-                scheduler::prepare_distributed_mine_seed(request, data_env, research)?;
+            if request.test.is_some() {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    "distributed Mine discovery cannot receive a test window",
+                ));
+            }
+            if !matches!(request.source, MineRunSourceDecl::Gp) {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::UnsupportedCapability,
+                    "distributed discovery workers execute the retained CPU GP source only",
+                ));
+            }
+            request.validate_operators().map_err(|reason| {
+                distributed_error(DistributedResearchErrorCode::InvalidRequest, reason)
+            })?;
+            let permitted_date_images = manifest
+                .date_images
+                .iter()
+                .filter(|image| image.fold_ordinal == Some(ordinal_u32))
+                .cloned()
+                .collect::<Vec<_>>();
+            if permitted_date_images.len() != 2
+                || !permitted_date_images
+                    .iter()
+                    .any(|image| image.role == MiningDateImageRole::Train)
+                || !permitted_date_images
+                    .iter()
+                    .any(|image| image.role == MiningDateImageRole::Validation)
+            {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::Integrity,
+                    "snapshot does not contain the exact task fold images",
+                ));
+            }
+            let portable = data_env
+                .env
+                .mining_task_data_view(
+                    &visibility,
+                    &manifest,
+                    &permitted_date_images,
+                    spec.limits.max_task_allocation_bytes,
+                )
+                .map_err(|error| {
+                    distributed_error(
+                        DistributedResearchErrorCode::Integrity,
+                        format!("portable mining data validation failed: {error}"),
+                    )
+                })?;
+            let train_phase = portable
+                .portable_phase(MiningDateImageRole::Train, request.train, &request.fields)
+                .map_err(|error| {
+                    distributed_error(
+                        DistributedResearchErrorCode::Integrity,
+                        format!("portable mining train phase validation failed: {error}"),
+                    )
+                })?;
+            let validation_phase = portable
+                .portable_phase(
+                    MiningDateImageRole::Validation,
+                    request.validation,
+                    &request.fields,
+                )
+                .map_err(|error| {
+                    distributed_error(
+                        DistributedResearchErrorCode::Integrity,
+                        format!("portable mining validation phase validation failed: {error}"),
+                    )
+                })?;
             let request_bytes = request.encode_canonical().map_err(|detail| {
                 distributed_error(DistributedResearchErrorCode::InvalidRequest, detail)
             })?;
             let request_fingerprint = request.deterministic_fingerprint().map_err(|detail| {
                 distributed_error(DistributedResearchErrorCode::InvalidRequest, detail)
+            })?;
+            let seed = derive_gp_seed(
+                &request_fingerprint,
+                &train_phase.input_fingerprint,
+                &validation_phase.input_fingerprint,
+                train_phase.cutoff_micros,
+                train_phase.generation,
+            )
+            .map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::Internal,
+                    format!("distributed Mine GP seed derivation failed: {error:?}"),
+                )
             })?;
             let request_sha256 = sha256_hex_bytes(&request_bytes)?;
             let input_owners = vec![
@@ -287,58 +361,6 @@ impl DistributedResearchCoordinator {
                 byte_len: payload_len,
                 media_type: ResearchTransferMediaType::MineDiscoveryPayload,
             };
-            let permitted_date_images = manifest
-                .date_images
-                .iter()
-                .filter(|image| image.fold_ordinal == Some(ordinal_u32))
-                .cloned()
-                .collect::<Vec<_>>();
-            if permitted_date_images.len() != 2
-                || !permitted_date_images.iter().any(|image| {
-                    image.role == alfars_data::legacy::research::MiningDateImageRole::Train
-                })
-                || !permitted_date_images.iter().any(|image| {
-                    image.role == alfars_data::legacy::research::MiningDateImageRole::Validation
-                })
-            {
-                return Err(distributed_error(
-                    DistributedResearchErrorCode::Integrity,
-                    "snapshot does not contain the exact task fold images",
-                ));
-            }
-            let portable = data_env
-                .env
-                .mining_task_data_view(
-                    &visibility,
-                    &manifest,
-                    &permitted_date_images,
-                    spec.limits.max_task_allocation_bytes,
-                )
-                .map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Integrity,
-                        format!("portable mining data validation failed: {error}"),
-                    )
-                })?;
-            portable
-                .portable_phase(
-                    alfars_data::legacy::research::MiningDateImageRole::Train,
-                    request.train,
-                    &request.fields,
-                )
-                .and_then(|_| {
-                    portable.portable_phase(
-                        alfars_data::legacy::research::MiningDateImageRole::Validation,
-                        request.validation,
-                        &request.fields,
-                    )
-                })
-                .map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Integrity,
-                        format!("portable mining phase validation failed: {error}"),
-                    )
-                })?;
             let mut envelope = ResearchTaskEnvelope {
                 format_version: FORMAT_VERSION,
                 task_id: task_id.clone(),
@@ -618,12 +640,15 @@ impl DistributedResearchCoordinator {
         Ok(published)
     }
 
-    pub fn admit_mining_wave(
+    /// Admit a closed discovery wave through declarative factor-batch evaluation
+    /// and warehouse governance, projecting the outcome into a clean core
+    /// [`MiningWaveAdmissionSummary`].
+    pub fn admit_mining_wave_summary(
         &mut self,
         lab: &mut AlfarsLab,
         id: &MiningWaveId,
-    ) -> Result<FactorBatchReport, LabError> {
-        let (current, spec, directed, manifest, dataset, existing_admission) = {
+    ) -> Result<MiningWaveAdmissionSummary, LabError> {
+        let (current, spec, directed, manifest, existing_admission) = {
             let wave = self.journal.waves.get(id).cloned().ok_or_else(|| {
                 distributed_error(
                     DistributedResearchErrorCode::NotFound,
@@ -657,23 +682,21 @@ impl DistributedResearchCoordinator {
                         "mining snapshot manifest is missing",
                     )
                 })?;
-            let dataset = self
+            if !self
                 .journal
                 .snapshot_datasets
-                .get(&wave.data_snapshot_id)
-                .copied()
-                .ok_or_else(|| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Integrity,
-                        "mining snapshot dataset binding is missing",
-                    )
-                })?;
+                .contains_key(&wave.data_snapshot_id)
+            {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::Integrity,
+                    "mining snapshot dataset binding is missing",
+                ));
+            }
             (
                 wave,
                 spec,
                 directed,
                 manifest,
-                dataset,
                 self.journal.admissions.get(id).cloned(),
             )
         };
@@ -693,22 +716,25 @@ impl DistributedResearchCoordinator {
                     "published mining wave admission record is incomplete",
                 ));
             }
-            return match lab.result(&admission.factor_task_id)? {
-                Report::FactorBatch(report)
-                    if Some(&report.warehouse_batch_id) == current.warehouse_batch_id.as_ref()
-                        && admission.report_fingerprint.as_deref()
-                            == Some(
-                                hash_canonical(b"alfars.mining-wave-factor-report\0", &report)?
-                                    .as_str(),
-                            ) =>
-                {
-                    Ok(report)
-                }
-                _ => Err(distributed_error(
+            let summary = admission.summary.ok_or_else(|| {
+                distributed_error(
                     DistributedResearchErrorCode::Integrity,
-                    "published mining wave report does not replay exactly",
-                )),
-            };
+                    "published mining wave summary is absent",
+                )
+            })?;
+            let expected_fp = hash_canonical(b"alfars.mining-wave-factor-report\0", &summary)?;
+            if current
+                .warehouse_batch_id
+                .as_ref()
+                .is_none_or(|batch_id| batch_id.as_str() != summary.warehouse_batch_id)
+                || admission.report_fingerprint.as_deref() != Some(expected_fp.as_str())
+            {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::Integrity,
+                    "published mining wave summary does not replay exactly",
+                ));
+            }
+            return Ok(summary);
         }
         if !matches!(
             current.state,
@@ -718,7 +744,7 @@ impl DistributedResearchCoordinator {
         {
             return Err(distributed_error(
                 DistributedResearchErrorCode::Conflict,
-                "admit_mining_wave requires one complete DiscoveryClosed cohort",
+                "admit_mining_wave_summary requires one complete DiscoveryClosed cohort",
             ));
         }
         if lab.factor_research_profile().ok().as_ref() != Some(&spec.profile)
@@ -749,27 +775,29 @@ impl DistributedResearchCoordinator {
                     "admission requires an adjudicated research cutoff",
                 )
             })?);
-        let data_env = lab.data_env().ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::CoordinatorUnavailable,
-                "admission authority has no assembled Data environment",
-            )
-        })?;
-        for member in &manifest.members {
-            data_env
-                .env
-                .open_mining_data_member(
-                    &visibility,
-                    &manifest,
-                    &member.relative_name,
-                    spec.limits.max_task_allocation_bytes,
+        {
+            let data_env = lab.data_env().ok_or_else(|| {
+                distributed_error(
+                    DistributedResearchErrorCode::CoordinatorUnavailable,
+                    "admission authority has no assembled Data environment",
                 )
-                .map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Integrity,
-                        format!("snapshot-pinned admission member drifted: {error}"),
+            })?;
+            for member in &manifest.members {
+                data_env
+                    .env
+                    .open_mining_data_member(
+                        &visibility,
+                        &manifest,
+                        &member.relative_name,
+                        spec.limits.max_task_allocation_bytes,
                     )
-                })?;
+                    .map_err(|error| {
+                        distributed_error(
+                            DistributedResearchErrorCode::Integrity,
+                            format!("snapshot-pinned admission member drifted: {error}"),
+                        )
+                    })?;
+            }
         }
 
         let mut candidates = Vec::new();
@@ -788,51 +816,68 @@ impl DistributedResearchCoordinator {
                     "directed candidate definition drifted before admission",
                 ));
             }
-            candidates.push(distributed_mine_candidate_spec(
-                &candidate.definition_id,
-                candidate.expression.clone(),
-                candidate.direction,
-                &candidate.source_owner_id,
-                dataset,
-                &spec.profile,
-            ));
+            let dir_str = match candidate.direction {
+                FactorDirection::Long => "long",
+                FactorDirection::Reverse => "reverse",
+            };
+            candidates.push(DeclarativeCandidateInput {
+                name: format!("mined-{}-{dir_str}", candidate.definition_id),
+                expression: candidate.expression.clone(),
+                universe: Some(spec.profile.universe.clone()),
+                direction: dir_str.to_string(),
+                role: FactorRole::Alpha,
+                tags: vec![
+                    "distributed-mine".to_string(),
+                    "gp".to_string(),
+                    format!("wave:{id}"),
+                    format!("source:{}", candidate.source_owner_id),
+                ],
+                market: spec.profile.market.clone(),
+                supersedes: None,
+                revision_reason: None,
+                truncation_max_diff: None,
+                paper_vs_live_gap: None,
+                max_peer_corr: None,
+                pillar: None,
+                hypothesis: None,
+            });
         }
-        let request = lab.default_factor_batch_request(
-            candidates,
-            None,
-            Some(format!("Distributed mining wave {id}")),
+
+        if lab.declarative_factor_warehouse().is_none() {
+            let store = lab.factor_warehouse_store().ok_or_else(|| {
+                distributed_error(
+                    DistributedResearchErrorCode::CoordinatorUnavailable,
+                    "admission authority has no bound factor warehouse store",
+                )
+            })?;
+            let fdr_method = match spec.profile.fdr_method {
+                FalseDiscoveryRateMethod::BenjaminiHochberg => "bh",
+                FalseDiscoveryRateMethod::BenjaminiYekutieli => "by",
+            };
+            let config = DeclarativeWarehouseConfig {
+                store_dir: store.config().root.join("declarative"),
+                asset_class: spec.profile.market.clone(),
+                fdr_method: fdr_method.to_string(),
+                fdr_alpha: spec.profile.fdr_alpha,
+                minimum_effect: spec.profile.minimum_effect,
+                desired_power: spec.profile.desired_power,
+                actor: spec.profile.actor.clone(),
+                family: spec.profile.family_alias.clone(),
+                groups: spec.profile.bins,
+                ..DeclarativeWarehouseConfig::default()
+            };
+            lab.set_declarative_factor_warehouse(config)?;
+        }
+
+        let request_fingerprint = hash_canonical(
+            b"alfars.mining-wave-factor-batch\0",
+            &(
+                &candidates,
+                &spec.profile.family_alias,
+                spec.profile.fdr_alpha,
+            ),
         )?;
-        let task_request = FactorBatchTaskRequest::TestCohort(Box::new(request));
-        let request_fingerprint =
-            hash_canonical(b"alfars.mining-wave-factor-batch\0", &task_request)?;
-        let factor_task_id = TaskId::new(format!("distributed-factor-batch-{id}"));
-        let graph = TaskGraph {
-            tasks: vec![TaskSpec {
-                id: factor_task_id.clone(),
-                kind: TaskKind::FactorBatchRun,
-                inputs: vec![serde_json::to_string(&task_request).map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Internal,
-                        format!("factor admission request encoding failed: {error}"),
-                    )
-                })?],
-                outputs: vec![format!("factor-batch:{request_fingerprint}")],
-                retry: RetryPolicy {
-                    error_class: ErrorClass::NonRetryable,
-                    max_attempts: 0,
-                    backoff: Duration::from_micros(0),
-                },
-                depends_on: Vec::new(),
-            }],
-            edges: Vec::new(),
-            version: "distributed-factor-batch-v1".to_string(),
-            concurrency_rules: vec![scheduler::ConcurrencyRule {
-                task_id: factor_task_id.clone(),
-                resource: format!("factor-warehouse:{}", spec.research_namespace),
-                exclusive: true,
-                priority: None,
-            }],
-        };
+        let factor_task_id = format!("distributed-factor-batch-{id}");
 
         if current.state == MiningWaveState::DiscoveryClosed {
             let sequence = current.sequence.checked_add(1).ok_or_else(|| {
@@ -851,6 +896,7 @@ impl DistributedResearchCoordinator {
                 state: MiningWaveAdmissionState::Prepared,
                 warehouse_batch_id: None,
                 report_fingerprint: None,
+                summary: None,
             };
             let at = lab.clock_now();
             let mut next = self.journal.clone();
@@ -891,7 +937,6 @@ impl DistributedResearchCoordinator {
             }
         }
 
-        let graph_id = lab.enqueue_idempotent(&graph, factor_task_id.clone())?;
         {
             let mut next = self.journal.clone();
             let admission = next.admissions.get_mut(id).ok_or_else(|| {
@@ -906,17 +951,50 @@ impl DistributedResearchCoordinator {
                 self.journal = next;
             }
         }
-        lab.execute_enqueued(&graph_id)?;
-        let report = match lab.result(&graph_id)? {
-            Report::FactorBatch(report) => report,
-            _ => {
-                return Err(distributed_error(
-                    DistributedResearchErrorCode::Integrity,
-                    "factor admission task did not return a batch report",
-                ));
-            }
+
+        let batch_opts = DeclarativeBatchOptions {
+            fdr_alpha: Some(spec.profile.fdr_alpha),
+            reason: Some(format!("Distributed mining wave {id}")),
+            groups: Some(spec.profile.bins),
+            actor: Some(spec.profile.actor.clone()),
+            family: Some(spec.profile.family_alias.clone()),
+            ..DeclarativeBatchOptions::default()
         };
-        let report_fingerprint = hash_canonical(b"alfars.mining-wave-factor-report\0", &report)?;
+        let report = run_declarative_test_batch(lab, &candidates, &batch_opts)?;
+        let warehouse_batch_id = match WarehouseBatchId::parse(report.warehouse_batch_id.clone()) {
+            Ok(parsed) => parsed,
+            Err(_) => WarehouseBatchId::from_digest(hash_canonical_bytes(
+                b"alfars.declarative-warehouse-batch\0",
+                &report.warehouse_batch_id,
+            )?),
+        };
+        let multiple_testing_fingerprint = hash_canonical(
+            b"alfars.declarative-multiple-testing\0",
+            &(&report.policy_id, report.m_cum, &report.entries),
+        )?;
+        let source_batch_digest = hash_canonical(
+            b"alfars.declarative-source-batch\0",
+            &(
+                &report.warehouse_batch_id,
+                &request_fingerprint,
+                report.entries.len(),
+                report.lifecycle_updates.len(),
+            ),
+        )?;
+        let summary = MiningWaveAdmissionSummary {
+            family_id: report.family_id,
+            policy_id: report.policy_id,
+            trigger: report.trigger,
+            cohort_id: report.cohort_id,
+            warehouse_batch_id: warehouse_batch_id.as_str().to_string(),
+            entry_count: report.entries.len(),
+            lifecycle_update_count: report.lifecycle_updates.len(),
+            multiple_testing_fingerprint,
+            similarity_fingerprint: None,
+            decision_event_ids: report.decision_event_ids,
+            source_batch_digest,
+        };
+        let report_fingerprint = hash_canonical(b"alfars.mining-wave-factor-report\0", &summary)?;
         let at = lab.clock_now();
         let mut next = self.journal.clone();
         let admission = next.admissions.get_mut(id).ok_or_else(|| {
@@ -926,7 +1004,7 @@ impl DistributedResearchCoordinator {
             )
         })?;
         if admission.state != MiningWaveAdmissionState::Submitted
-            || admission.factor_task_id != graph_id
+            || admission.factor_task_id != factor_task_id
             || admission.request_fingerprint != request_fingerprint
         {
             return Err(distributed_error(
@@ -935,8 +1013,9 @@ impl DistributedResearchCoordinator {
             ));
         }
         admission.state = MiningWaveAdmissionState::Committed;
-        admission.warehouse_batch_id = Some(report.warehouse_batch_id.clone());
+        admission.warehouse_batch_id = Some(warehouse_batch_id.clone());
         admission.report_fingerprint = Some(report_fingerprint.clone());
+        admission.summary = Some(summary.clone());
         let wave = next.waves.get_mut(id).ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::Integrity,
@@ -950,7 +1029,7 @@ impl DistributedResearchCoordinator {
             ));
         }
         wave.state = MiningWaveState::Published;
-        wave.warehouse_batch_id = Some(report.warehouse_batch_id.clone());
+        wave.warehouse_batch_id = Some(warehouse_batch_id.clone());
         wave.updated_at = at;
         self.commit_journal_and_audits(
             lab,
@@ -962,45 +1041,10 @@ impl DistributedResearchCoordinator {
                 session_id: None,
                 task_id: None,
                 fencing_epoch: None,
-                owner_ids: vec![
-                    report.warehouse_batch_id.as_str().to_string(),
-                    report_fingerprint,
-                ],
+                owner_ids: vec![warehouse_batch_id.as_str().to_string(), report_fingerprint],
                 error: None,
             }],
         )?;
-        Ok(report)
-    }
-
-    /// Admit a closed discovery wave through factor-batch evaluation and warehouse
-    /// governance, projecting the outcome into a clean core [`MiningWaveAdmissionSummary`].
-    pub fn admit_mining_wave_summary(
-        &mut self,
-        lab: &mut AlfarsLab,
-        id: &MiningWaveId,
-    ) -> Result<MiningWaveAdmissionSummary, LabError> {
-        let report = self.admit_mining_wave(lab, id)?;
-        let trigger = match report.trigger {
-            alfars_warehouse::MultipleTestingTrigger::Cohort(_) => "cohort",
-            alfars_warehouse::MultipleTestingTrigger::PolicyRevision(_) => "policy_revision",
-        }
-        .to_string();
-        Ok(MiningWaveAdmissionSummary {
-            family_id: report.family_id.as_str().to_string(),
-            policy_id: report.policy_id.as_str().to_string(),
-            trigger,
-            cohort_id: report.cohort_id.map(|cid| cid.as_str().to_string()),
-            warehouse_batch_id: report.warehouse_batch_id.as_str().to_string(),
-            entry_count: report.entries.len(),
-            lifecycle_update_count: report.lifecycle_updates.len(),
-            multiple_testing_fingerprint: report.multiple_testing_fingerprint,
-            similarity_fingerprint: report.similarity_fingerprint,
-            decision_event_ids: report
-                .decision_event_ids
-                .into_iter()
-                .map(|ev| ev.as_str().to_string())
-                .collect(),
-            source_batch_digest: report.source_batch_digest,
-        })
+        Ok(summary)
     }
 }

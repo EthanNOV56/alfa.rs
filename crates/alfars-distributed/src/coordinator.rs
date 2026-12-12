@@ -6,7 +6,9 @@ use std::net::TcpListener;
 use std::time::Instant;
 
 use alfars_contracts::domain_ids::distributed::{ResearchTaskId, ResearchWorkerSessionId};
-use alfars_data::legacy::research::MiningDataSnapshotId;
+use alfars_data::storage::sources::tushare::mining_snapshot::{
+    MiningDataSnapshotId, MiningDataSnapshotManifest,
+};
 use alfars_persistence::ResearchLocalPersistenceStore;
 
 use crate::authority::{
@@ -24,8 +26,7 @@ pub struct DistributedResearchCoordinator {
     pub(crate) journal: DistributedResearchJournal,
     pub(crate) journal_store: ResearchLocalPersistenceStore,
     pub(crate) transfer_store: ResearchTransferStore,
-    pub(crate) snapshots:
-        BTreeMap<MiningDataSnapshotId, alfars_data::legacy::research::MiningDataSnapshotManifest>,
+    pub(crate) snapshots: BTreeMap<MiningDataSnapshotId, MiningDataSnapshotManifest>,
     pub(crate) worker_policy: ResearchWorkerCompatibilityPolicy,
     pub(crate) credential_roster: CredentialRoster,
     pub(crate) listen: String,
@@ -70,6 +71,7 @@ mod tests {
         ResearchWorkerBinaryAdmission, ResearchWorkerBuild, ResearchWorkerCapability,
         ResearchWorkerCompute, ResearchWorkerDeclaration, ResearchWorkerOperatingSystem,
         ResearchWorkerPlatform, ResearchWorkerSession, ResearchWorkerState,
+        expand_directed_definitions, insert_directed_definition,
     };
     use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_contracts::domain_ids::distributed::{
@@ -78,11 +80,9 @@ mod tests {
     };
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Date, DateRange, Duration, FrozenClock, Timestamp, TradingDate};
-    use alfars_data::legacy::research::{
-        LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage,
-    };
-    use alfars_lab::legacy::local_mine_legacy::{
-        expand_directed_definitions, insert_directed_definition,
+    use alfars_data::storage::sources::tushare::mining_snapshot::{
+        MiningDataSnapshotId, MiningDataSnapshotManifest, MiningDataSnapshotRequest,
+        MiningDateImage, MiningDateImageRole,
     };
     use alfars_lab::{
         AlfarsLab, ChronologicalFold, FactorDateRange, FactorResearchProfile, LabError,
@@ -135,7 +135,7 @@ mod tests {
                 instrument_ids.dedup();
                 let date_images = vec![
                     MiningDateImage {
-                        role: alfars_data::legacy::research::MiningDateImageRole::Train,
+                        role: MiningDateImageRole::Train,
                         fold_ordinal: Some(0),
                         range: DateRange::new(
                             Date::from_civil(2024, 6, 12).unwrap(),
@@ -144,7 +144,7 @@ mod tests {
                         .unwrap(),
                     },
                     MiningDateImage {
-                        role: alfars_data::legacy::research::MiningDateImageRole::Validation,
+                        role: MiningDateImageRole::Validation,
                         fold_ordinal: Some(0),
                         range: DateRange::new(
                             Date::from_civil(2024, 6, 14).unwrap(),
@@ -153,7 +153,7 @@ mod tests {
                         .unwrap(),
                     },
                     MiningDateImage {
-                        role: alfars_data::legacy::research::MiningDateImageRole::FinalHoldout,
+                        role: MiningDateImageRole::FinalHoldout,
                         fold_ordinal: None,
                         range: DateRange::new(
                             Date::from_civil(2024, 6, 18).unwrap(),
@@ -172,7 +172,7 @@ mod tests {
                     .env
                     .mining_data_snapshot(
                         &visibility,
-                        &alfars_data::legacy::research::MiningDataSnapshotRequest {
+                        &MiningDataSnapshotRequest {
                             format_version: FORMAT_VERSION,
                             dataset: fixture.table.1,
                             range: fixture.window,
@@ -1183,7 +1183,7 @@ mod tests {
     #[ignore = "requires local Tushare lake"]
     fn distributed_mining_data_snapshot_manifest_exact() {
         let evidence = authentic_execution();
-        let manifest = alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
+        let manifest = MiningDataSnapshotManifest::decode_canonical(
             &evidence.manifest_bytes,
             evidence.lease.envelope.limits.max_manifest_bytes,
             evidence.lease.envelope.limits.max_task_allocation_bytes,
@@ -1263,7 +1263,7 @@ mod tests {
     #[ignore = "requires local Tushare lake"]
     fn distributed_mining_stage_visibility_fail_closed() {
         let evidence = authentic_execution();
-        let manifest = alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
+        let manifest = MiningDataSnapshotManifest::decode_canonical(
             &evidence.manifest_bytes,
             evidence.lease.envelope.limits.max_manifest_bytes,
             evidence.lease.envelope.limits.max_task_allocation_bytes,
@@ -1272,9 +1272,7 @@ mod tests {
         let holdout = manifest
             .date_images
             .iter()
-            .find(|image| {
-                image.role == alfars_data::legacy::research::MiningDateImageRole::FinalHoldout
-            })
+            .find(|image| image.role == MiningDateImageRole::FinalHoldout)
             .unwrap()
             .clone();
         let mut leaked = evidence.lease.clone();

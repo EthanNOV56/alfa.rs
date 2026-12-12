@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
-use alfars_data::legacy::research::{LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage};
-use alfars_lab::legacy::factor_warehouse::{
-    LegacyLabWarehouseExt, derive_cn_daily_research_scope_id,
+use alfars_data::storage::sources::tushare::mining_snapshot::{
+    MiningDataSnapshotId, MiningDataSnapshotRequest, MiningDateImage, MiningDateImageRole,
 };
-use alfars_lab::legacy::task_graph::{LegacyLabTaskGraphExt, scheduler};
-use alfars_lab::{AlfarsLab, FactorResearchProfile, LabError};
+use alfars_data::storage::sources::tushare::universe::UniverseLake;
+use alfars_lab::data::data_env::sync_dataset;
+use alfars_lab::{AlfarsLab, FactorResearchProfile, LabError, derive_cn_daily_research_scope_id};
 
 use crate::coordinator::DistributedResearchCoordinator;
 use crate::error::{FORMAT_VERSION, distributed_error, hash_canonical, sha256_hex_bytes};
@@ -83,8 +83,7 @@ impl DistributedResearchCoordinator {
                 "mining dataset is not the registered Tushare source",
             )
         })?;
-        let lake =
-            alfars_data::legacy::research::universe::UniverseLake::from_root(PathBuf::from(root));
+        let lake = UniverseLake::from_root(PathBuf::from(root));
         let selection = lake
             .resolve_selection(definition)
             .map_err(AlfarsLab::universe_err_map)?;
@@ -167,7 +166,7 @@ impl DistributedResearchCoordinator {
             .try_current_version(&dataset_handle)
             .is_none()
         {
-            scheduler::sync_dataset(
+            sync_dataset(
                 data_env,
                 dataset,
                 Some(profile.window),
@@ -225,7 +224,7 @@ impl DistributedResearchCoordinator {
                     )
                 })?;
             date_images.push(MiningDateImage {
-                role: alfars_data::legacy::research::MiningDateImageRole::Train,
+                role: MiningDateImageRole::Train,
                 fold_ordinal: Some(ordinal),
                 range: alfars_core::time::DateRange::new(fold_train_start, fold_train_end)
                     .ok_or_else(|| {
@@ -250,7 +249,7 @@ impl DistributedResearchCoordinator {
                     )
                 })?;
             date_images.push(MiningDateImage {
-                role: alfars_data::legacy::research::MiningDateImageRole::Validation,
+                role: MiningDateImageRole::Validation,
                 fold_ordinal: Some(ordinal),
                 range: alfars_core::time::DateRange::new(fold_val_start, fold_val_end).ok_or_else(
                     || {
@@ -263,7 +262,7 @@ impl DistributedResearchCoordinator {
             });
         }
         date_images.push(MiningDateImage {
-            role: alfars_data::legacy::research::MiningDateImageRole::FinalHoldout,
+            role: MiningDateImageRole::FinalHoldout,
             fold_ordinal: None,
             range: profile.final_holdout,
         });
@@ -271,7 +270,7 @@ impl DistributedResearchCoordinator {
             .env
             .mining_data_snapshot(
                 &visibility,
-                &alfars_data::legacy::research::MiningDataSnapshotRequest {
+                &MiningDataSnapshotRequest {
                     format_version: FORMAT_VERSION,
                     dataset: dataset_handle,
                     range: profile.window,

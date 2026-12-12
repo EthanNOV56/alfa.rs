@@ -61,7 +61,6 @@ time = ["alfars-cli"]
 "alfars_data::legacy::execution" = ["alfars-executor", "alfars-lab"]
 "alfars_data::legacy::research" = [
     "alfars-diag",
-    "alfars-distributed",
     "alfars-executor",
     "alfars-expr",
     "alfars-lab",
@@ -115,28 +114,16 @@ time = ["alfars-cli"]
 "alfars_warehouse::legacy::w2_diag" = [
     "alfars-lab",
 ]
-"alfars_lab::legacy::task_graph" = [
-    "alfars-distributed",
-]
-"alfars_lab::legacy::factor_warehouse" = [
-    "alfars-distributed",
-]
+"alfars_lab::legacy::task_graph" = []
+"alfars_lab::legacy::factor_warehouse" = []
 "alfars_lab::legacy::strat_legacy" = []
 "alfars_lab::legacy::opt_portfolio_legacy" = []
 "alfars_lab::legacy::execution_legacy" = []
-"alfars_lab::legacy::local_mine_legacy" = [
-    "alfars-distributed",
-]
+"alfars_lab::legacy::local_mine_legacy" = []
 "alfars_lab::legacy::research_bundle_legacy" = []
 
-# Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
+# Zero core-to-legacy internal seams remain workspace-wide after ADR-024 Stage 1.
 [architecture.legacy_internal_seams]
-"alfars_data::legacy::research" = [
-    "crates/alfars-data/src/panel/core.rs",
-    "crates/alfars-data/src/schema/types.rs",
-    "crates/alfars-data/src/storage/config.rs",
-    "crates/alfars-data/src/storage/sources/tushare/source.rs",
-]
 
 # Forbid inherent `impl <CoreType>` blocks inside quarantined legacy trees (ADR-008 Stage 3, ADR-009 Stage 1).
 [architecture.legacy_forbid_inherent_impls]

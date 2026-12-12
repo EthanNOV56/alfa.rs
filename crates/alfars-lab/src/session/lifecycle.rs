@@ -7,14 +7,17 @@ use std::sync::Arc;
 
 use alfars_audit::{AuditEngine, AuditEventKind};
 use alfars_contracts::domain_ids::audit::ArchiveId;
+use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_core::time::{
     DateRange, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
+use alfars_data::storage::sources::tushare::universe::{UniverseDefinition, UniverseError};
 use alfars_data::{DataPool, PanelCalendarLineage};
 use alfars_persistence::{
     Checkpoint, CheckpointStore, PersistenceError, PersistenceStore, ResearchLocalPersistenceStore,
 };
 use alfars_risk::{DailyStyleDeclaration, DailyStyleReport, PureStylePortfolioReport};
+use alfars_warehouse::FactorWarehouseStore;
 use alfars_warehouse::declarative::{DeclarativeFactorWarehouse, DeclarativeWarehouseConfig};
 
 use super::gates::{CheckStatus, GateCtx, GateReport, GateRequest, GateVerdict, PreflightCheck};
@@ -32,6 +35,7 @@ use crate::data::data_env::{
 use crate::error::{LabError, ResearchBundleError};
 use crate::factors::library::{LibraryCatalog, LibraryDefinition};
 use crate::factors::postprocess_kernel::check_daily_styles_preconditions;
+use crate::governance::research_profile::FactorResearchProfile;
 use crate::governance::trial_ledger::{
     FactorBatchTrialOutcome, FactorLedgerSummary, FactorTrialRecord, StrategyBatchTrialInput,
     StrategyLedgerSummary, StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger,
@@ -100,6 +104,38 @@ impl AlfarsLab {
 
     pub fn set_scheduler_checkpoint_store(&mut self, store: Option<ResearchLocalPersistenceStore>) {
         self.scheduler_checkpoint_store = store;
+    }
+
+    pub fn bind_factor_warehouse_store(
+        &mut self,
+        store: FactorWarehouseStore,
+        profile: FactorResearchProfile,
+    ) -> Result<(), LabError> {
+        profile.validate()?;
+        self.factor_warehouse_store = Some(store);
+        self.factor_research_profile = Some(profile);
+        Ok(())
+    }
+
+    pub fn factor_warehouse_store(&self) -> Option<&FactorWarehouseStore> {
+        self.factor_warehouse_store.as_ref()
+    }
+
+    pub fn factor_research_profile(&self) -> Result<FactorResearchProfile, LabError> {
+        self.factor_research_profile
+            .clone()
+            .ok_or_else(|| LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::NotFound,
+                detail: "factor research profile is not bound".into(),
+            })
+    }
+
+    pub fn load_universes(&self) -> Result<BTreeMap<String, UniverseDefinition>, LabError> {
+        super::tushare_hooks::load_universes_from_store(self.checkpoint_store())
+    }
+
+    pub fn universe_err_map(error: UniverseError) -> LabError {
+        super::tushare_hooks::universe_err(error)
     }
 
     #[doc(hidden)]

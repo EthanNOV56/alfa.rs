@@ -209,8 +209,11 @@ pub struct TushareHiveSource {
     derived_fields: Vec<FieldName>,
     factor_history: bool,
     code_change_catalog: Option<std::sync::Arc<crate::CodeChangeCatalog>>,
-    security_code_history:
-        Option<std::sync::Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>>,
+    security_code_history: Option<
+        std::sync::Arc<
+            crate::storage::sources::tushare::security_code_history::SecurityCodeHistory,
+        >,
+    >,
     security_code_history_as_of: Option<Timestamp>,
 }
 
@@ -289,7 +292,9 @@ impl TushareHiveSource {
     pub fn with_security_code_history(
         mut self,
         context: Option<
-            std::sync::Arc<crate::legacy::research::security_code_history::SecurityCodeHistory>,
+            std::sync::Arc<
+                crate::storage::sources::tushare::security_code_history::SecurityCodeHistory,
+            >,
         >,
         inclusive_as_of: Option<Timestamp>,
     ) -> Result<Self, DataError> {
@@ -1929,10 +1934,36 @@ mod tests {
     #[test]
     fn factor_library_binding_partial_history_keeps_raw_and_rejects_adjustment() {
         use crate::{AdjustmentAnchor, CleanRows, MissingReason, PanelPriceBasis};
-        let _guard = crate::legacy::research::factor_coverage::tests::REAL_LAKE
-            .lock()
-            .unwrap();
-        let (env, _, root) = crate::legacy::research::factor_coverage::tests::configured_fixture();
+        let root = crate::testkit::require_tushare_root(
+            "factor_library_binding_partial_history_keeps_raw_and_rejects_adjustment",
+        );
+        let root_text = serde_json::to_string(root.to_str().unwrap()).unwrap();
+        let config = crate::storage::config::parse_config(&format!(
+            r#"
+version = 1
+[env]
+scope = "research"
+[data]
+calendar_source = "local_daily"
+[[data.sources]]
+name = "local_daily"
+kind = "tushare"
+transport = "FileScan"
+params = {{ root = {root_text} }}
+rename = {{ ts_code = "symbol", trade_date = "trade_date", open = "open", high = "high", low = "low", close = "close", pre_close = "prev_close", vol = "volume", amount = "amount", adj_factor = "adj_factor", pe = "pe", pe_ttm = "pe_ttm", pb = "pb", ps = "ps", ps_ttm = "ps_ttm", total_mv = "total_mv", circ_mv = "circ_mv", turnover_rate = "turnover_rate", turnover_rate_f = "turnover_rate_f", volume_ratio = "volume_ratio", dv_ratio = "dv_ratio", dv_ttm = "dv_ttm", total_share = "total_share", float_share = "float_share", free_share = "free_share" }}
+derive = ["vwap"]
+[[data.datasets]]
+name = "daily"
+source = "local_daily"
+frequency = "1d"
+[[data.market_inputs]]
+market = "CN"
+frequency = "1d"
+dataset = "daily"
+"#
+        ))
+        .unwrap();
+        let env = crate::storage::config::assemble(&config).unwrap();
         let dataset = env.registry.resolve("daily").unwrap();
         let id = env.registry.descriptor(&dataset).source;
         let capabilities = env.feed.inspect_source_capabilities(id).unwrap();

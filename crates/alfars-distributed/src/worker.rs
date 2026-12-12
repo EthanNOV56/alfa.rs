@@ -18,7 +18,9 @@ use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_core::ids::Sha256Hex;
-use alfars_data::legacy::research::{MiningDataSnapshotManifest, MiningDateImage};
+use alfars_data::storage::sources::tushare::mining_snapshot::{
+    MiningDataSnapshotManifest, MiningDateImage,
+};
 use alfars_lab::LabError;
 use alfars_persistence::PersistenceError;
 use alfars_persistence::fs::credential::{CredentialReadPolicy, SecretBytes, read_secret_bytes};
@@ -1087,7 +1089,7 @@ mod tests {
         MiningWaveId, ResearchTaskId, ResearchWorkerSessionId,
     };
     use alfars_core::time::Duration;
-    use alfars_data::legacy::research::MiningDataSnapshotId;
+    use alfars_data::storage::sources::tushare::mining_snapshot::MiningDataSnapshotId;
 
     use super::*;
     use crate::types::{DistributedTaskLimits, ResearchTaskEnvelope, ResearchTaskKind};

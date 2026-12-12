@@ -9,7 +9,6 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::LegacyResearchEnvExt;
 use super::universe::UniverseDefinition;
 use crate::legacy::research::lake_lock::{FetchState, get_str};
 use crate::storage::sources::tushare::hive::{full_product, partition_file};

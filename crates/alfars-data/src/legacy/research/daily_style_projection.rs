@@ -1,5 +1,8 @@
 //! CR-166: sealed dated E/B/H projection. No market observations enter from callers.
 use super::*;
+use crate::legacy::research::pit_neutral_snapshots::{
+    BenchmarkUniverseSnapshot, DailyReturnSnapshot, IndustryMembershipSnapshot,
+};
 
 #[derive(Debug)]
 pub struct DailyStyleProjection {

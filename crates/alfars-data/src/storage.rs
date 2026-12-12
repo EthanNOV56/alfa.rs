@@ -5,6 +5,7 @@
 
 pub mod archive;
 pub mod config;
+pub(crate) mod fs_read;
 pub mod io;
 pub mod parquet_filter;
 pub mod sources;

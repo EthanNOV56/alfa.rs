@@ -11,9 +11,8 @@ use alfars_contracts::domain_ids::distributed::{
     ResearchTaskId, ResearchWorkerId, ResearchWorkerSessionId,
 };
 use alfars_core::ids::Sha256Hex;
-use alfars_data::legacy::research::MiningDataSnapshotId;
+use alfars_data::storage::sources::tushare::mining_snapshot::MiningDataSnapshotId;
 use alfars_lab::LabError;
-use alfars_lab::legacy::local_mine_legacy::DirectedMineCandidate;
 #[cfg(target_os = "linux")]
 use alfars_persistence::{
     Checkpoint, CheckpointStore, PersistenceError, ResearchLocalPersistenceStore,
@@ -32,9 +31,9 @@ use crate::transfer::{ResearchCoordinatorAuthorityBinding, ResearchTransferBlobD
 #[cfg(target_os = "linux")]
 use crate::transfer::{ResearchCoordinatorAuthorityBindingInput, ResearchTransferStore};
 use crate::types::{
-    MiningWave, MiningWaveAdmissionRecord, MiningWaveSpec, ResearchTaskCheckpoint,
-    ResearchTaskEnvelope, ResearchTaskResult, ResearchTaskStatus, ResearchWorkerDrainReceipt,
-    ResearchWorkerSession,
+    DirectedMineCandidate, MiningWave, MiningWaveAdmissionRecord, MiningWaveSpec,
+    ResearchTaskCheckpoint, ResearchTaskEnvelope, ResearchTaskResult, ResearchTaskStatus,
+    ResearchWorkerDrainReceipt, ResearchWorkerSession,
 };
 
 #[cfg(any(target_os = "linux", test))]

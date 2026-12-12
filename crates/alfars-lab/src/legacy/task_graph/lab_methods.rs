@@ -8,7 +8,6 @@ use std::sync::Arc;
 use alfars_audit::AuditEventKind;
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::time::{Date, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
-use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::legacy::research::universe::{UniverseDefinition, UniverseError, UniverseLake};
 use alfars_expr::OperatorRegistry;
 use alfars_expr::legacy::registry::{
@@ -20,9 +19,7 @@ use alfars_persistence::{Checkpoint, PersistenceError};
 use crate::data::{FactorValueRecord, research_panel_query};
 use crate::error::{LabError, LabPortfolioErrorKind};
 use crate::legacy::execution_legacy::LegacyLabExecutionExt;
-use crate::legacy::factor_warehouse::{
-    self, FactorBatchReport, FactorCandidateSpec, LegacyLabWarehouseExt,
-};
+use crate::legacy::factor_warehouse::{self, FactorBatchReport, FactorCandidateSpec};
 use crate::legacy::local_mine_legacy::mine_phase::MineInputCheckpoint;
 use crate::legacy::opt_portfolio_legacy::{LegacyLabOptExt, OptRunRecord};
 use crate::legacy::task_graph::records::{
