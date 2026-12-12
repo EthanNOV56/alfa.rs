@@ -1411,7 +1411,7 @@ impl LgbmBacktestInternalExt for AlfarsLab {
                 })
                 .collect::<Vec<_>>();
             if let Some(source) = origin.termination_notices.as_deref() {
-                let at = crate::research_termination::decision_at(dates[t])?;
+                let at = crate::session::runtime::decision_at(dates[t])?;
                 let mut restricted = Vec::new();
                 for (i, symbol) in symbols.iter().enumerate() {
                     if source
@@ -1722,7 +1722,7 @@ mod tests {
                                 source
                                     .blocks(
                                         &symbols[i],
-                                        crate::research_termination::decision_at(dates[t]).unwrap(),
+                                        crate::session::runtime::decision_at(dates[t]).unwrap(),
                                     )
                                     .unwrap()
                             });

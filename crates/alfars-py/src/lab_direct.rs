@@ -20,7 +20,7 @@ use alfars_data::panel::dataspec::{
     load_table_raw, naive_date_to_epoch_days, normalize_path,
 };
 use alfars_lab::AlfarsLab;
-use alfars_lab::dataspec::{DirectLabOptions, SidecarJoinInput};
+use alfars_lab::data::{DirectLabOptions, SidecarJoinInput};
 
 use super::arrow_bridge::py_to_record_batch;
 use super::conversions::{lab_err, normalize_naive_date};

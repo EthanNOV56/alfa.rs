@@ -15,8 +15,8 @@ use alfars_data::panel::dataspec::{
 };
 use alfars_lab::AlfarsLab;
 use alfars_lab::FactorValueRecord;
-use alfars_lab::dataspec::{DirectLabOptions, SidecarJoinInput};
-use alfars_lab::factor_matrix::{
+use alfars_lab::data::{DirectLabOptions, SidecarJoinInput};
+use alfars_lab::factors::matrix::{
     FactorMatrixCandidate, FactorMatrixRequest, eval_raw_factor_matrix, eval_universe_mask_matrix,
     run_factor_matrix,
 };

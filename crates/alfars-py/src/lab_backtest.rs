@@ -13,9 +13,9 @@ use pyo3::types::{PyBool, PyDict, PyModule, PyTuple};
 
 use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
+use alfars_lab::execution::reports::ExecutionSpec;
+use alfars_lab::governance::trial_ledger::{StrategyTrialRecord, TrialLedgerMode, TrialSplitRole};
 use alfars_lab::legacy::task_graph::LegacyLabTaskGraphExt;
-use alfars_lab::reports::ExecutionSpec;
-use alfars_lab::trial_ledger::{StrategyTrialRecord, TrialLedgerMode, TrialSplitRole};
 
 use crate::conversions::{
     OptArg, expand_tilde, explicit_report_to_py_dict, extract_signal_matrix, lab_err,
@@ -46,11 +46,11 @@ pub(crate) fn default_fee_for_schedule(fee_schedule: Option<&str>) -> f64 {
 
 pub(crate) fn parse_execution(
     execution: &str,
-) -> PyResult<alfars_lab::t2_weights::ExplicitExecution> {
+) -> PyResult<alfars_lab::execution::t2_weights::ExplicitExecution> {
     match execution {
-        "vwap" => Ok(alfars_lab::t2_weights::ExplicitExecution::Vwap),
-        "open" => Ok(alfars_lab::t2_weights::ExplicitExecution::Open),
-        "close" => Ok(alfars_lab::t2_weights::ExplicitExecution::Close),
+        "vwap" => Ok(alfars_lab::execution::t2_weights::ExplicitExecution::Vwap),
+        "open" => Ok(alfars_lab::execution::t2_weights::ExplicitExecution::Open),
+        "close" => Ok(alfars_lab::execution::t2_weights::ExplicitExecution::Close),
         other => Err(PyValueError::new_err(format!(
             "unknown execution {other:?} (expected 'vwap', 'open', or 'close')"
         ))),
@@ -85,9 +85,9 @@ fn resolve_req_contract_multipliers(
             })?;
             let window = DateRange::new(first_civil, last_civil)
                 .ok_or_else(|| PyValueError::new_err("contract_multiplier window invalid"))?;
-            let panel = alfars_lab::t2_weights::load_market_panel(
+            let panel = alfars_lab::execution::t2_weights::load_market_panel(
                 lab,
-                &alfars_lab::t2_weights::MarketPanelRequest {
+                &alfars_lab::execution::t2_weights::MarketPanelRequest {
                     symbols: Some(symbols.to_vec()),
                     fields: vec![field_name.clone()],
                     window: Some(window),
@@ -116,21 +116,21 @@ fn resolve_req_contract_multipliers(
         .map_err(PyValueError::new_err)
 }
 
-fn parse_tier(tier: &str) -> PyResult<alfars_lab::t2_weights::ExplicitTier> {
+fn parse_tier(tier: &str) -> PyResult<alfars_lab::execution::t2_weights::ExplicitTier> {
     match tier {
-        "t1" | "T1" => Ok(alfars_lab::t2_weights::ExplicitTier::T1),
-        "t2" | "T2" => Ok(alfars_lab::t2_weights::ExplicitTier::T2),
+        "t1" | "T1" => Ok(alfars_lab::execution::t2_weights::ExplicitTier::T1),
+        "t2" | "T2" => Ok(alfars_lab::execution::t2_weights::ExplicitTier::T2),
         other => Err(PyValueError::new_err(format!(
             "unknown tier {other:?} (expected 't1' or 't2')"
         ))),
     }
 }
 
-fn parse_mode(mode: &str) -> PyResult<alfars_lab::t2_weights::ExplicitMode> {
+fn parse_mode(mode: &str) -> PyResult<alfars_lab::execution::t2_weights::ExplicitMode> {
     match mode {
-        "auto" => Ok(alfars_lab::t2_weights::ExplicitMode::Auto),
-        "long_only" => Ok(alfars_lab::t2_weights::ExplicitMode::LongOnly),
-        "signed" => Ok(alfars_lab::t2_weights::ExplicitMode::Signed),
+        "auto" => Ok(alfars_lab::execution::t2_weights::ExplicitMode::Auto),
+        "long_only" => Ok(alfars_lab::execution::t2_weights::ExplicitMode::LongOnly),
+        "signed" => Ok(alfars_lab::execution::t2_weights::ExplicitMode::Signed),
         other => Err(PyValueError::new_err(format!(
             "unknown mode {other:?} (expected 'auto', 'long_only', or 'signed')"
         ))),
@@ -246,7 +246,8 @@ fn run_closed_loop_opt_dict(
     let (dates, instruments, values, valid_mask, outside_participation, lag_sessions) =
         extract_signal_matrix(signal, "opt.backtest")?;
     let mut lab = checked_lab(&lab_ref.inner)?;
-    let symbols = alfars_lab::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+    let symbols =
+        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
     let research_cutoff = resolve_cutoff(&lab, cutoff, "opt.backtest")?;
     let eff_bytes = max_bytes
         .or_else(|| lab.budget_max_bytes())
@@ -259,9 +260,9 @@ fn run_closed_loop_opt_dict(
     let slippage_val = parse_slippage_model(slippage_model, impact_bps, adv_floor)?;
     let win_range = match window {
         Some((s, e)) => {
-            let sd = alfars_lab::dataspec::parse_date(&s)
+            let sd = alfars_lab::data::parse_date(&s)
                 .map_err(|err| PyValueError::new_err(format!("{err:?}")))?;
-            let ed = alfars_lab::dataspec::parse_date(&e)
+            let ed = alfars_lab::data::parse_date(&e)
                 .map_err(|err| PyValueError::new_err(format!("{err:?}")))?;
             Some(
                 DateRange::new(sd, ed)
@@ -290,7 +291,7 @@ fn run_closed_loop_opt_dict(
         eff_bytes,
         eff_threads,
     )?;
-    let base_request = alfars_lab::t2_weights::ExplicitWeightsRequest {
+    let base_request = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
         dates: Vec::new(),
         instruments: Vec::new(),
         symbols: Vec::new(),
@@ -308,13 +309,13 @@ fn run_closed_loop_opt_dict(
         max_threads: eff_threads,
         cache_dir,
         ignore_tradability: !tradable,
-        tier: alfars_lab::t2_weights::ExplicitTier::T2,
-        mode: alfars_lab::t2_weights::ExplicitMode::LongOnly,
+        tier: alfars_lab::execution::t2_weights::ExplicitTier::T2,
+        mode: alfars_lab::execution::t2_weights::ExplicitMode::LongOnly,
         execution: exec_val,
-        rebalance: alfars_lab::t2_weights::ExplicitRebalance::Daily,
+        rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
         allow_cash: true,
         outside_participation: None,
-        sizing: alfars_lab::t2_weights::ExplicitSizing::Nav,
+        sizing: alfars_lab::execution::t2_weights::ExplicitSizing::Nav,
         limit_rule: limit_rule_val,
         lot_size,
         lot_rounding: lot_rounding_val,
@@ -328,7 +329,7 @@ fn run_closed_loop_opt_dict(
         buy_commission_rate: Some(buy_fee),
         sell_commission_rate: Some(sell_fee),
     };
-    let sig_in = alfars_lab::research_opt::ResearchSignalInput {
+    let sig_in = alfars_lab::modeling::research_opt::ResearchSignalInput {
         dates,
         instruments,
         symbols,
@@ -337,7 +338,7 @@ fn run_closed_loop_opt_dict(
         outside_participation,
         lag_sessions,
     };
-    let out = alfars_lab::research_opt::run_closed_loop_opt_backtest(
+    let out = alfars_lab::modeling::research_opt::run_closed_loop_opt_backtest(
         &mut lab,
         &sig_in,
         &spec.inner,
@@ -413,7 +414,8 @@ fn run_signal_backtest_dict(
         )));
     }
     let mut lab = checked_lab(&lab_ref.inner)?;
-    let symbols = alfars_lab::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+    let symbols =
+        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
     let alloc = alfars_book::heuristic::SignalAllocation {
         top_k,
         top_hold,
@@ -459,7 +461,7 @@ fn run_signal_backtest_dict(
         eff_bytes,
         eff_threads,
     )?;
-    let base_request = alfars_lab::t2_weights::ExplicitWeightsRequest {
+    let base_request = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
         dates: Vec::new(),
         instruments: Vec::new(),
         symbols: Vec::new(),
@@ -479,12 +481,12 @@ fn run_signal_backtest_dict(
         ignore_tradability: !tradable,
         tier: tier_val,
         mode: if top_k.is_some() {
-            alfars_lab::t2_weights::ExplicitMode::LongOnly
+            alfars_lab::execution::t2_weights::ExplicitMode::LongOnly
         } else {
-            alfars_lab::t2_weights::ExplicitMode::Signed
+            alfars_lab::execution::t2_weights::ExplicitMode::Signed
         },
         execution: exec_val,
-        rebalance: alfars_lab::t2_weights::ExplicitRebalance::Daily,
+        rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
         allow_cash,
         outside_participation,
         sizing: sizing_val,
@@ -501,7 +503,7 @@ fn run_signal_backtest_dict(
         buy_commission_rate: Some(buy_fee),
         sell_commission_rate: Some(sell_fee),
     };
-    let report = alfars_lab::t2_weights::run_signal_backtest(
+    let report = alfars_lab::execution::t2_weights::run_signal_backtest(
         &mut lab,
         dates,
         instruments,
@@ -592,7 +594,7 @@ fn run_explicit_weights_dict(
     }
     let mut parsed_dates = Vec::with_capacity(dates.len());
     for date in &dates {
-        let parsed = alfars_lab::dataspec::parse_date(date)
+        let parsed = alfars_lab::data::parse_date(date)
             .map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
         parsed_dates.push(alfars_core::time::TradingDate::from_days(u64::from(
             parsed.days(),
@@ -706,7 +708,7 @@ fn run_explicit_weights_dict(
         eff_bytes,
         eff_threads,
     )?;
-    let request = alfars_lab::t2_weights::ExplicitWeightsRequest {
+    let request = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
         dates: parsed_dates,
         instruments,
         symbols,
@@ -727,7 +729,7 @@ fn run_explicit_weights_dict(
         tier: tier_val,
         mode: mode_val,
         execution: exec_val,
-        rebalance: alfars_lab::t2_weights::ExplicitRebalance::Daily,
+        rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
         allow_cash,
         outside_participation: aligned_outside,
         sizing: sizing_val,
@@ -744,12 +746,10 @@ fn run_explicit_weights_dict(
         buy_commission_rate: Some(buy_fee),
         sell_commission_rate: Some(sell_fee),
     };
-    let report =
-        alfars_lab::t2_weights::run_explicit_weights(&mut lab, &request).map_err(|error| {
-            match error {
-                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                other => lab_err(other),
-            }
+    let report = alfars_lab::execution::t2_weights::run_explicit_weights(&mut lab, &request)
+        .map_err(|error| match error {
+            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+            other => lab_err(other),
         })?;
     explicit_report_to_py_dict(py, &report)
 }

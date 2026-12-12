@@ -941,7 +941,9 @@ impl PyStratLgbmResearch {
         for w in self.inner.windows() {
             let d = PyDict::new(py);
             let fmt = |days: u64| {
-                alfars_lab::t2_weights::format_ymd(alfars_core::time::Date::from_days(days as u32))
+                alfars_lab::execution::t2_weights::format_ymd(alfars_core::time::Date::from_days(
+                    days as u32,
+                ))
             };
             d.set_item("training_start", fmt(w.training_start))?;
             d.set_item("training_end", fmt(w.training_end))?;
@@ -1219,7 +1221,9 @@ impl PyStratLinearResearch {
         for w in self.inner.windows() {
             let d = PyDict::new(py);
             let fmt = |days: u64| {
-                alfars_lab::t2_weights::format_ymd(alfars_core::time::Date::from_days(days as u32))
+                alfars_lab::execution::t2_weights::format_ymd(alfars_core::time::Date::from_days(
+                    days as u32,
+                ))
             };
             d.set_item("training_start", fmt(w.training_start))?;
             d.set_item("training_end", fmt(w.training_end))?;

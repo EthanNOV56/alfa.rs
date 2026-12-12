@@ -11,7 +11,7 @@ use super::lgbm_research::library::{library_labels, preflight_library_features};
 use super::lgbm_research::parallel::{FeatureJob, feature_batch, feature_stream};
 use super::research_termination_source;
 use crate::error::LabError;
-use crate::factor_library::{LibraryDefinition, LibraryDirection};
+use crate::factors::library::{LibraryDefinition, LibraryDirection};
 use crate::legacy::factor_warehouse::{LegacyLabWarehouseExt, warehouse_state};
 use crate::legacy::task_graph::lab_methods::{LegacyLabTaskGraphExt, LegacyTaskGraphState};
 use crate::legacy::task_graph::records::FactorValueRecord;

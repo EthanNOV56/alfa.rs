@@ -17,9 +17,8 @@ use alfars_expr::legacy::registry::{
 };
 use alfars_persistence::{Checkpoint, PersistenceError};
 
-use crate::dataspec::factor_record::{FactorValueRecord, research_panel_query};
+use crate::data::{FactorValueRecord, research_panel_query};
 use crate::error::{LabError, LabPortfolioErrorKind};
-use crate::gates::{GateKind, GateRequest, GateVerdict, PreflightReport};
 use crate::legacy::execution_legacy::LegacyLabExecutionExt;
 use crate::legacy::factor_warehouse::{
     self, FactorBatchReport, FactorCandidateSpec, LegacyLabWarehouseExt,
@@ -37,7 +36,8 @@ use crate::legacy::task_graph::scheduler::{
 use crate::legacy::task_graph::tushare_hooks::{
     UNIVERSES_KEY, install_default_tushare_hooks, load_universes_from_store, universe_err,
 };
-use crate::ops::TelemetryKind;
+use crate::session::gates::{GateKind, GateRequest, GateVerdict, PreflightReport};
+use crate::session::runtime::TelemetryKind;
 use crate::session::{AlfarsLab, CachedParticipationMask, LegacySessionSlots};
 
 /// Type-erased legacy task-graph & factor-registry state stored in `LegacySessionSlots`.

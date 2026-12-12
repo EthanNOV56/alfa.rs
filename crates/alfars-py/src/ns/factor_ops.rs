@@ -28,13 +28,13 @@ pub(crate) fn eval_factor_inner(
     max_threads: Option<usize>,
     cache_dir: Option<PathBuf>,
 ) -> PyResult<PyFactor> {
-    alfars_lab::factor_matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
+    alfars_lab::factors::matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
     let mut lab = checked_lab(&lab_ref.inner)?;
     let eff_bytes = max_bytes
         .or_else(|| lab.budget_max_bytes())
         .unwrap_or(8_589_934_592);
     let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-    let candidate = alfars_lab::factor_matrix::FactorMatrixCandidate {
+    let candidate = alfars_lab::factors::matrix::FactorMatrixCandidate {
         key: "eval_0".to_string(),
         aliases: Vec::new(),
         name: "eval_factor".to_string(),
@@ -44,7 +44,7 @@ pub(crate) fn eval_factor_inner(
         factor_id: None,
     };
     let candidates = [candidate];
-    let request = alfars_lab::factor_matrix::FactorMatrixRequest {
+    let request = alfars_lab::factors::matrix::FactorMatrixRequest {
         universe: universe.as_deref(),
         mask: mask.as_deref(),
         frequency: alfars_core::time::Frequency::D1,
@@ -56,16 +56,18 @@ pub(crate) fn eval_factor_inner(
         caller_retained_bytes: 0,
     };
     let mut records = Vec::with_capacity(1);
-    let outcome = alfars_lab::factor_matrix::run_factor_matrix(&mut lab, &request, &mut |value| {
-        records.push(value.record);
-        Ok(())
-    })
-    .map_err(|error| match error {
-        LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-        other => lab_err(other),
-    })?;
+    let outcome =
+        alfars_lab::factors::matrix::run_factor_matrix(&mut lab, &request, &mut |value| {
+            records.push(value.record);
+            Ok(())
+        })
+        .map_err(|error| match error {
+            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+            other => lab_err(other),
+        })?;
     if let Some(record) = records.pop() {
-        let symbols = alfars_lab::t2_weights::resolve_symbols(&lab, record.instruments()).ok();
+        let symbols =
+            alfars_lab::execution::t2_weights::resolve_symbols(&lab, record.instruments()).ok();
         Ok(PyFactor {
             inner: record,
             symbols,
@@ -160,7 +162,7 @@ pub(crate) fn eval_factors_inner(
         return Ok(out.into_any().unbind());
     }
     for (_, expr) in &items {
-        alfars_lab::factor_matrix::reject_label_only_ops(expr).map_err(lab_err)?;
+        alfars_lab::factors::matrix::reject_label_only_ops(expr).map_err(lab_err)?;
     }
     let (eff_bytes, eff_threads, est_dims) = {
         let lab = checked_lab(&inner_arc)?;
@@ -172,10 +174,10 @@ pub(crate) fn eval_factors_inner(
             lab.estimated_panel_dims(),
         )
     };
-    let candidates: Vec<alfars_lab::factor_matrix::FactorMatrixCandidate> = items
+    let candidates: Vec<alfars_lab::factors::matrix::FactorMatrixCandidate> = items
         .into_iter()
         .map(
-            |(key, expression)| alfars_lab::factor_matrix::FactorMatrixCandidate {
+            |(key, expression)| alfars_lab::factors::matrix::FactorMatrixCandidate {
                 name: key.clone(),
                 key,
                 aliases: Vec::new(),
@@ -203,7 +205,7 @@ pub(crate) fn eval_factors_inner(
     };
     let chunk_size = batch_size.unwrap_or(default_chunk).clamp(1, 256);
     let chunks =
-        alfars_lab::factor_matrix::plan_field_chunks(&candidates, max_union_fields, chunk_size);
+        alfars_lab::factors::matrix::plan_field_chunks(&candidates, max_union_fields, chunk_size);
     let n_batches = chunks.len();
     let factors_dict = if on_result.is_none() {
         Some(PyDict::new(py))
@@ -227,7 +229,7 @@ pub(crate) fn eval_factors_inner(
         let chunk_outcome: Result<FactorChunkPair, LabError> =
             py.detach(|| -> PyResult<Result<FactorChunkPair, LabError>> {
                 let mut lab = checked_lab(&inner)?;
-                let request = alfars_lab::factor_matrix::FactorMatrixRequest {
+                let request = alfars_lab::factors::matrix::FactorMatrixRequest {
                     universe: u_ref,
                     mask: m_ref,
                     frequency: alfars_core::time::Frequency::D1,
@@ -239,7 +241,7 @@ pub(crate) fn eval_factors_inner(
                     caller_retained_bytes: retained_in_python_bytes,
                 };
                 let mut produced = Vec::with_capacity(chunk.len());
-                match alfars_lab::factor_matrix::run_factor_matrix(
+                match alfars_lab::factors::matrix::run_factor_matrix(
                     &mut lab,
                     &request,
                     &mut |value| {
@@ -272,7 +274,7 @@ pub(crate) fn eval_factors_inner(
                     let single = [cand];
                     let res = {
                         let mut lab = checked_lab(&inner_arc)?;
-                        let request = alfars_lab::factor_matrix::FactorMatrixRequest {
+                        let request = alfars_lab::factors::matrix::FactorMatrixRequest {
                             universe: universe.as_deref(),
                             mask: mask.as_deref(),
                             frequency: alfars_core::time::Frequency::D1,
@@ -285,7 +287,7 @@ pub(crate) fn eval_factors_inner(
                                 .saturating_add(single_ok_bytes),
                         };
                         let mut out = Vec::with_capacity(1);
-                        match alfars_lab::factor_matrix::run_factor_matrix(
+                        match alfars_lab::factors::matrix::run_factor_matrix(
                             &mut lab,
                             &request,
                             &mut |value| {
@@ -301,11 +303,12 @@ pub(crate) fn eval_factors_inner(
                                 )> = out
                                     .into_iter()
                                     .map(|(k, rec)| {
-                                        let syms = alfars_lab::t2_weights::resolve_symbols(
-                                            &lab,
-                                            rec.instruments(),
-                                        )
-                                        .ok();
+                                        let syms =
+                                            alfars_lab::execution::t2_weights::resolve_symbols(
+                                                &lab,
+                                                rec.instruments(),
+                                            )
+                                            .ok();
                                         (k, rec, syms)
                                     })
                                     .collect();
@@ -382,14 +385,19 @@ pub(crate) fn eval_factors_inner(
             if let Some(first_prod) = produced.first() {
                 let lab = checked_lab(&inner_arc)?;
                 let first_insts = first_prod.1.instruments();
-                let shared_syms = alfars_lab::t2_weights::resolve_symbols(&lab, first_insts).ok();
+                let shared_syms =
+                    alfars_lab::execution::t2_weights::resolve_symbols(&lab, first_insts).ok();
                 produced
                     .iter()
                     .map(|(_, record)| {
                         if record.instruments() == first_insts {
                             shared_syms.clone()
                         } else {
-                            alfars_lab::t2_weights::resolve_symbols(&lab, record.instruments()).ok()
+                            alfars_lab::execution::t2_weights::resolve_symbols(
+                                &lab,
+                                record.instruments(),
+                            )
+                            .ok()
                         }
                     })
                     .collect()
@@ -456,7 +464,7 @@ pub(crate) fn factor_from_matrix_raw(
     let raw_dates: Vec<alfars_core::time::TradingDate> = date_strs
         .iter()
         .map(|d| {
-            alfars_lab::dataspec::parse_date(d)
+            alfars_lab::data::parse_date(d)
                 .map(|date| alfars_core::time::TradingDate::from_days(u64::from(date.days())))
                 .map_err(|e| PyValueError::new_err(format!("invalid date {d:?}: {e:?}")))
         })

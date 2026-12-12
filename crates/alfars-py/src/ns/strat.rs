@@ -459,7 +459,7 @@ impl PyStratNS {
         let resolved_mask = if let Some(&first_ref) = factor_refs.first()
             && (mask_expr.is_some() || mask_factor.is_some())
         {
-            alfars_lab::factor_postprocess::resolve_strat_mask(
+            alfars_lab::factors::postprocess::resolve_strat_mask(
                 &mut lab,
                 first_ref,
                 mask_expr.as_deref(),
@@ -485,7 +485,8 @@ impl PyStratNS {
             other => lab_err(other),
         })?;
         let symbols =
-            alfars_lab::t2_weights::resolve_symbols(&lab, &preview.signal.instruments).ok();
+            alfars_lab::execution::t2_weights::resolve_symbols(&lab, &preview.signal.instruments)
+                .ok();
         Ok(PyStratPreview {
             inner: preview,
             symbols,
@@ -600,9 +601,11 @@ impl PyStratNS {
                 }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
                 other => lab_err(other),
             })?;
-        let symbols =
-            alfars_lab::t2_weights::resolve_symbols(&lab, &research.baseline().signal.instruments)
-                .ok();
+        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
+            &lab,
+            &research.baseline().signal.instruments,
+        )
+        .ok();
         Ok(PyStratLgbmResearch {
             inner: research,
             symbols,
@@ -725,9 +728,11 @@ impl PyStratNS {
                 }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
                 other => lab_err(other),
             })?;
-        let symbols =
-            alfars_lab::t2_weights::resolve_symbols(&lab, &research.baseline().signal.instruments)
-                .ok();
+        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
+            &lab,
+            &research.baseline().signal.instruments,
+        )
+        .ok();
         Ok(PyStratLgbmResearch {
             inner: research,
             symbols,
@@ -890,9 +895,11 @@ impl PyStratNS {
             }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
             other => lab_err(other),
         })?;
-        let symbols =
-            alfars_lab::t2_weights::resolve_symbols(&lab, &research.baseline().signal.instruments)
-                .ok();
+        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
+            &lab,
+            &research.baseline().signal.instruments,
+        )
+        .ok();
         Ok(PyStratLgbmResearch {
             inner: research,
             symbols,
@@ -1052,7 +1059,7 @@ impl PyStratNS {
                 }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
                 other => lab_err(other),
             })?;
-            let symbols = alfars_lab::t2_weights::resolve_symbols(
+            let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
                 &lab,
                 &research.baseline().signal.instruments,
             )
@@ -1167,7 +1174,8 @@ impl PyStratNS {
                 other => lab_err(other),
             })?;
             let symbols =
-                alfars_lab::t2_weights::resolve_symbols(&lab, research.instruments()).ok();
+                alfars_lab::execution::t2_weights::resolve_symbols(&lab, research.instruments())
+                    .ok();
             Ok::<_, PyErr>((research, symbols))
         })?;
         Ok(PyOnlineExpertResult {

@@ -1,4 +1,4 @@
-//! Pure-Rust end-to-end integration tests for `alfars_lab::pipeline_runner::PipelineRunner`
+//! Pure-Rust end-to-end integration tests for `alfars_lab::pipeline::runner::PipelineRunner`
 //! (`run`, `predict_live`, `run_pseudo_prod`, and `audit_truncation_table` with `tol = 0.0`)
 //! — ZERO PyO3, ZERO Python runtime.
 //!
@@ -13,16 +13,16 @@ use chrono::{Datelike, Duration, NaiveDate};
 use alfars_book::PortfolioMode;
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
-use alfars_lab::dataspec::{DirectLabOptions, cutoff_date_to_timestamp};
-use alfars_lab::live_predict::UnknownInitialPolicy;
-use alfars_lab::pipeline::{LinearSpec, ModelSpec, PipelineSpec, UniverseSpecDto};
-use alfars_lab::pipeline_runner::{
+use alfars_lab::data::{DirectLabOptions, cutoff_date_to_timestamp};
+use alfars_lab::execution::reports::ExecutionSpec;
+use alfars_lab::execution::t2_weights::format_ymd;
+use alfars_lab::modeling::research_opt::{ResearchCovModel, ResearchOptSolver, ResearchOptSpec};
+use alfars_lab::pipeline::live_predict::UnknownInitialPolicy;
+use alfars_lab::pipeline::runner::{
     PipelineBookConfig, PipelineLiveOptions, PipelineRunOptions, PipelineRunner, PseudoProdRequest,
     RawMatrix, TruncationTableAuditOptions, naive_window_to_date_range,
 };
-use alfars_lab::reports::ExecutionSpec;
-use alfars_lab::research_opt::{ResearchCovModel, ResearchOptSolver, ResearchOptSpec};
-use alfars_lab::t2_weights::format_ymd;
+use alfars_lab::pipeline::{LinearSpec, ModelSpec, PipelineSpec, UniverseSpecDto};
 use alfars_strat::LiveRefitMode;
 
 /// Build a deterministic synthetic business-day calendar.

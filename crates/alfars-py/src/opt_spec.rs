@@ -43,8 +43,8 @@ fn opt_spec_err(e: alfars_lab::LabError) -> PyErr {
 #[pyclass(name = "BookSpec", from_py_object)]
 #[derive(Clone)]
 pub struct PyBookSpec {
-    pub(super) inner: alfars_lab::research_opt::ResearchOptSpec,
-    pub(super) extras: alfars_lab::research_opt::ResearchOptExtras,
+    pub(super) inner: alfars_lab::modeling::research_opt::ResearchOptSpec,
+    pub(super) extras: alfars_lab::modeling::research_opt::ResearchOptExtras,
 }
 
 #[pymethods]
@@ -145,15 +145,15 @@ impl PyBookSpec {
         solver_tol: f64,
         solver_max_iter: usize,
     ) -> PyResult<Self> {
-        let mut extras = alfars_lab::research_opt::ResearchOptExtras::default();
-        let solver_val =
-            alfars_lab::research_opt::ResearchOptSolver::parse(solver).map_err(opt_spec_err)?;
+        let mut extras = alfars_lab::modeling::research_opt::ResearchOptExtras::default();
+        let solver_val = alfars_lab::modeling::research_opt::ResearchOptSolver::parse(solver)
+            .map_err(opt_spec_err)?;
         let mode_val = alfars_book::prep::PortfolioMode::parse(mode)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let alpha_val = alfars_book::prep::AlphaTransform::parse(alpha_transform)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let cov_val =
-            alfars_lab::research_opt::ResearchCovModel::parse(covariance).map_err(opt_spec_err)?;
+        let cov_val = alfars_lab::modeling::research_opt::ResearchCovModel::parse(covariance)
+            .map_err(opt_spec_err)?;
         let disq_val = alfars_book::prep::DisqualifiedPolicy::parse(disqualified_policy)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
@@ -429,18 +429,20 @@ impl PyBookSpec {
                 "BookSpec: pass either risk_budgets= or group_risk_budgets=, not both",
             ));
         }
-        let mut risk_budgets_spec: Option<alfars_lab::research_opt::RiskBudgetsSpec> =
+        let mut risk_budgets_spec: Option<alfars_lab::modeling::research_opt::RiskBudgetsSpec> =
             match risk_budgets {
                 None => None,
                 Some(obj) if obj.is_none() => None,
                 Some(obj) => {
                     if let Ok(s) = obj.extract::<String>() {
                         if s.trim() == "equal" {
-                            Some(alfars_lab::research_opt::RiskBudgetsSpec::Equal)
+                            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Equal)
                         } else if s.trim() == "equal_group" {
-                            Some(alfars_lab::research_opt::RiskBudgetsSpec::EqualGroup)
+                            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::EqualGroup)
                         } else {
-                            Some(alfars_lab::research_opt::RiskBudgetsSpec::Field(s))
+                            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Field(
+                                s,
+                            ))
                         }
                     } else if let Ok(f) = obj.extract::<PyRef<'_, PyFactor>>() {
                         extras.risk_budgets_plane =
@@ -456,7 +458,7 @@ impl PyBookSpec {
                             }
                             m.insert(k.extract::<String>()?, v.extract::<f64>()?);
                         }
-                        Some(alfars_lab::research_opt::RiskBudgetsSpec::Map(m))
+                        Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Map(m))
                     } else if pyo3::types::PyModule::import(obj.py(), "collections.abc")
                         .and_then(|abc| abc.getattr("Mapping"))
                         .and_then(|cls| obj.is_instance(&cls))
@@ -472,7 +474,7 @@ impl PyBookSpec {
                             }
                             m.insert(k.extract::<String>()?, v.extract::<f64>()?);
                         }
-                        Some(alfars_lab::research_opt::RiskBudgetsSpec::Map(m))
+                        Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Map(m))
                     } else if !obj.is_instance_of::<pyo3::types::PyBytes>()
                         && !obj.is_instance_of::<pyo3::types::PyBool>()
                     {
@@ -493,7 +495,9 @@ impl PyBookSpec {
                             }
                             Ok::<_, PyErr>(seq)
                         })?;
-                        Some(alfars_lab::research_opt::RiskBudgetsSpec::Vector(vec))
+                        Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Vector(
+                            vec,
+                        ))
                     } else {
                         return Err(PyTypeError::new_err(
                             "risk_budgets must be 'equal', 'equal_group', field/Expr str, Factor, Mapping[str, float], Sequence[float], or None",
@@ -549,7 +553,8 @@ impl PyBookSpec {
                 })?;
                 m.insert(ks, fv);
             }
-            risk_budgets_spec = Some(alfars_lab::research_opt::RiskBudgetsSpec::GroupMap(m));
+            risk_budgets_spec =
+                Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::GroupMap(m));
         }
 
         // AF-143: normalize rebalance_anchor ('YYYYMMDD', 'YYYY-MM-DD', int, datetime.date -> canonical YYYY-MM-DD).
@@ -569,7 +574,7 @@ impl PyBookSpec {
             Option<String>,
             Option<Vec<f64>>,
             Option<std::collections::BTreeMap<String, f64>>,
-            Option<alfars_lab::research_opt::LaggedPlaneInput>,
+            Option<alfars_lab::modeling::research_opt::LaggedPlaneInput>,
         );
         let parse_time_varying_scalar = |arg: Option<&Bound<'_, PyAny>>,
                                          name: &str|
@@ -634,7 +639,7 @@ impl PyBookSpec {
         ) = parse_time_varying_scalar(gross_limit, "gross_limit")?;
         extras.gross_limit_plane = gross_limit_plane;
 
-        let mut inner = alfars_lab::research_opt::ResearchOptSpec {
+        let mut inner = alfars_lab::modeling::research_opt::ResearchOptSpec {
             solver: solver_val,
             mode: mode_val,
             mask_expr,
@@ -821,24 +826,26 @@ impl PyBookSpec {
     #[getter]
     fn risk_budgets(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.inner.risk_budgets {
-            None | Some(alfars_lab::research_opt::RiskBudgetsSpec::GroupMap(_)) => Ok(py.None()),
-            Some(alfars_lab::research_opt::RiskBudgetsSpec::Equal) => {
+            None | Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::GroupMap(_)) => {
+                Ok(py.None())
+            }
+            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Equal) => {
                 Ok("equal".into_pyobject(py)?.into_any().unbind())
             }
-            Some(alfars_lab::research_opt::RiskBudgetsSpec::EqualGroup) => {
+            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::EqualGroup) => {
                 Ok("equal_group".into_pyobject(py)?.into_any().unbind())
             }
-            Some(alfars_lab::research_opt::RiskBudgetsSpec::Field(s)) => {
+            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Field(s)) => {
                 Ok(s.clone().into_pyobject(py)?.into_any().unbind())
             }
-            Some(alfars_lab::research_opt::RiskBudgetsSpec::Map(m)) => {
+            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Map(m)) => {
                 let d = PyDict::new(py);
                 for (k, v) in m {
                     d.set_item(k, *v)?;
                 }
                 Ok(d.into_any().unbind())
             }
-            Some(alfars_lab::research_opt::RiskBudgetsSpec::Vector(v)) => {
+            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::Vector(v)) => {
                 Ok(v.clone().into_pyobject(py)?.into_any().unbind())
             }
         }
@@ -846,7 +853,7 @@ impl PyBookSpec {
     #[getter]
     fn group_risk_budgets(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.inner.risk_budgets {
-            Some(alfars_lab::research_opt::RiskBudgetsSpec::GroupMap(m)) => {
+            Some(alfars_lab::modeling::research_opt::RiskBudgetsSpec::GroupMap(m)) => {
                 let d = PyDict::new(py);
                 for (k, v) in m {
                     d.set_item(k, *v)?;
@@ -1082,7 +1089,7 @@ impl PyBookSpec {
 /// daily diagnostics, summary statistics, and direct `lab.backtest(opt_res, ...)` interop.
 #[pyclass(name = "OptResult", frozen)]
 pub struct PyOptResult {
-    pub(super) inner: alfars_lab::research_opt::ResearchOptResult,
+    pub(super) inner: alfars_lab::modeling::research_opt::ResearchOptResult,
 }
 
 #[pymethods]
@@ -1487,7 +1494,7 @@ impl PyOptResult {
                     .ok_or_else(|| {
                         PyValueError::new_err(format!(
                             "{arg} {} not found in OptResult dates",
-                            alfars_lab::t2_weights::format_ymd(d)
+                            alfars_lab::execution::t2_weights::format_ymd(d)
                         ))
                     })
             }

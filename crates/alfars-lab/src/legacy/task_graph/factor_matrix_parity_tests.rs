@@ -28,7 +28,7 @@ mod research_driver {
     use super::super::scheduler;
     use super::super::tushare_hooks::LegacyLabDataExt;
     use crate::error::LabError;
-    use crate::factor_matrix::{
+    use crate::factors::matrix::{
         FactorMatrixCandidate, FactorMatrixFailure, FactorMatrixOutcome, FactorMatrixPanelMeta,
         FactorMatrixRequest, FactorMatrixResource, FactorMatrixTimings, FactorMatrixValue,
         FactorMatrixValueMeta, direction_of, run_factor_matrix,
@@ -854,7 +854,7 @@ mod tests {
     use super::super::records as legacy_records;
     use super::super::scheduler as legacy_scheduler;
     use super::super::tushare_hooks::LegacyLabDataExt;
-    use crate::factor_matrix::{
+    use crate::factors::matrix::{
         FactorMatrixCandidate, FactorMatrixRequest, FactorMatrixValue, run_factor_matrix,
     };
     use crate::session::AlfarsLab;

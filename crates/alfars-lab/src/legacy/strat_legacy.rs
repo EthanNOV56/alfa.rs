@@ -13,10 +13,10 @@ use alfars_strat::legacy::factor_warehouse::{
 
 use crate::error::LabError;
 use crate::modeling::lgbm::StratLgbmResearch;
-use crate::research_termination::{
+use crate::session::AlfarsLab;
+use crate::session::runtime::{
     invalid as termination_invalid, termination_policy_tag, write_sidecar_payload,
 };
-use crate::session::AlfarsLab;
 
 pub mod catalog;
 pub(crate) mod catalog_source;

@@ -432,7 +432,7 @@ pub(super) fn ts_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Timestamp> {
         ));
     }
     if let Ok(s) = obj.extract::<String>() {
-        let d = alfars_lab::dataspec::parse_date(&s)
+        let d = alfars_lab::data::parse_date(&s)
             .map_err(|e| PyValueError::new_err(format!("invalid date {s:?}: {e:?}")))?;
         let micros = u64::from(d.days())
             .checked_mul(86_400_000_000)
@@ -483,7 +483,7 @@ pub(super) fn date_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Date> {
         return Err(PyTypeError::new_err("bool is not a valid date"));
     }
     if let Ok(s) = obj.extract::<String>() {
-        return alfars_lab::dataspec::parse_date(&s)
+        return alfars_lab::data::parse_date(&s)
             .map_err(|e| PyValueError::new_err(format!("invalid date {s:?}: {e:?}")));
     }
     if let Ok(val) = obj.extract::<u64>() {
@@ -774,7 +774,7 @@ pub(crate) fn resolve_ic_source(
 pub(super) fn extract_tearsheet_data(
     report: &Bound<'_, PyDict>,
     ic_source: &str,
-) -> PyResult<alfars_lab::tearsheet::TearsheetData> {
+) -> PyResult<alfars_lab::execution::tearsheet::TearsheetData> {
     let eff_source = resolve_ic_source(report.as_any(), ic_source)?;
     let ic_key = match eff_source {
         "open" => "rank_ic_open",
@@ -847,7 +847,7 @@ pub(super) fn extract_tearsheet_data(
             .extract()?;
         deciles.push((key, nav));
     }
-    Ok(alfars_lab::tearsheet::TearsheetData {
+    Ok(alfars_lab::execution::tearsheet::TearsheetData {
         horizon,
         ic_dates,
         daily_ic,
@@ -890,8 +890,8 @@ pub(super) fn parse_warmup_arg(warmup: Option<&Bound<'_, PyAny>>) -> PyResult<(u
 
 pub(super) fn parse_role_thresholds(
     role_thresholds: Option<&Bound<'_, PyAny>>,
-) -> PyResult<alfars_lab::t2_weights::RoleThresholds> {
-    let mut parsed = alfars_lab::t2_weights::RoleThresholds::default();
+) -> PyResult<alfars_lab::execution::t2_weights::RoleThresholds> {
+    let mut parsed = alfars_lab::execution::t2_weights::RoleThresholds::default();
     if let Some(obj) = role_thresholds {
         let items = obj.call_method0("items").map_err(|_| {
             PyTypeError::new_err("role_thresholds must be a mapping of str -> float")
@@ -1453,7 +1453,7 @@ pub(super) fn extract_signal_matrix(
 
 pub(super) fn quantile_report_to_py_dict(
     py: Python<'_>,
-    report: &alfars_lab::t2_weights::QuantileBacktestReport,
+    report: &alfars_lab::execution::t2_weights::QuantileBacktestReport,
 ) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("n_dates_total", report.n_dates_total)?;
@@ -1530,10 +1530,12 @@ pub(super) fn quantile_report_to_py_dict(
     Ok(dict.into_any().unbind())
 }
 
-pub(super) fn parse_explicit_sizing(s: &str) -> PyResult<alfars_lab::t2_weights::ExplicitSizing> {
+pub(super) fn parse_explicit_sizing(
+    s: &str,
+) -> PyResult<alfars_lab::execution::t2_weights::ExplicitSizing> {
     match s {
-        "booksize" => Ok(alfars_lab::t2_weights::ExplicitSizing::Booksize),
-        "nav" => Ok(alfars_lab::t2_weights::ExplicitSizing::Nav),
+        "booksize" => Ok(alfars_lab::execution::t2_weights::ExplicitSizing::Booksize),
+        "nav" => Ok(alfars_lab::execution::t2_weights::ExplicitSizing::Nav),
         other => Err(PyValueError::new_err(format!(
             "unknown sizing {other:?} (expected 'booksize' or 'nav')"
         ))),
@@ -1579,7 +1581,7 @@ pub(super) fn parse_slippage_model(
 
 pub(super) fn explicit_report_to_py_dict(
     py: Python<'_>,
-    report: &alfars_lab::t2_weights::ExplicitWeightsReport,
+    report: &alfars_lab::execution::t2_weights::ExplicitWeightsReport,
 ) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item(
@@ -1613,9 +1615,9 @@ pub(super) fn resolve_backtest_window(
     let Some((start_s, end_s)) = window else {
         return Ok(None);
     };
-    let start_d = alfars_lab::dataspec::parse_date(start_s)
+    let start_d = alfars_lab::data::parse_date(start_s)
         .map_err(|e| PyValueError::new_err(format!("window[0]: {e:?}")))?;
-    let end_d = alfars_lab::dataspec::parse_date(end_s)
+    let end_d = alfars_lab::data::parse_date(end_s)
         .map_err(|e| PyValueError::new_err(format!("window[1]: {e:?}")))?;
     if start_d > end_d {
         return Err(PyValueError::new_err(format!(
@@ -1716,7 +1718,7 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
     }
     if obj.is_instance(&date_cls)? {
         let iso: String = obj.call_method0("isoformat")?.extract()?;
-        return alfars_lab::dataspec::parse_date(&iso)
+        return alfars_lab::data::parse_date(&iso)
             .map_err(|e| PyValueError::new_err(format!("{arg}: {e:?}")));
     }
     if obj.is_instance_of::<pyo3::types::PyBool>() {
@@ -1729,7 +1731,7 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
             )));
         }
         let s = format!("{:04}-{:02}-{:02}", iv / 10_000, (iv / 100) % 100, iv % 100);
-        return alfars_lab::dataspec::parse_date(&s)
+        return alfars_lab::data::parse_date(&s)
             .map_err(|e| PyValueError::new_err(format!("{arg}: {e:?}")));
     }
     if let Ok(s) = obj.extract::<String>() {
@@ -1744,7 +1746,7 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
         } else {
             trimmed.to_string()
         };
-        return alfars_lab::dataspec::parse_date(&norm)
+        return alfars_lab::data::parse_date(&norm)
             .map_err(|e| PyValueError::new_err(format!("{arg}: {e:?}")));
     }
     Err(PyTypeError::new_err(format!(
@@ -2045,7 +2047,7 @@ pub(super) fn extract_2d_bool(
 pub(crate) fn extract_factor_lagged_plane(
     factor: PyRef<'_, PyFactor>,
     name: String,
-) -> alfars_lab::research_opt::LaggedPlaneInput {
+) -> alfars_lab::modeling::research_opt::LaggedPlaneInput {
     let panel = factor.inner.panel();
     let values: Vec<f64> = panel
         .values
@@ -2056,7 +2058,7 @@ pub(crate) fn extract_factor_lagged_plane(
             _ => f64::NAN,
         })
         .collect();
-    alfars_lab::research_opt::LaggedPlaneInput {
+    alfars_lab::modeling::research_opt::LaggedPlaneInput {
         name,
         dates: factor.inner.dates().to_vec(),
         instruments: factor.inner.instruments().to_vec(),

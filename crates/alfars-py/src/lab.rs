@@ -82,7 +82,7 @@ pub(crate) struct LabSourceMeta {
 #[derive(Default)]
 pub(crate) struct LabSessionState {
     pub(crate) default_mask: Option<Py<PyAny>>,
-    pub(crate) default_execution: Option<alfars_lab::reports::ExecutionSpec>,
+    pub(crate) default_execution: Option<alfars_lab::execution::reports::ExecutionSpec>,
     pub(crate) data_range: Option<(NaiveDate, NaiveDate)>,
     pub(crate) field_universes: BTreeMap<String, String>,
     pub(crate) universe_specs: BTreeMap<String, UniverseSpec>,
@@ -581,7 +581,7 @@ impl PyLab {
         }
         // AF-099: Auto-configure workspace-level [trial_ledger] section from config TOML if present.
         if let Some(mut tl_cfg) =
-            alfars_lab::trial_ledger::load_trial_ledger_config_from_toml(&expanded)
+            alfars_lab::governance::trial_ledger::load_trial_ledger_config_from_toml(&expanded)
                 .map_err(map_ledger_err)?
         {
             if !tl_cfg.store_dir.as_os_str().is_empty() {
@@ -945,7 +945,7 @@ impl PyLab {
             .into_iter()
             .map(alfars_core::ids::InstrumentId::new)
             .collect();
-        alfars_lab::t2_weights::resolve_symbols(&lab, &ids).map_err(lab_err)
+        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &ids).map_err(lab_err)
     }
 
     // -----------------------------------------------------------------------

@@ -110,13 +110,15 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-    subgraph CORE["L3 Depth-2 · alfars-lab Core (Acyclic 29-Module Rust 2024 DAG · 0/19 Legacy Consumed · #![forbid(unsafe_code)])"]
-        s0["Stratum 0 · Pure Leaves (error · parallel · config · gates · ops · release · research · research_termination · reports)"]
-        s1["Stratum 1 · Data & Factor Plane (dataspec · ephemeral_eval · factor_library · factor_cache · factor_postprocess · factor_matrix · factor_corr)"]
-        s2["Stratum 2 · Modeling & Optimization (ml_bundle · daily_styles · research_opt)"]
-        s3["Stratum 3 · Execution & Reporting (t2_weights · pseudo_prod_intraday · tearsheet)"]
-        s4["Stratum 4 · Governance & Serving (trial_ledger · declarative_warehouse · factor_board)"]
-        s5["Stratum 5 · Session & Pipeline Sink (session [AlfarsLab + LegacySessionSlots] · pipeline · pipeline_runner · live_predict)"]
+    subgraph CORE["L3 Depth-2 · alfars-lab Core (11 Top-Level Files · 7 Domain Subtrees · 0 Cycles · 0 Legacy · #![forbid(unsafe_code)])"]
+        s0["Foundation Leaves (error · parallel)"]
+        s1["Data Plane (data::{data_env, dataspec, ephemeral_eval, factor_record, panel_assembly, panel_lineage})"]
+        s2["Session Plane (session::{gates, runtime, state, lab, lifecycle})"]
+        s3["Factors Plane (factors::{library, cache, matrix/*, postprocess_kernel, postprocess, corr})"]
+        s4["Execution & Reporting (execution::{intraday, reports, tearsheet, t2_weights/*})"]
+        s5["Modeling & Optimization (modeling::{label, preview, linear, online, lgbm, ml_bundle, research_opt/*})"]
+        s6["Governance & Serving (governance::{trial_ledger, warehouse_diag, warehouse_eval, declarative_warehouse, factor_board})"]
+        s7["Pipeline Sink (pipeline::{spec, live_predict, runner/*})"]
 
         s1 --> s0
         s2 --> s0
@@ -126,104 +128,161 @@ flowchart TB
         s3 --> s2
         s4 --> s0
         s4 --> s1
+        s4 --> s2
         s4 --> s3
         s5 --> s0
         s5 --> s1
         s5 --> s2
         s5 --> s3
         s5 --> s4
+        s6 --> s0
+        s6 --> s1
+        s6 --> s2
+        s6 --> s3
+        s6 --> s4
+        s7 --> s0
+        s7 --> s1
+        s7 --> s2
+        s7 --> s3
+        s7 --> s4
+        s7 --> s5
+        s7 --> s6
     end
 
     subgraph LEGACY["alfars-lab::legacy (7 One-Way Quarantined Subtrees · Allowlist: alfars · alfars-distributed · alfars-py · alfars-server)"]
-        ltg["legacy::task_graph (scheduler · records · stage_cache · package · paper · mine_phase)"]
-        lfw["legacy::factor_warehouse (factor_warehouse* · factor_onboarding* · factor_research)"]
-        lst["legacy::strat_legacy (strat_catalog* · strat_lgbm* · strat_linear/online/library/preview/run)"]
-        lop["legacy::opt_portfolio_legacy (opt_run · controlled_opt* · portfolio_run)"]
-        lex["legacy::execution_legacy (account_backtest)"]
-        lmn["legacy::local_mine_legacy (local_mine · local_mine_inputs)"]
+        ltg["legacy::task_graph (scheduler · records · stage_cache · lab_methods · tushare_hooks)"]
+        lfw["legacy::factor_warehouse (factor_warehouse · onboarding · research · streamed · nonevaluable)"]
+        lst["legacy::strat_legacy (catalog · catalog_source · feature_columns · library · run · lgbm_research/*)"]
+        lop["legacy::opt_portfolio_legacy (opt_run · portfolio_run · real_opt_fixture)"]
+        lex["legacy::execution_legacy (account_backtest · package · paper)"]
+        lmn["legacy::local_mine_legacy (local_mine · inputs · mine_phase)"]
         lrb["legacy::research_bundle_legacy (research_bundle · transport [Linux zip/crc32fast])"]
     end
 
-    ltg --> s5
-    lfw --> s5
-    lst --> s5
-    lop --> s5
-    lex --> s5
-    lmn --> s5
-    lrb --> s5
+    ltg --> s2
+    lfw --> s2
+    lst --> s2
+    lop --> s2
+    lex --> s2
+    lmn --> s2
+    lrb --> s2
     lrb --> s0
 ```
 
 ```text
-crates/alfars-lab/src/               # Target Rust 2024 Layout (0 mod.rs · 0 pub use * · 0 #[path] · 0 SCCs)
-├── lib.rs                           # `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet (15/21 — 4th L3 crate!), explicit core re-exports only (0 legacy root re-exports)
-│
-├── # Stratum 0 — Pure Leaves (9 modules · 0 legacy imports)
+crates/alfars-lab/src/               # Reorganized Rust 2024 Layout (11 top-level files · 0 single-file dirs · max 1,619 prod LOC · 0 mod.rs · 0 pub use * · 0 #[path] · 0 SCCs)
+├── lib.rs                           # `#![forbid(unsafe_code)]`, explicit core re-exports only (0 legacy root re-exports, 0 flat module aliases)
 ├── error.rs                         # [Pure Leaf] `LabError` (owns `ResearchBundleError`; decoupled from `t4` legacy)
 ├── parallel.rs                      # [Pure Leaf] `Workers`, `ResearchPool` thread-budgeting lifted from `strat_lgbm_research`
-├── config.rs                        # Pruned active research configuration DTOs (dead B4/B5 scaffolds deleted)
-├── gates.rs                         # Operational gate verdicts, preflight checks & reports
-├── ops.rs                           # Pruned active telemetry / operational records (dead B4/B5 scaffolds deleted)
-├── release.rs                       # Deployment / release & rollback record contracts
-├── research.rs                      # Pruned active research batch control specs (dead B4/B5 scaffolds deleted)
-├── research_termination.rs          # Atomic termination policy & sidecar writer via L1 `write_bytes_atomic`
-├── reports.rs                       # `ContractMultiplierSpec`, `resolve_contract_multipliers` & declarative report DTOs
 │
-├── # Stratum 1 — Data & Factor Plane (7 modules · 0 legacy imports)
-├── dataspec.rs                      # Declarative `DataSpec` panel binding & PIT window validation (std `HashMap`, byte scanner)
-├── ephemeral_eval.rs                # Zero-disk ephemeral expression panel evaluation over L2 `alfars-expr`
-├── factor_library.rs                # Curated static factor library catalog assets
-├── factor_cache.rs                  # Content-hashed factor value caching (L0a `Sha256Sink`, legacy seam removed)
-├── factor_postprocess.rs            # Cross-sectional postprocessing orchestration & `SessionCachedPostprocess`
-├── factor_matrix.rs                 # Parallel multi-factor matrix evaluation (legacy seam removed)
-├── factor_corr.rs                   # Pairwise factor correlation matrix computation & report
+├── session.rs                       # Session domain facade (`AlfarsLab`, caches, `LegacySessionSlots`, `TushareLegacyHooks`)
+├── session/                         # 5 cohesive subfiles (0 single-file dirs)
+│   ├── gates.rs                     # Operational gate verdicts, preflight checks & reports
+│   ├── runtime.rs                   # Telemetry/watchdog/incident (`ops`), release/rollback records, and termination sidecar helpers
+│   ├── state.rs                     # Session cache/hook/slot state carriers (`DynamicUniverseDef`, `IndustrySpec`, `CachedMarket`, `LegacySessionSlots`, `TushareLegacyHooks`)
+│   ├── lab.rs                       # `AlfarsLab` struct, constructors (`new`, `from_data_spec_direct`, `from_parquet_direct`, `from_data_table`), internal accessors
+│   └── lifecycle.rs                 # PIT `cutoff`/`generation` & window lifecycle, caches (`clear_session_caches`), gates/deploy/watchdog, catalog/styles/ledger/warehouse hooks, prod modes
 │
-├── # Stratum 2 — Modeling & Optimization (3 modules · 0 legacy imports)
-├── ml_bundle.rs                     # Desensitized `.npy` bundle export/import (CS via `alfars-expr::kernels::cs`, `0o600` atomic `private_key.json`, `O_NOFOLLOW`)
-├── daily_styles.rs                  # Daily style descriptor orchestration over L2 `alfars-risk`
-├── research_opt.rs                  # Declarative research optimization orchestration over L2 `alfars-book`
+├── data.rs                          # Declarative data domain facade
+├── data/                            # 6 cohesive subfiles (replaces former 1-file `dataspec/` subdir)
+│   ├── ephemeral_eval.rs            # Zero-disk ephemeral expression panel evaluation over L2 `alfars-expr`
+│   ├── dataspec.rs                  # Declarative `DataSpec` panel binding & PIT window validation (std `HashMap`, byte scanner)
+│   ├── data_env.rs                  # `LabDataEnv`, date/universe parsers, on-demand column sync/materialization, `FactorDataRefs`
+│   ├── panel_lineage.rs             # Wire-identical `NamedDataVersion`, `StablePanelVersion`, `FactorPanelLineage`, revision chains & `factor_market_role`
+│   ├── factor_record.rs             # `FactorValueProvenance` and `FactorValueRecord` wire carriers & validation/rehydration
+│   └── panel_assembly.rs            # Shared factor panel resolution, chunked materialization & `assemble_factor_panel`
 │
-├── # Stratum 3 — Execution & Reporting (3 modules · 0 legacy imports)
-├── t2_weights.rs                    # Explicit-weight execution caching via L1 `write_bytes_atomic` & PIT cost helpers
-├── pseudo_prod_intraday.rs          # Intraday replay & rebalance step orchestration over L2 `alfars-executor`
-├── tearsheet.rs                     # Pure-Rust HTML/SVG tearsheet renderer over L2 `alfars-diag`
+├── factors.rs                       # Declarative factor domain facade
+├── factors/                         # 6 files + 4-file `matrix/` subdir
+│   ├── library.rs                   # Curated static factor library catalog assets (`assets/factor_library/daily-v1.json`)
+│   ├── cache.rs                     # Content-addressed `.afac` factor disk cache (L0a `Sha256Sink` + L1 LZ4/atomic writes)
+│   ├── matrix.rs                    # Parallel multi-factor matrix & dynamic universe facade
+│   ├── matrix/                      # 4 cohesive subfiles (`types <- universe <- {eval, raw}`)
+│   │   ├── types.rs                 # Request/outcome DTOs, label-only operator firewall, budget sizing & fingerprinting
+│   │   ├── universe.rs              # Primary OHLCV presence masking, inline dynamic universe planning & `eval_universe_mask(s)_matrix`
+│   │   ├── eval.rs                  # Shared-panel parallel `run_factor_matrix` evaluator
+│   │   └── raw.rs                   # Unlagged `eval_raw_factor_matrix(_many)`, `plan_field_chunks`, lagged alignment & dynamic members
+│   ├── postprocess_kernel.rs        # Pure stateless postprocess specs, $O(N)$ FWL row kernels & folded `daily_styles` preconditions
+│   ├── postprocess.rs               # Session-bound cross-sectional postprocessing orchestration (`postprocess_factor*`, `resolve_strat_mask`)
+│   └── corr.rs                      # Pairwise cross-sectional factor correlation matrix computation & report
 │
-├── # Stratum 4 — Governance & Serving (3 modules · 0 legacy imports)
-├── trial_ledger.rs                  # L1 `ExclusiveFileLock`-protected 3-ledger multi-testing governance (BH/BY-FDR, DSR, unseal)
-├── declarative_warehouse.rs         # Batch runner, `LabWindowGuard`, policy revision & HTML/MD reports over L3 `alfars-warehouse::declarative`
-├── factor_board.rs                  # Hardened read-only HTTP/1.1 `FactorBoardServer` (tracked worker pool, Host guard, Slowloris deadline, `Arc::ptr_eq` cache)
+├── modeling.rs                      # Declarative modeling, ML bundle & optimization domain facade
+├── modeling/                        # 7 files + 3-file `research_opt/` subdir
+│   ├── label.rs                     # Forward-return label panel evaluation & evidence wire carriers
+│   ├── preview.rs                   # Walk-forward signal preview (`StratPreview`)
+│   ├── linear.rs                    # Regularized linear walk-forward & live-row synthesis
+│   ├── online.rs                    # Online expert stacking walk-forward & live-row inference
+│   ├── lgbm.rs                      # Declarative LightGBM walk-forward & live-row modeling
+│   ├── ml_bundle.rs                 # Desensitized `.npy` bundle export/import (CS via `alfars-expr::kernels::cs`)
+│   ├── research_opt.rs              # Declarative research optimization & closed-loop backtest facade
+│   └── research_opt/                # 3 cohesive subfiles (`spec <- solve <- runner`)
+│       ├── spec.rs                  # `ResearchOptSpec`, solver/covariance/risk-budget enums & result/diagnostic carriers
+│       ├── solve.rs                 # Lagged context preloading, masked covariance & single-date solver dispatch
+│       └── runner.rs                # Causal rebalance scheduling, `run_research_opt` & `run_closed_loop_opt_backtest`
 │
-├── # Stratum 5 — Top-Level Session & Pipeline Sink (4 modules · 0 legacy imports)
-├── session.rs                       # Core `AlfarsLab`, PIT `cutoff` & monotonic `generation`, `pub(crate) LegacySessionSlots`, Stage-2 absorbed session APIs
-├── pipeline.rs                      # Declarative `Pipeline` specification & validation
-├── pipeline_runner.rs               # Pure-Rust `PipelineRunner` + Stage-2 `run_pipelines_batch`, `audit_parity_for_lab`, `audit_truncation_for_lab`
-├── live_predict.rs                  # `predict_live` & `run_pseudo_prod` orchestration
+├── execution.rs                     # Execution, explicit-weight/quantile backtest & tearsheet domain facade
+├── execution/                       # 4 files + 5-file `t2_weights/` subdir
+│   ├── intraday.rs                  # Intraday replay & rebalance step orchestration over L2 `alfars-executor`
+│   ├── reports.rs                   # `ContractMultiplierSpec`, `ExecutionSpec`, `slice_backtest` & comparison report DTOs
+│   ├── tearsheet.rs                 # Pure-Rust HTML/SVG tearsheet renderer over L2 `alfars-diag`
+│   ├── t2_weights.rs                # Explicit-weights, quantile backtest & market panel facade + unit tests
+│   └── t2_weights/                  # 5 cohesive subfiles (`types <- market <- explicit <- quantile_types <- quantiles`)
+│       ├── types.rs                 # Explicit-weights request/report DTOs, binary market codec, lookahead & validation
+│       ├── market.rs                # Market panel loading, backward adjustment, source fingerprinting & `load_market_panel`
+│       ├── explicit.rs              # `T1`/`T2` execution kernels, NAV summaries, `run_explicit_weights` & `run_signal_backtest`
+│       ├── quantile_types.rs        # Quantile DTOs, shared long-only market prep, compact summaries & IC decay
+│       └── quantiles.rs             # Parallel `run_quantile_backtest(_many, _many_ext)` runner
 │
-├── # One-Way Policy-Quarantined Legacy Sink (7 subtrees · 17 upstream allowlists confined here)
-├── legacy.rs                        # Policy-guarded root; zero core back-edges; `legacy_forbid_inherent_impls` locked on all core nominal types
-└── legacy/
-    ├── task_graph.rs                # `scheduler` (`run_book` migrated onto core `alfars-book`), `records`, `records_stage_cache`, `research_stage_cache`, `package`, `paper`, `mine_phase`; `LegacyLabTaskGraphExt`
-    ├── factor_warehouse.rs          # `factor_warehouse*`, `factor_onboarding*`, `factor_research`; `LegacyLabWarehouseExt`
-    ├── strat_legacy.rs              # `strat_catalog*`, `strat_lgbm*`, `strat_linear`/`online`/`library`/`preview`/`run`/`fitted_scores`/`benchmarks`/`allocation`/`spill`; `LegacyLabStratExt`
-    ├── opt_portfolio_legacy.rs      # `opt_run`, `controlled_opt*`, `portfolio_run`; `LegacyLabOptExt`
-    ├── execution_legacy.rs          # `account_backtest`; `LegacyLabExecutionExt`
-    ├── local_mine_legacy.rs         # `local_mine`, `local_mine_inputs`; `LegacyLabMineExt`
-    └── research_bundle_legacy.rs    # `research_bundle`, Linux `research_bundle_transport` (`zip`/`crc32fast`) & non-Linux stub; `LegacyLabBundleExt`
-crates/alfars-lab/tests/             # Offline external suites wired into Makefile & CI alongside `--lib`
-└── public_api_contract.rs           # Offline external public-API contract suite (Stage 1b) + existing offline integration tests
+├── governance.rs                    # Research governance & read-only serving domain facade
+├── governance/                      # 5 cohesive subfiles (replaces former 1-file `declarative_warehouse/` subdir)
+│   ├── trial_ledger.rs              # Multi-testing governance (`TrialLedger`: BH/BY-FDR, DSR, test-unseal audit)
+│   ├── warehouse_diag.rs            # Train-only warehouse diagnostics (distribution, quantiles, IC decay, nearest peers)
+│   ├── warehouse_eval.rs            # `LabWindowGuard`, hygiene/truncation checks, alpha quantile eval & MD/HTML renderers
+│   ├── declarative_warehouse.rs     # Active Train-only batch runner, policy revision & catalog export over L3 `alfars-warehouse`
+│   └── factor_board.rs              # Read-only HTTP/1.1 `FactorBoardServer` (`assets/factor_board.html`)
+│
+├── pipeline.rs                      # Declarative `Pipeline` & execution runtime domain facade
+├── pipeline/                        # 3 files + 8-file `runner/` subdir
+│   ├── spec.rs                      # `PipelineSpec`, model/blend/universe DTOs, canonical JSON & matrix comparison helpers
+│   ├── live_predict.rs              # Live prediction result canonicalization, max-weight caps & single-step opt solver
+│   ├── runner.rs                    # Pure-Rust `PipelineRunner` facade
+│   └── runner/                      # 8 cohesive subfiles (`helpers <- {parity, live, pseudo_types, types} <- pseudo_prod / execute <- audit`)
+│       ├── helpers.rs               # Book/model/execution spec parsers, external factor alignment & universe registration
+│       ├── parity.rs                # Detailed matrix, universe & callback parity comparators
+│       ├── live.rs                  # `HoistedLiveContext`, `build_hoisted_live_context_pure` & `evaluate_live_step_from_hoisted`
+│       ├── pseudo_types.rs          # Pseudo-production target LRU cache, Arrow routing extraction & replay DTOs
+│       ├── pseudo_prod.rs           # Chronological day-by-day `run_pseudo_prod_pure` replay & settlement loop
+│       ├── types.rs                 # `PipelineModelOutput`, `PipelineSignalOutput`, run/live/truncation options & helpers
+│       ├── execute.rs               # `PipelineRunner::run` end-to-end execution stage & signal/opt fingerprinting
+│       └── audit.rs                 # `PipelineRunner::{predict_live, run_pseudo_prod, audit_truncation_table}`
+│
+├── legacy.rs                        # One-way policy-quarantined legacy root (0 core back-edges; `legacy_forbid_inherent_impls` locked)
+└── legacy/                          # 7 quarantined subtrees (17 upstream allowlists confined here)
+    ├── task_graph.rs                # `scheduler`, `records`, `records/stage_cache`, `research_stage_cache`, `lab_methods`, `tushare_hooks`; `LegacyLab{Data,TaskGraph}Ext`
+    ├── factor_warehouse.rs          # `onboarding`, `research`, `streamed`, `nonevaluable`; `LegacyLabWarehouseExt`
+    ├── strat_legacy.rs              # `catalog`, `catalog_source`, `feature_columns`, `library`, `run`, `lgbm_research/*`; `LegacyLabStratExt`
+    ├── opt_portfolio_legacy.rs      # `opt_run`, `portfolio_run`, `real_opt_fixture`; `LegacyLabOptExt`
+    ├── execution_legacy.rs          # `account_backtest`, `package`, `paper`; `LegacyLabExecutionExt`
+    ├── local_mine_legacy.rs         # `local_mine`, `inputs`, `mine_phase`; `LegacyLabMineExt`
+    └── research_bundle_legacy.rs    # `research_bundle`, Linux `transport` (`zip`/`crc32fast`) & `transport_unsupported`; `LegacyLabBundleExt`
+crates/alfars-lab/tests/             # Offline external integration suites
+└── *.rs                             # 9 offline integration suites (`dataspec`, `declarative_warehouse`, `factor_board`, `factor_library_catalog`, `lab_core`, `pipeline`, `pipeline_runner`, `pseudo_prod_intraday`, `warehouse_diagnostics`) + `public_api_contract.rs` (Stage 1b)
 ```
 
 ### Internal Acyclic Dependency Rules
 
-- **Strict Stratified Core DAG (`0` cycles)**:
-  - **Stratum 0** (`error`, `parallel`, `config`, `gates`, `ops`, `release`, `research`, `research_termination`, `reports`): `error` and `parallel` have `0` internal dependencies; remaining Stratum-0 leaves depend at most on `error`.
-  - **Stratum 1** (`dataspec`, `ephemeral_eval`, `factor_library`, `factor_cache`, `factor_postprocess`, `factor_matrix`, `factor_corr`) → Stratum 0 (and strictly acyclic intra-stratum edges: `dataspec` ← `{ephemeral_eval, factor_cache, factor_postprocess}` ← `factor_matrix` ← `factor_corr`).
-  - **Stratum 2** (`ml_bundle`, `daily_styles`, `research_opt`) → Stratum 0–1 (strictly orthogonal peers: `ml_bundle ⊥ daily_styles ⊥ research_opt`).
-  - **Stratum 3** (`t2_weights`, `pseudo_prod_intraday`, `tearsheet`) → Stratum 0–2 (`pseudo_prod_intraday ⊥ tearsheet`).
-  - **Stratum 4** (`trial_ledger`, `declarative_warehouse`, `factor_board`) → Stratum 0–3 (`trial_ledger ⊥ factor_board`; `factor_board` → `declarative_warehouse` read-only view only).
-  - **Stratum 5** (`session`, `pipeline`, `pipeline_runner`, `live_predict`) → Stratum 0–4 (`session` ← `pipeline` ← `{pipeline_runner, live_predict}`).
+- **Strict Acyclic File/Submodule Core DAG (`0` cycles across all `66` core files)**:
+  - **Foundation leaves (`error`, `parallel`)**: `error` has `0` internal deps; `parallel` depends only on `error`.
+  - **Data plane (`data/*`)**: `ephemeral_eval <- dataspec`, `data_env <- panel_lineage <- factor_record`, `data_env <- panel_assembly`; depends only on `{error, parallel}`.
+  - **Pure cross-domain leaves (`factors::library`, `factors::postprocess_kernel`, `governance::trial_ledger`)**: zero dependency on `session::{lab, lifecycle}` (`postprocess_kernel` imports only `session::state::IndustrySpec`), allowing `session::lifecycle` to orchestrate them with `0` file-level cycles.
+  - **Session plane (`session/*`)**: `gates <- runtime`, `state <- lab <- lifecycle`.
+  - **Factors (`factors/*`)**: `postprocess_kernel <- cache`, `matrix/{types <- universe <- {eval, raw}}`, `{postprocess_kernel, cache, matrix} <- postprocess <- corr`.
+  - **Execution (`execution/*`)**: `intraday`, `reports`, `tearsheet`, and `t2_weights/{types <- market <- explicit <- quantile_types <- quantiles}`.
+  - **Modeling (`modeling/*`)**: `{label, preview, linear, online, lgbm, ml_bundle}` and `research_opt/{spec <- solve <- runner}`.
+  - **Governance (`governance/*`)**: `{trial_ledger, warehouse_diag, warehouse_eval} <- declarative_warehouse <- factor_board`.
+  - **Pipeline sink (`pipeline/*`)**: `{spec, live_predict}` and `runner/{helpers <- {parity, live, pseudo_types, types} <- pseudo_prod / execute <- audit}`.
 - **One-Way Legacy Quarantine**:
-  - `legacy::*` may depend on core Strata 0–5 (attaching to `AlfarsLab` strictly via `LegacyLab*Ext` traits and `pub(crate)` `LegacySessionSlots` / accessors).
+  - `legacy::*` may depend on core domain modules (attaching to `AlfarsLab` strictly via `LegacyLab*Ext` traits and `pub(crate)` `LegacySessionSlots` / accessors).
   - **Zero core module** may import `crate::legacy::*` or any of the workspace's `[architecture.legacy_quarantine]` paths (`0 / 19` legacy allowlists in core).
   - `tools/policy.toml [architecture.legacy_forbid_inherent_impls]` mechanically forbids inherent `impl` blocks for `AlfarsLab` and every core nominal type inside `crates/alfars-lab/src/legacy/`.
 

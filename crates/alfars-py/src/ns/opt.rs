@@ -452,8 +452,8 @@ impl PyOptNS {
 
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
-        let symbols =
-            alfars_lab::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments)
+            .map_err(lab_err)?;
         let research_cutoff = match cutoff_override {
             Some(ts) => ts,
             None => lab.epoch_snapshot().map(|(ts, _)| ts).ok_or_else(|| {
@@ -489,7 +489,7 @@ impl PyOptNS {
             _ => None,
         };
 
-        let sig_in = alfars_lab::research_opt::ResearchSignalInput {
+        let sig_in = alfars_lab::modeling::research_opt::ResearchSignalInput {
             dates,
             instruments,
             symbols,
@@ -498,7 +498,7 @@ impl PyOptNS {
             outside_participation,
             lag_sessions,
         };
-        let res = alfars_lab::research_opt::run_research_opt(
+        let res = alfars_lab::modeling::research_opt::run_research_opt(
             &mut lab,
             &sig_in,
             &eff_spec.inner,

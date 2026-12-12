@@ -1,0 +1,375 @@
+//! Core session state types, caches, `LegacySessionSlots`, and
+//! dependency-inverted `TushareLegacyHooks`.
+
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use alfars_core::ids::InstrumentId;
+use alfars_core::time::{Date, DateRange, ResearchCtx, Timestamp, TradingDate};
+use alfars_persistence::{CheckpointStore, PersistenceStore, ResearchLocalPersistenceStore};
+use alfars_risk::{DailyStyleDeclaration, DailyStyleReport, PureStylePortfolioReport};
+
+use crate::data::data_env::LabDataEnv;
+use crate::data::panel_lineage::MarketRolePanel;
+use crate::error::LabError;
+
+/// Checkpoint key of the persisted research epoch record.
+pub(super) const EPOCH_KEY: &str = "lab.epoch";
+/// Checkpoint key of the persisted pseudo-prod acceptance record.
+pub(super) const PP_ACCEPTANCE_KEY: &str = "lab.pp_acceptance";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct LabEpoch {
+    pub(super) cutoff: Option<(u64, u32)>,
+    pub(super) data_range: Option<DateRange>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PpAcceptance {
+    pub(super) cutoff_micros: u64,
+    pub(super) generation: u32,
+    pub(super) data_version: String,
+    pub(super) git_hash: String,
+    pub(super) eval_start_days: u32,
+    pub(super) eval_end_days: u32,
+}
+
+/// Declarative dynamic per-(date, symbol) PIT universe definition (`AF-034`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicUniverseDef {
+    pub name: String,
+    pub expr: String,
+    pub parent: Option<String>,
+}
+
+/// Industry neutralization level shared across `factor_cache`, `factor_postprocess`,
+/// and `TushareLegacyHooks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndustrySpec {
+    SwL1,
+    SwL2,
+}
+
+/// Cached market price/tradability panel for explicit-weights and quantile backtests.
+pub struct CachedMarket {
+    pub open: Vec<f64>,
+    pub close: Vec<f64>,
+    pub vwap: Vec<f64>,
+    pub states: Vec<u8>,
+}
+
+impl CachedMarket {
+    pub fn bytes(&self) -> u64 {
+        ((self.open.capacity() + self.close.capacity() + self.vwap.capacity()) as u64)
+            .saturating_mul(8)
+            .saturating_add(self.states.capacity() as u64)
+    }
+}
+
+/// Session-scoped cached market panel keyed by `(cache_key, source_digest)`.
+pub struct SessionCachedMarket {
+    pub key: String,
+    pub market: Arc<CachedMarket>,
+    pub bytes: u64,
+}
+
+/// Cached cross-sectional postprocessing context (lagged MV and PIT industry codes).
+pub struct CachedPostprocessContext {
+    pub lagged_mv: Option<Vec<f64>>,
+    pub mv_panel_version: Option<String>,
+    pub mv_source_digest: Option<String>,
+    pub lagged_industry: Option<Vec<i16>>,
+    pub n_industries: usize,
+    pub pit_shenwan_source_digest: Option<String>,
+}
+
+impl CachedPostprocessContext {
+    pub fn bytes(&self) -> u64 {
+        let mv_b = self
+            .lagged_mv
+            .as_ref()
+            .map_or(0, |v| (v.capacity() as u64).saturating_mul(8));
+        let ind_b = self
+            .lagged_industry
+            .as_ref()
+            .map_or(0, |v| (v.capacity() as u64).saturating_mul(2));
+        mv_b.saturating_add(ind_b)
+    }
+}
+
+/// Session-scoped cached postprocess context.
+pub struct SessionCachedPostprocess {
+    pub key: String,
+    pub ctx: Arc<CachedPostprocessContext>,
+    pub bytes: u64,
+}
+
+/// In-session cache for filesystem stat-validated content digests.
+#[derive(Default)]
+pub struct SessionSourceDigestCache {
+    entries: BTreeMap<String, (String, String)>,
+}
+
+impl SessionSourceDigestCache {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn get(&self, slot: &str, stat_sig: &str) -> Option<&str> {
+        self.entries
+            .get(slot)
+            .filter(|(sig, _)| sig == stat_sig)
+            .map(|(_, digest)| digest.as_str())
+    }
+
+    pub(crate) fn insert(&mut self, slot: String, stat_sig: String, digest: String) {
+        self.entries.insert(slot, (stat_sig, digest));
+    }
+}
+
+/// Session-scoped cached participation mask payload (plain core JSON/axes carrier).
+pub(crate) struct CachedParticipationMask {
+    pub(crate) universe_name: String,
+    pub(crate) resolved_base: String,
+    pub(crate) sorted_excludes: Vec<String>,
+    pub(crate) window_start: Date,
+    pub(crate) window_end: Date,
+    pub(crate) cutoff: Option<Timestamp>,
+    pub(crate) mask: serde_json::Value,
+    pub(crate) selection: serde_json::Value,
+    pub(crate) axis: Vec<String>,
+    pub(crate) bytes: u64,
+}
+
+/// Type-erased crate-internal slot map decoupling core `AlfarsLab` from all
+/// legacy session state and caches (ADR-020 Cut #3).
+///
+/// Each `legacy/` subtree MUST use its own private nominal state struct as the
+/// `TypeId` key so two subtrees can never collide.
+#[derive(Default)]
+pub(crate) struct LegacySessionSlots {
+    slots: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    shared: std::sync::Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
+}
+
+impl LegacySessionSlots {
+    pub(crate) fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.slots
+            .get(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref::<T>())
+    }
+
+    pub(crate) fn get_mut<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
+        self.slots
+            .get_mut(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_mut::<T>())
+    }
+
+    pub(crate) fn get_or_insert_with<T: Any + Send + Sync>(
+        &mut self,
+        init: impl FnOnce() -> T,
+    ) -> &mut T {
+        let entry = self
+            .slots
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Box::new(init()));
+        match entry.downcast_mut::<T>() {
+            Some(v) => v,
+            None => unreachable!("TypeId slot guaranteed to hold T"), // policy: allow-unreachable
+        }
+    }
+
+    pub(crate) fn get_or_init_shared<T: Any + Send + Sync + Default>(
+        &self,
+    ) -> Result<Arc<T>, LabError> {
+        let mut guard = self
+            .shared
+            .lock()
+            .map_err(|_| LabError::Internal("legacy session shared slots poisoned".into()))?;
+        let arc = guard
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone();
+        arc.downcast::<T>()
+            .map_err(|_| LabError::Internal("legacy session shared slot type mismatch".into()))
+    }
+
+    pub(crate) fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Option<T> {
+        self.slots
+            .insert(TypeId::of::<T>(), Box::new(value))
+            .and_then(|old| old.downcast::<T>().ok().map(|b| *b))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.clear();
+        }
+    }
+}
+
+/// Pure core DTO returned by `TushareLegacyHooks::pit_shenwan_industry_panel`.
+pub(crate) struct PitIndustryPanelResult {
+    pub(crate) codes: Vec<i16>,
+    pub(crate) n_labels: usize,
+    pub(crate) source_digest: String,
+}
+
+/// Dependency-inverted port implemented strictly inside `legacy/` for Tushare-lake
+/// capabilities (Shenwan PIT industry, Tushare fetch-state snapshots, code-history
+/// tags, Barra daily styles, Tushare tradable states, and PIT universe members).
+/// Zero legacy types appear in any signature.
+pub(crate) trait TushareLegacyHooks: Send + Sync {
+    fn pit_shenwan_industry_panel(
+        &self,
+        env: &LabDataEnv,
+        cutoff: Timestamp,
+        ctx: ResearchCtx,
+        dates: &[TradingDate],
+        symbols: &[String],
+        spec: IndustrySpec,
+    ) -> Result<PitIndustryPanelResult, LabError>;
+
+    fn pit_shenwan_source_digest(
+        &self,
+        env: &LabDataEnv,
+        cutoff: Timestamp,
+        ctx: ResearchCtx,
+        dates: &[TradingDate],
+        spec: IndustrySpec,
+    ) -> Result<String, LabError>;
+
+    fn tushare_observation_snapshot(
+        &self,
+        tushare_root: &str,
+        prereq_tables: &[&str],
+    ) -> Result<BTreeMap<String, String>, LabError>;
+
+    fn tushare_code_history_tag(
+        &self,
+        env: &LabDataEnv,
+        cal_source: &str,
+        cutoff: Timestamp,
+    ) -> Result<(Option<String>, Option<String>), LabError>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Tushare tradable-state hook passes flat market arrays without referencing t2_weights DTOs"
+    )]
+    fn resolve_tushare_tradable_states(
+        &self,
+        env: &mut LabDataEnv,
+        raw_open: &MarketRolePanel,
+        dates: &[TradingDate],
+        instruments: &[InstrumentId],
+        symbols: &[String],
+        research_cutoff: Timestamp,
+        outside_participation: Option<&[bool]>,
+        open_values: &[f64],
+        close_values: &[f64],
+        state_budget: u64,
+    ) -> Result<Vec<u8>, LabError>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Barra daily-style hook mirrors AlfarsLab::daily_style_exposures_many arguments"
+    )]
+    fn daily_style_exposures_many(
+        &self,
+        env: &mut LabDataEnv,
+        checkpoint_store: &CheckpointStore,
+        ctx: ResearchCtx,
+        universe_name: &str,
+        is_field_universe: bool,
+        rebalance_at: &[Timestamp],
+        declaration: &DailyStyleDeclaration,
+        max_task_allocation_bytes: usize,
+    ) -> Result<Vec<DailyStyleReport>, LabError>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Barra daily-style hook mirrors AlfarsLab::daily_style_exposures arguments"
+    )]
+    fn daily_style_exposures(
+        &self,
+        env: &mut LabDataEnv,
+        checkpoint_store: &CheckpointStore,
+        ctx: ResearchCtx,
+        universe_name: &str,
+        is_field_universe: bool,
+        rebalance_at: Timestamp,
+        declaration: &DailyStyleDeclaration,
+        max_task_allocation_bytes: usize,
+    ) -> Result<DailyStyleReport, LabError>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Barra pure-style hook mirrors AlfarsLab::pure_style_portfolios arguments"
+    )]
+    fn pure_style_portfolios(
+        &self,
+        env: &mut LabDataEnv,
+        checkpoint_store: &CheckpointStore,
+        ctx: ResearchCtx,
+        universe_name: &str,
+        is_field_universe: bool,
+        rebalance_at: Timestamp,
+        declaration: &DailyStyleDeclaration,
+        max_task_allocation_bytes: usize,
+    ) -> Result<PureStylePortfolioReport, LabError>;
+
+    fn universe_members(
+        &self,
+        env: Option<&LabDataEnv>,
+        checkpoint_store: &CheckpointStore,
+        ctx: Option<ResearchCtx>,
+        name: &str,
+        day: Date,
+    ) -> Result<Vec<String>, LabError>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PIT universe mask hook carries window, cutoff, and cache inputs"
+    )]
+    fn resolve_pit_universe_mask(
+        &self,
+        env: &mut LabDataEnv,
+        checkpoint_store: &CheckpointStore,
+        cutoff: Option<Timestamp>,
+        name: &str,
+        window_start: Date,
+        window_end: Date,
+        days: &[Date],
+        max_threads: Option<usize>,
+        cached: Option<&CachedParticipationMask>,
+    ) -> Result<
+        (
+            serde_json::Value,
+            serde_json::Value,
+            Option<CachedParticipationMask>,
+        ),
+        LabError,
+    >;
+}
+
+pub(super) struct TushareHooksSlot(pub(super) Arc<dyn TushareLegacyHooks>);
+
+pub(super) type FactorRegistryValidatorFn =
+    dyn Fn(&LegacySessionSlots, u64, &str, &str) -> Result<(), String> + Send + Sync;
+
+pub(super) struct FactorRegistryValidatorSlot(pub(super) Arc<FactorRegistryValidatorFn>);
+
+pub(super) enum LabPersistence {
+    Memory(PersistenceStore),
+    ResearchLocal(ResearchLocalPersistenceStore),
+}
+
+impl LabPersistence {
+    pub(super) fn checkpoint_store(&self) -> CheckpointStore {
+        match self {
+            Self::Memory(store) => CheckpointStore::new(store),
+            Self::ResearchLocal(store) => CheckpointStore::from_research_local(store),
+        }
+    }
+}

@@ -12,7 +12,7 @@ use super::{
     check_label_version_lineage, declaration, factor_label_to_core_evidence,
     validate_research_selection,
 };
-use crate::dataspec::factor_record::{FactorPanelLineage, OnboardingPanelProvider};
+use crate::data::{FactorPanelLineage, OnboardingPanelProvider};
 use crate::error::LabError;
 use crate::legacy::factor_warehouse::{
     self, FactorCandidateSpec, LegacyLabWarehouseExt, LegacyOnboardingPanelProvider,

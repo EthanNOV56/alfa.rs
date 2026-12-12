@@ -1,46 +1,40 @@
 //! L3 Depth-2 research session orchestrator: research epoch `cutoff`
 //! enforcement, pure declarative `DataSpec` / `PipelineRunner` execution,
 //! trial-ledger governance, declarative factor warehouse, and policy-quarantined
-//! legacy W1/W2/W3/CR-082/T4 task-graph workflows (`ADR-020` Stage 1a-ii).
+//! legacy W1/W2/W3/CR-082/T4 task-graph workflows (`ADR-020` Stage 1a-iii).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
 
-mod daily_styles;
-pub mod dataspec;
-pub mod declarative_warehouse;
-pub mod ephemeral_eval;
+pub mod data;
 mod error;
-pub mod factor_board;
-pub mod factor_cache;
-pub mod factor_corr;
-pub mod factor_library;
-pub mod factor_matrix;
-pub mod factor_postprocess;
-mod gates;
+pub mod execution;
+pub mod factors;
+pub mod governance;
 pub mod legacy;
-pub mod live_predict;
-pub mod ml_bundle;
 pub mod modeling;
-mod ops;
 pub(crate) mod parallel;
 pub mod pipeline;
-pub mod pipeline_runner;
-pub mod pseudo_prod_intraday;
-mod release;
-pub mod reports;
-pub mod research_opt;
-mod research_termination;
 pub mod session;
-pub mod t2_weights;
-pub mod tearsheet;
-pub mod trial_ledger;
 
 pub use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
-pub use dataspec::factor_record::{
-    FactorPanelLineage, FactorValueProvenance, FactorValueRecord, LabDataEnv,
+pub use data::{FactorPanelLineage, FactorValueProvenance, FactorValueRecord, LabDataEnv};
+pub use error::{LabError, LabPortfolioErrorKind, ResearchBundleError};
+pub use execution::intraday::{
+    IntradayDayExecutionRequest, IntradayDayExecutionResult, IntradayExecutionAttribution,
+    IntradayMatchIndex, IntradayMatchMode, IntradayReplayConfig, IntradayReplayResult,
+    IntradayStepOptions, execute_intraday_rebalance_step,
+    execute_intraday_rebalance_step_with_options, load_intraday_match_index, merge_attribution,
 };
-pub use declarative_warehouse::{
+pub use execution::reports::{ContractMultiplierSpec, resolve_contract_multipliers};
+pub use execution::t2_weights::{
+    CommissionAndExtraRates, cn_ashare_pit_cost, cn_ashare_pit_statutory_rates, cn_cb_pit_cost,
+    resolve_commission_and_extra_rates,
+};
+pub use factors::corr::{
+    FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix,
+};
+pub use governance::declarative_warehouse::{
     DeclarativeAliasRecord, DeclarativeBatchOptions, DeclarativeCandidateInput,
     DeclarativeDisposition, DeclarativeFactorBatchReport, DeclarativeFactorHistory,
     DeclarativeFactorPage, DeclarativeFactorRecord, DeclarativeFactorWarehouse,
@@ -50,15 +44,13 @@ pub use declarative_warehouse::{
     NearestPeerEntry, PersistedCorrMatrixView, QuantileBucketStats, QuantileProfilePayload,
     YearlyIcStats, run_declarative_revise_policy, run_declarative_test_batch,
 };
-pub use error::{LabError, LabPortfolioErrorKind, ResearchBundleError};
-pub use factor_board::{FactorBoardConfig, FactorBoardServer};
-pub use factor_corr::{
-    FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix,
+pub use governance::factor_board::{FactorBoardConfig, FactorBoardServer};
+pub use governance::trial_ledger::{
+    FactorLedgerEntryWithFdr, FactorLedgerSummary, FactorTrialRecord, StrategyLedgerEntryWithDsr,
+    StrategyLedgerSummary, StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger,
+    TrialLedgerConfig, TrialLedgerMode, TrialScopeKey, TrialSplitRole,
 };
-pub use gates::{
-    CheckStatus, GateKind, GateReport, GateRequest, GateVerdict, PreflightCheck, PreflightReport,
-};
-pub use ml_bundle::{
+pub use modeling::ml_bundle::{
     BundleTransform, DesensitizedExportRequest, DesensitizedExportResult, DesensitizedImportResult,
     export_desensitized_bundle, import_desensitized_predictions,
     import_desensitized_predictions_npy, import_desensitized_predictions_npy_bytes,
@@ -69,29 +61,16 @@ pub use modeling::{
     OnlineExpertResearchResult, ResearchLgbmOptions, ResearchLinearOptions, StratLgbmResearch,
     StratLinearResearch, StratLinearWindow, StratPreview, StratResearchWindow,
 };
-pub use ops::{ErrorDisposition, IncidentProtocol, TelemetryEvent, TelemetryKind, WatchdogReport};
-pub use pseudo_prod_intraday::{
-    IntradayDayExecutionRequest, IntradayDayExecutionResult, IntradayExecutionAttribution,
-    IntradayMatchIndex, IntradayMatchMode, IntradayReplayConfig, IntradayReplayResult,
-    IntradayStepOptions, execute_intraday_rebalance_step,
-    execute_intraday_rebalance_step_with_options, load_intraday_match_index, merge_attribution,
+pub use session::gates::{
+    CheckStatus, GateKind, GateReport, GateRequest, GateVerdict, PreflightCheck, PreflightReport,
 };
-pub use release::{
-    DeploymentRecord, ReleasePlan, ReleaseStep, ReleaseStepKind, RollbackPlan, StepStatus,
+pub use session::runtime::{
+    DeploymentRecord, ErrorDisposition, IncidentProtocol, ReleasePlan, ReleaseStep,
+    ReleaseStepKind, RollbackPlan, StepStatus, TelemetryEvent, TelemetryKind, WatchdogReport,
 };
-pub use reports::{ContractMultiplierSpec, resolve_contract_multipliers};
 pub use session::{
     AlfarsLab, CachedPostprocessContext, DirectLabBuildResult, DynamicUniverseDef, IndustrySpec,
     SessionCachedMarket, SessionCachedPostprocess, SessionSourceDigestCache,
-};
-pub use t2_weights::{
-    CommissionAndExtraRates, cn_ashare_pit_cost, cn_ashare_pit_statutory_rates, cn_cb_pit_cost,
-    resolve_commission_and_extra_rates,
-};
-pub use trial_ledger::{
-    FactorLedgerEntryWithFdr, FactorLedgerSummary, FactorTrialRecord, StrategyLedgerEntryWithDsr,
-    StrategyLedgerSummary, StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger,
-    TrialLedgerConfig, TrialLedgerMode, TrialScopeKey, TrialSplitRole,
 };
 
 /// Crate-internal streaming SHA-256 wrapper delegating strictly to L0a `Sha256Sink`

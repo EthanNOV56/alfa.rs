@@ -803,13 +803,13 @@ pub struct ColumnRef {
     pub version: Option<DataVersionRef>,
 }
 
-pub use crate::dataspec::factor_record::{
+pub use crate::data::{
     FactorDataRefs, FactorPanelAssembly, FactorPanelInputs, FactorPoolInput, FactorUniverseMask,
     FactorUniverseSelection, LabDataEnv, PoolRef, assemble_factor_panel,
     materialize_dataset_columns_on_demand, parse_date, parse_universe_filter, sync_dataset,
     sync_dataset_projected,
 };
-pub(crate) use crate::dataspec::factor_record::{
+pub(crate) use crate::data::{
     data_resource_error, factor_direction_expression, research_panel_query,
     research_share_exchange_query,
 };
@@ -3175,7 +3175,7 @@ pub fn resolve_factor_panel_inputs(
     research_ctx: ResearchCtx,
     allocation_cap: Option<u64>,
 ) -> Result<FactorPanelInputs, LabError> {
-    crate::dataspec::factor_record::resolve_factor_panel_inputs_key(
+    crate::data::resolve_factor_panel_inputs_key(
         env,
         refs,
         referenced_fields,
@@ -3204,7 +3204,7 @@ pub fn resolve_factor_panel_inputs_projected(
     allocation_cap: Option<u64>,
     max_threads: Option<usize>,
 ) -> Result<FactorPanelInputs, LabError> {
-    crate::dataspec::factor_record::resolve_factor_panel_inputs_key(
+    crate::data::resolve_factor_panel_inputs_key(
         env,
         refs,
         referenced_fields,
@@ -3464,7 +3464,7 @@ pub fn run_factor_run(
         .env
         .bound_calendar()
         .ok()
-        .and_then(|c| crate::dataspec::factor_record::bound_calendar_epoch_days(&c));
+        .and_then(|c| crate::data::bound_calendar_epoch_days(&c));
     let request = PreparedEvalRequest::new(
         fid.clone(),
         expr,
@@ -3514,7 +3514,7 @@ pub fn run_factor_run(
         .map_err(|e| factor_resource_error("projected factor owner", e))?;
     }
     let data_registry = &env.env.registry;
-    let input_version_wire = crate::dataspec::factor_record::FactorPanelLineage::from_runtime(
+    let input_version_wire = crate::data::FactorPanelLineage::from_runtime(
         &value.input_version,
         value.dates(),
         value.instruments(),
@@ -3560,7 +3560,7 @@ pub fn materialize_on_demand_for_test(
     cap: Option<u64>,
     chunk_sessions: usize,
 ) -> Result<(), LabError> {
-    crate::dataspec::factor_record::materialize_on_demand_with_chunk_key(
+    crate::data::materialize_on_demand_with_chunk_key(
         env,
         handle,
         window,
@@ -4916,7 +4916,7 @@ pub fn factor_market_role(
     methodology_version: &str,
     allocation_budget_bytes: u64,
 ) -> Result<VersionedPanelInput, LabError> {
-    let panel = crate::dataspec::factor_record::factor_market_role(
+    let panel = crate::data::factor_market_role(
         env,
         calendar,
         research_ctx,
@@ -5630,7 +5630,7 @@ mod tests {
 
     use super::super::records::{FactorBacktestEngine, FactorResearchPriceCoordinate};
     use super::*;
-    use crate::dataspec::factor_record::chunk_trading_days;
+    use crate::data::chunk_trading_days;
     use crate::legacy::factor_warehouse::LegacyLabWarehouseExt;
     use crate::legacy::task_graph::{LegacyLabDataExt, LegacyLabTaskGraphExt};
     use alfars_contracts::alpha::signal::{MappingShape, SignConvention, SignalMapping};

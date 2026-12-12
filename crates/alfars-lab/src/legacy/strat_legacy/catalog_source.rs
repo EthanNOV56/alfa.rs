@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::catalog::catalog_declarations;
 use super::library::validate_lgbm_selection_context;
 use crate::error::LabError;
-use crate::factor_library::{DefinitionReadiness, LibraryDirection};
+use crate::factors::library::{DefinitionReadiness, LibraryDirection};
 use crate::legacy::factor_warehouse::onboarding::{FrozenOnboarding, load_plan};
 use crate::legacy::factor_warehouse::{
     FactorCandidateSpec, LegacyLabWarehouseExt, research as factor_research, warehouse_state,

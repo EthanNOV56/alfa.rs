@@ -15,12 +15,12 @@ use tempfile::TempDir;
 
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
-use alfars_lab::dataspec::DirectLabOptions;
-use alfars_lab::declarative_warehouse::{
+use alfars_lab::data::DirectLabOptions;
+use alfars_lab::governance::declarative_warehouse::{
     DeclarativeBatchOptions, DeclarativeCandidateInput, DeclarativeWarehouseConfig,
     run_declarative_test_batch,
 };
-use alfars_lab::factor_board::{FactorBoardConfig, FactorBoardServer};
+use alfars_lab::governance::factor_board::{FactorBoardConfig, FactorBoardServer};
 
 fn business_dates(start: NaiveDate, count: usize) -> Vec<NaiveDate> {
     let mut out = Vec::with_capacity(count);

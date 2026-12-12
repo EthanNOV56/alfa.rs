@@ -10,12 +10,12 @@ use chrono::{Datelike, Duration, NaiveDate};
 use tempfile::TempDir;
 
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
-use alfars_lab::dataspec::DirectLabOptions;
-use alfars_lab::declarative_warehouse::{
+use alfars_lab::data::DirectLabOptions;
+use alfars_lab::governance::declarative_warehouse::{
     DeclarativeBatchOptions, DeclarativeCandidateInput, DeclarativeFreshness, DeclarativeLifecycle,
     DeclarativeOosVerdict, DeclarativeWarehouseConfig, FactorRole, run_declarative_test_batch,
 };
-use alfars_lab::trial_ledger::{
+use alfars_lab::governance::trial_ledger::{
     FactorTrialRecord, TrialLedgerConfig, TrialLedgerMode, TrialScopeKey, TrialSplitRole,
 };
 use alfars_lab::{AlfarsLab, LabError};

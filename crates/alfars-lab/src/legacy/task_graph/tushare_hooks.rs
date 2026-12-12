@@ -25,9 +25,7 @@ use alfars_risk::{
 };
 
 use crate::Sha256Hasher as Sha256;
-use crate::dataspec::factor_record::{
-    LabDataEnv, MarketRolePanel, date_to_ymd_i64, format_ymd, research_panel_query,
-};
+use crate::data::{LabDataEnv, MarketRolePanel, date_to_ymd_i64, format_ymd, research_panel_query};
 use crate::error::LabError;
 use crate::legacy::task_graph::records::to_legacy_stable_panel_version;
 use crate::session::{

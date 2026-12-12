@@ -11,13 +11,13 @@ use tempfile::TempDir;
 
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
-use alfars_lab::dataspec::DirectLabOptions;
-use alfars_lab::declarative_warehouse::{
+use alfars_lab::data::DirectLabOptions;
+use alfars_lab::factors::corr::FactorCorrMethod;
+use alfars_lab::governance::declarative_warehouse::{
     DeclarativeBatchOptions, DeclarativeCandidateInput, DeclarativeFactorWarehouse,
     DeclarativeLifecycle, DeclarativeWarehouseConfig, FactorRole, corr_matrix_report,
     run_declarative_test_batch,
 };
-use alfars_lab::factor_corr::FactorCorrMethod;
 
 fn business_dates(start: NaiveDate, count: usize) -> Vec<NaiveDate> {
     let mut out = Vec::with_capacity(count);

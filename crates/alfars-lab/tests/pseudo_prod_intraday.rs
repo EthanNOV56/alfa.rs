@@ -13,7 +13,7 @@ use alfars_core::time::Date;
 use alfars_data::panel::dataspec::{ColumnData, DataTable, SessionClock, TableSource};
 use alfars_executor::LotRoundingPolicy;
 use alfars_lab::LabError;
-use alfars_lab::pseudo_prod_intraday::{
+use alfars_lab::execution::intraday::{
     IntradayDayExecutionRequest, IntradayExecutionAttribution, IntradayMatchMode,
     execute_intraday_rebalance_step, load_intraday_match_index, merge_attribution,
 };

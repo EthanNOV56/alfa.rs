@@ -106,7 +106,7 @@ pub(crate) fn load_market_panel_py(
         .or_else(|| lab.budget_max_bytes())
         .unwrap_or(1_073_741_824);
     let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-    let req = alfars_lab::t2_weights::MarketPanelRequest {
+    let req = alfars_lab::execution::t2_weights::MarketPanelRequest {
         symbols: code_list,
         fields: field_list,
         window: date_range,
@@ -116,9 +116,11 @@ pub(crate) fn load_market_panel_py(
         max_threads: eff_threads,
     };
     let panel =
-        alfars_lab::t2_weights::load_market_panel(&mut lab, &req).map_err(|error| match error {
-            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-            other => lab_err(other),
+        alfars_lab::execution::t2_weights::load_market_panel(&mut lab, &req).map_err(|error| {
+            match error {
+                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+                other => lab_err(other),
+            }
         })?;
     let dict = PyDict::new(py);
     let n_dates = panel.dates.len();

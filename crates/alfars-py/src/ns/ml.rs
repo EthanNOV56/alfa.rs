@@ -546,16 +546,16 @@ impl PyMlNS {
                 detail: format!(
                     "ml.export_bundle: factor max date {} exceeds Lab research cutoff {}",
                     crate::conversions::fmt_trading_day(last_date),
-                    alfars_lab::t2_weights::format_ymd(cutoff_date),
+                    alfars_lab::execution::t2_weights::format_ymd(cutoff_date),
                 ),
             }));
         }
-        let cutoff_str = alfars_lab::t2_weights::format_ymd(cutoff_date);
+        let cutoff_str = alfars_lab::execution::t2_weights::format_ymd(cutoff_date);
 
         let cap = lab.budget_max_bytes().unwrap_or(4 << 30);
         let eff_threads = lab.budget_max_threads();
         let resolved_mask = if mask_expr.is_some() || mask_factor.is_some() {
-            alfars_lab::factor_postprocess::resolve_strat_mask(
+            alfars_lab::factors::postprocess::resolve_strat_mask(
                 &mut lab,
                 first,
                 mask_expr.as_deref(),
@@ -642,8 +642,8 @@ impl PyMlNS {
             }
         };
 
-        let raw_codes =
-            alfars_lab::t2_weights::resolve_symbols(&lab, instruments).unwrap_or_else(|_| {
+        let raw_codes = alfars_lab::execution::t2_weights::resolve_symbols(&lab, instruments)
+            .unwrap_or_else(|_| {
                 instruments
                     .iter()
                     .map(|id| id.as_u64().to_string())

@@ -18,7 +18,7 @@ use alfars_expr::{CheckedExpr, OperatorRegistry};
 use alfars_strat::{FactorPanelView, StratError, compute_fwd_ret_plane};
 
 use crate::Sha256Hasher;
-use crate::dataspec::factor_record::{
+use crate::data::{
     FactorPanelLineage, FactorValueRecord, LabDataEnv, bound_calendar_epoch_days,
     materialize_dataset_columns_on_demand, research_panel_query,
 };

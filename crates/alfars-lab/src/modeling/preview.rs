@@ -11,7 +11,7 @@ use alfars_strat::{
     FactorPanelView, MissingPolicy, PreviewMethod, StratError, preview, preview_ext,
 };
 
-use crate::dataspec::factor_record::{
+use crate::data::{
     FactorValueRecord, NamedPanelInputLineage, StableCalendarLineage, research_panel_query,
 };
 use crate::error::LabError;

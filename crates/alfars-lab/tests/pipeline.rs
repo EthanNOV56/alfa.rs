@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use alfars_lab::execution::reports::ExecutionSpec;
 use alfars_lab::pipeline::{
     BlendSpec, BlendWeights, LgbmSpec, LinearSpec, ModelSpec, PipelineSpec, TruncationAuditReport,
     TruncationAuditRow, UniverseSpecDto, compare_aligned_matrices, count_universe_mismatches,
 };
-use alfars_lab::reports::ExecutionSpec;
 
 #[test]
 fn pipeline_spec_canonical_json_and_fingerprint_are_order_independent() {

@@ -1,15 +1,13 @@
-//! Core declarative research modeling plane (`ADR-020` Stage 1a-ii).
-//!
-//! Houses zero-legacy walk-forward preview, regularized linear synthesis,
-//! online expert stacking, and declarative LightGBM modeling engines consumed
-//! by `pipeline_runner` and `alfars-py`, cleanly separated from legacy W2
-//! catalog/library/replay orchestration under `legacy::strat_legacy`.
+//! Core declarative research modeling, ML bundle exchange, and portfolio
+//! optimization orchestration plane (`ADR-020`).
 
 pub mod label;
 pub mod lgbm;
 pub mod linear;
+pub mod ml_bundle;
 pub mod online;
 pub mod preview;
+pub mod research_opt;
 
 pub use label::{LabelMissingKind, LabelPanelEvidence, LabelPanelWire};
 pub use lgbm::{

@@ -14,13 +14,13 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
 
 use alfars_diag::compute_drawdown;
-use alfars_lab::reports::{
+use alfars_lab::execution::reports::{
     BacktestComparisonTable, BacktestCurveMetricsInput, ExecutionSpec, QuantileFactorInput,
     QuantileScoreboardTable, build_backtest_comparison_table_ext, build_quantile_scoreboard_ext,
     compute_backtest_comparison_pbo, parse_ymd_dates, render_backtest_comparison_html,
     render_quantile_scoreboard_html, slice_backtest,
 };
-use alfars_lab::tearsheet::{
+use alfars_lab::execution::tearsheet::{
     BacktestComparisonOptions, BacktestCurve, TearsheetOptions,
     render_backtest_comparison_html as render_cmp_html,
     render_backtest_comparison_svg as render_cmp_svg, render_quantile_tearsheet_html,
@@ -2761,7 +2761,7 @@ fn comparison_table_to_record_batch(table: &BacktestComparisonTable) -> PyResult
     if table.detail == "pm" {
         type PmColSpec = (
             &'static str,
-            fn(&alfars_lab::reports::PmComparisonRowMetrics) -> Option<f64>,
+            fn(&alfars_lab::execution::reports::PmComparisonRowMetrics) -> Option<f64>,
         );
         let pm_cols: [PmColSpec; 11] = [
             ("monthly_active_win_rate", |p| p.monthly_active_win_rate),

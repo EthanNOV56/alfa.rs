@@ -1,0 +1,1010 @@
+//! Type-isolated close-of-day live inference engine (`AF-058`, `AF-092`..`AF-095`, `AF-104`).
+//!
+//! Computes unlagged (`lag_sessions = 0`) bar-`as_of` signals and optional single-step
+//! `T+1 Open` target weights strictly from data `<= as_of <= cutoff`, without ever
+//! mutating or weakening `FactorValueRecord`'s `lag_sessions == 1` historical backtest
+//! invariant.
+
+use std::collections::BTreeMap;
+
+use alfars_book::erc::{
+    GroupRiskBudgetSpec, group_labels_row_from_ids, resolve_group_risk_budgets,
+};
+use alfars_book::prep::{
+    AssetBoxInputs, PortfolioMode, PreparedSection, SectionPrepInput,
+    adjust_turnover_cap_for_feasibility, apply_off_rebalance_hard_exits, effective_max_weights,
+    min_feasible_turnover, pinned_disqualified_weight, prepare_section, transform_alpha,
+};
+use alfars_book::{
+    KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
+    solve_research_qp, solve_risk_budget,
+};
+use alfars_core::time::{Date, Timestamp, TradingDate};
+use alfars_risk::cov::masked::{
+    MaskedCovarianceEstimate, count_finite_returns_in_window, estimate_masked_covariance,
+    expand_to_dense,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::LabError;
+use crate::execution::t2_weights::format_ymd;
+use crate::modeling::research_opt::{
+    ResearchCovModel, ResearchOptSolver, ResearchOptSpec, RiskBudgetsSpec, is_rebalance_day,
+    remap_canonical_1d, resolve_rebalance_anchor_from_dates,
+};
+
+/// Handling policy for unrecognized symbols passed in `predict_live(current_weights=...)` (`AF-104`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownInitialPolicy {
+    /// Fail closed with an error listing unknown symbols (default for live safety).
+    #[default]
+    Error,
+    /// Emit a warning and drop unknown symbols.
+    Warn,
+    /// Silently ignore unknown symbols.
+    Ignore,
+}
+
+impl UnknownInitialPolicy {
+    pub fn parse(name: &str) -> Result<Self, LabError> {
+        match name {
+            "error" => Ok(Self::Error),
+            "warn" => Ok(Self::Warn),
+            "ignore" => Ok(Self::Ignore),
+            other => Err(LabError::Internal(format!(
+                "unknown unknown_initial_policy {other:?}; expected 'error', 'warn', or 'ignore'"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+/// Single-step live optimizer outcome including cadence status (`AF-092`)
+/// and date-`t` eligible asset mask (`AF-154`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveOptOutcome {
+    pub weights: Vec<f64>,
+    pub solver_status: String,
+    pub is_rebalance_day: bool,
+    pub eligible_mask: Vec<bool>,
+}
+
+/// Frozen result of `AlfarsLab::predict_live(...)`.
+///
+/// Tagged `lag_sessions = 0` and `for_execution_session = "next_open"` so it is
+/// structurally incompatible with historical same-day `backtest` / `backtest_quantiles`
+/// (which reject it with `LookaheadError`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePredictionResult {
+    pub as_of_date: String,
+    pub for_execution_session: String,
+    pub lag_sessions: u8,
+    pub symbols: Vec<String>,
+    pub instruments: Vec<u64>,
+    pub signal: Vec<f64>,
+    pub target_weights: Option<Vec<f64>>,
+    pub solver_status: Option<String>,
+    pub is_rebalance_day: Option<bool>,
+    pub ref_prices: Option<Vec<f64>>,
+    pub universe_flags: BTreeMap<String, Vec<bool>>,
+    pub max_weight_caps: Option<Vec<f64>>,
+    pub factor_values: BTreeMap<String, Vec<f64>>,
+    pub model_scores: BTreeMap<String, Vec<f64>>,
+}
+
+/// Evaluate effective per-asset upper weight caps (incorporating dynamic `max_weight` and ADV cap).
+pub fn compute_live_max_weight_caps(
+    n: usize,
+    max_w_row: Option<&[f64]>,
+    adv_row: Option<&[f64]>,
+    spec: &ResearchOptSpec,
+) -> Vec<f64> {
+    effective_max_weights(
+        n,
+        spec.max_weight,
+        max_w_row,
+        adv_row,
+        spec.aum,
+        spec.adv_cap_frac,
+    )
+}
+
+/// Optional per-date live auxiliary rows for full parity with `research_opt`
+/// (`AF-115`, `AF-127`, `AF-128`, `AF-129`, `AF-144`).
+#[derive(Debug, Clone, Default)]
+pub struct LiveOptExtras<'a> {
+    /// Optional dynamic benchmark weights row for `as_of` (length `n_assets`).
+    pub benchmark_row: Option<&'a [f64]>,
+    /// Optional dynamic risk budgets row for `as_of` (length `n_assets`).
+    pub risk_budgets_row: Option<&'a [f64]>,
+    /// Optional asset symbols aligned with `signal_row` (used for `RiskBudgetsSpec::Map`
+    /// and canonical symbol remapping of positional `benchmark_weights` / `risk_budgets`).
+    pub symbols: Option<&'a [String]>,
+    /// Optional row-major `(n_assets, n_styles)` style exposure matrix for `as_of`.
+    pub styles_row_major: Option<&'a [f64]>,
+    pub n_styles: usize,
+    /// Optional per-style symmetric bounds (length `n_styles`).
+    pub style_bounds: Option<&'a [f64]>,
+}
+
+/// Solve a single unlagged bar-`as_of` optimization step for `T+1 Open` target weights,
+/// honoring `BookSpec.rebalance_every`, `rebalance_anchor`, NaN-preserving covariance
+/// (`warmup_cov` parity), active risk / `equal_weight` benchmark, `Signed` mode, and
+/// `ERC` / `RiskBudget` (`AF-092`, `AF-115`, `AF-127`, `AF-128`, `AF-129`, `AF-144`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "live optimization step carries signal, previous weights, constraints, covariance, and rebalance parameters"
+)]
+pub fn solve_live_opt_step_with_extras(
+    as_of_date: &str,
+    dates: &[TradingDate],
+    as_of_idx: usize,
+    signal_row: &[f64],
+    mask_row: Option<&[bool]>,
+    max_w_row: Option<&[f64]>,
+    min_w_row: Option<&[f64]>,
+    adv_row: Option<&[f64]>,
+    group_ids: Option<&[i64]>,
+    target_sum_override: Option<f64>,
+    gross_limit_override: Option<f64>,
+    returns_history: Option<&[f64]>,
+    spec: &ResearchOptSpec,
+    current_weights: Option<&[f64]>,
+    extras: &LiveOptExtras<'_>,
+) -> Result<LiveOptOutcome, LabError> {
+    spec.validate_inner(
+        extras.benchmark_row.is_some(),
+        target_sum_override.is_some(),
+        extras.risk_budgets_row.is_some(),
+        extras.n_styles > 0,
+    )?;
+    let n = signal_row.len();
+    let h_prev: Vec<f64> = match current_weights {
+        Some(w) if w.len() == n => w.to_vec(),
+        Some(w) => {
+            return Err(LabError::Internal(format!(
+                "predict_live current_weights length {} != n_symbols ({n})",
+                w.len()
+            )));
+        }
+        None => vec![0.0_f64; n],
+    };
+    if let Some(br) = extras.benchmark_row
+        && br.len() != n
+    {
+        return Err(LabError::Internal(format!(
+            "predict_live benchmark_row length {} != n_symbols ({n})",
+            br.len()
+        )));
+    }
+    if let Some(rb) = extras.risk_budgets_row
+        && rb.len() != n
+    {
+        return Err(LabError::Internal(format!(
+            "predict_live risk_budgets_row length {} != n_symbols ({n})",
+            rb.len()
+        )));
+    }
+    if extras.n_styles > 0 {
+        let expected_styles = n.checked_mul(extras.n_styles).ok_or_else(|| {
+            LabError::Internal("predict_live styles matrix dimension overflow".into())
+        })?;
+        match extras.styles_row_major {
+            Some(st) if st.len() == expected_styles => {}
+            Some(st) => {
+                return Err(LabError::Internal(format!(
+                    "predict_live styles length {} != n_symbols*n_styles ({expected_styles})",
+                    st.len()
+                )));
+            }
+            None => {
+                return Err(LabError::Internal(
+                    "predict_live styles_row_major missing when n_styles > 0".into(),
+                ));
+            }
+        }
+    }
+
+    let vol_ubs = compute_live_max_weight_caps(n, max_w_row, adv_row, spec);
+    let anchor_idx = if spec.rebalance_every <= 1 {
+        None
+    } else {
+        resolve_rebalance_anchor_from_dates(dates, spec).or(Some(0))
+    };
+    // Target execution session is `next_open` immediately following `as_of_idx`.
+    let exec_idx = as_of_idx.saturating_add(1);
+    let is_reb = is_rebalance_day(exec_idx, anchor_idx, spec);
+    let has_holdings = h_prev.iter().any(|w| w.abs() > 1e-9);
+
+    if !is_reb && has_holdings {
+        let (out, changed) = apply_off_rebalance_hard_exits(
+            &h_prev,
+            &vol_ubs,
+            mask_row,
+            spec.disqualified_policy,
+            None,
+        );
+        return Ok(LiveOptOutcome {
+            weights: out,
+            solver_status: if changed {
+                "hard_exit_off_cadence".to_string()
+            } else {
+                "hold_off_cadence".to_string()
+            },
+            is_rebalance_day: false,
+            eligible_mask: vec![false; n],
+        });
+    }
+
+    let mut elig = vec![false; n];
+    let mut any_elig = false;
+    for (i, (e_slot, &sig_i)) in elig.iter_mut().zip(signal_row).enumerate().take(n) {
+        let m_ok = mask_row.is_none_or(|m| m.get(i).copied().unwrap_or(false));
+        if m_ok && sig_i.is_finite() {
+            *e_slot = true;
+            any_elig = true;
+        }
+    }
+    if !any_elig {
+        return Ok(LiveOptOutcome {
+            weights: h_prev,
+            solver_status: "no_eligible".to_string(),
+            is_rebalance_day: is_reb,
+            eligible_mask: elig,
+        });
+    }
+
+    // AF-115 / AF-144: NaN-preserving covariance eligibility check.
+    // NEVER silently fall back to `ResearchQpCovariance::None` when returns history is
+    // missing or insufficient; emit `"warmup_cov"` consistently with `research_opt.rs`.
+    let eff_min_obs = spec.cov_min_obs.max(2);
+    let (cov_win_start, cov_win_end, obs_counts): (usize, usize, Option<Vec<usize>>) =
+        if spec.covariance != ResearchCovModel::None {
+            let Some(rets) = returns_history else {
+                return Ok(LiveOptOutcome {
+                    weights: h_prev,
+                    solver_status: "warmup_cov".to_string(),
+                    is_rebalance_day: is_reb,
+                    eligible_mask: elig,
+                });
+            };
+            let n_hist = rets.len().checked_div(n).unwrap_or(0);
+            let win_end = (as_of_idx + 1).min(n_hist);
+            let win_start = win_end.saturating_sub(spec.cov_lookback);
+            let counts = count_finite_returns_in_window(rets, n, win_start..win_end);
+            for (e, &cnt) in elig.iter_mut().zip(&counts) {
+                if cnt < eff_min_obs {
+                    *e = false;
+                }
+            }
+            if !elig.iter().any(|&e| e) {
+                return Ok(LiveOptOutcome {
+                    weights: h_prev,
+                    solver_status: "warmup_cov".to_string(),
+                    is_rebalance_day: is_reb,
+                    eligible_mask: elig,
+                });
+            }
+            (win_start, win_end, Some(counts))
+        } else {
+            (0, 0, None)
+        };
+
+    let default_min_w = spec.min_weight.unwrap_or(match spec.mode {
+        PortfolioMode::LongOnly => 0.0,
+        PortfolioMode::MarketNeutral | PortfolioMode::Signed => -spec.max_weight,
+    });
+    let min_ws: Vec<f64> = (0..n)
+        .map(|i| {
+            min_w_row
+                .and_then(|r| r.get(i).copied().filter(|v| v.is_finite()))
+                .unwrap_or(default_min_w)
+        })
+        .collect();
+
+    let target_sum_base = target_sum_override.unwrap_or_else(|| spec.effective_target_sum());
+    let eff_gross_limit = gross_limit_override.or(spec.gross_limit);
+    let cur_invested: f64 = h_prev.iter().sum();
+    let (eff_target_sum, mut eff_max_to, eff_min_pos) =
+        if spec.mode == PortfolioMode::LongOnly && spec.ramp_daily_deploy < target_sum_base {
+            let tgt = target_sum_base.min(cur_invested + spec.ramp_daily_deploy);
+            let max_to = if cur_invested < target_sum_base - 0.01 {
+                None
+            } else {
+                spec.max_turnover_1way
+            };
+            let min_pos = if tgt >= target_sum_base - 0.01 {
+                spec.min_pos_weight
+            } else {
+                0.0
+            };
+            (tgt, max_to, min_pos)
+        } else {
+            (target_sum_base, spec.max_turnover_1way, spec.min_pos_weight)
+        };
+
+    // AF-127: ERC / Risk Budgeting live solver path (exact parity with `research_opt.rs`).
+    if matches!(
+        spec.solver,
+        ResearchOptSolver::Erc | ResearchOptSolver::RiskBudget
+    ) {
+        let mut pinned_weights = vec![0.0_f64; n];
+        let mut pinned_sum = 0.0_f64;
+        let mut elig_idx = Vec::new();
+        for (i, (((&is_elig, &hp_i), &ub_i), pin_slot)) in elig
+            .iter()
+            .zip(&h_prev)
+            .zip(&vol_ubs)
+            .zip(&mut pinned_weights)
+            .enumerate()
+            .take(n)
+        {
+            if is_elig {
+                elig_idx.push(i);
+            } else if hp_i.abs() > 1e-9 {
+                let w_pin = pinned_disqualified_weight(
+                    spec.mode,
+                    spec.disqualified_policy,
+                    AssetBoxInputs {
+                        h_prev: hp_i,
+                        min_weight: min_ws.get(i).copied().unwrap_or(default_min_w),
+                        max_weight: ub_i,
+                        can_buy: true,
+                        can_sell: true,
+                    },
+                );
+                *pin_slot = w_pin;
+                pinned_sum += w_pin;
+            }
+        }
+        let n_elig = elig_idx.len();
+        if n_elig == 0 {
+            return Ok(LiveOptOutcome {
+                weights: pinned_weights,
+                solver_status: "empty".to_string(),
+                is_rebalance_day: is_reb,
+                eligible_mask: elig,
+            });
+        }
+        let Some(rets) = returns_history else {
+            return Ok(LiveOptOutcome {
+                weights: h_prev,
+                solver_status: "warmup_cov".to_string(),
+                is_rebalance_day: is_reb,
+                eligible_mask: elig,
+            });
+        };
+        let cov_out = match spec
+            .covariance
+            .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
+        {
+            None => MaskedCovarianceEstimate::Warmup("covariance model is none".into()),
+            Some(method) => estimate_masked_covariance(
+                method,
+                rets,
+                n,
+                cov_win_start..cov_win_end,
+                &elig_idx,
+                eff_min_obs,
+            )
+            .map_err(|e| LabError::Internal(format!("live ERC/RiskBudget cov: {e}")))?,
+        };
+        let cov_dense = match cov_out {
+            MaskedCovarianceEstimate::Warmup(_) => {
+                return Ok(LiveOptOutcome {
+                    weights: h_prev,
+                    solver_status: "warmup_cov".to_string(),
+                    is_rebalance_day: is_reb,
+                    eligible_mask: elig,
+                });
+            }
+            est => expand_to_dense(est, n_elig)
+                .map_err(|e| LabError::Internal(format!("live ERC/RiskBudget cov expand: {e}")))?,
+        };
+        let budgets: Vec<f64> = if spec.solver == ResearchOptSolver::Erc {
+            vec![1.0 / (n_elig as f64); n_elig]
+        } else if let Some(row) = extras.risk_budgets_row {
+            elig_idx
+                .iter()
+                .map(|&i| row.get(i).copied().unwrap_or(0.0))
+                .collect()
+        } else {
+            match &spec.risk_budgets {
+                Some(RiskBudgetsSpec::Vector(v)) => {
+                    if v.len() != n {
+                        return Err(LabError::Internal(format!(
+                            "predict_live risk_budgets length {} != n_symbols ({n})",
+                            v.len()
+                        )));
+                    }
+                    let aligned = match extras.symbols {
+                        Some(syms) => remap_canonical_1d(v, syms),
+                        None => v.clone(),
+                    };
+                    elig_idx
+                        .iter()
+                        .map(|&i| aligned.get(i).copied().unwrap_or(0.0))
+                        .collect()
+                }
+                Some(RiskBudgetsSpec::Map(map)) => {
+                    let syms = extras.symbols.ok_or_else(|| {
+                        LabError::Internal(
+                            "predict_live RiskBudgetsSpec::Map requires extras.symbols".into(),
+                        )
+                    })?;
+                    if syms.len() != n {
+                        return Err(LabError::Internal(format!(
+                            "predict_live extras.symbols length {} != n_symbols ({n})",
+                            syms.len()
+                        )));
+                    }
+                    elig_idx
+                        .iter()
+                        .map(|&i| syms.get(i).and_then(|s| map.get(s)).copied().unwrap_or(0.0))
+                        .collect()
+                }
+                Some(rb @ (RiskBudgetsSpec::EqualGroup | RiskBudgetsSpec::GroupMap(_))) => {
+                    let owned_gids: Vec<i64>;
+                    let gids_slice: &[i64] = if let Some(g) = group_ids {
+                        if g.len() != n {
+                            return Err(LabError::Internal(format!(
+                                "predict_live group_ids length {} != n_symbols ({n})",
+                                g.len()
+                            )));
+                        }
+                        g
+                    } else if let (Some(gm), Some(syms)) = (&spec.group_map, extras.symbols) {
+                        if syms.len() != n {
+                            return Err(LabError::Internal(format!(
+                                "predict_live extras.symbols length {} != n_symbols ({n})",
+                                syms.len()
+                            )));
+                        }
+                        owned_gids = syms.iter().map(|s| *gm.get(s).unwrap_or(&-1)).collect();
+                        owned_gids.as_slice()
+                    } else {
+                        return Err(LabError::Internal(
+                            "predict_live risk_budgets='equal_group' / group_risk_budgets requires group_ids"
+                                .into(),
+                        ));
+                    };
+                    let labels_row = group_labels_row_from_ids(
+                        gids_slice,
+                        spec.group_labels.as_ref(),
+                        spec.group_map.as_ref(),
+                    );
+                    let group_spec = match rb {
+                        RiskBudgetsSpec::EqualGroup => GroupRiskBudgetSpec::EqualGroup,
+                        RiskBudgetsSpec::GroupMap(map) => GroupRiskBudgetSpec::GroupMap(map),
+                        _ => {
+                            return Err(LabError::Internal(
+                                "resolve_group_risk_budgets requires EqualGroup or GroupMap".into(),
+                            ));
+                        }
+                    };
+                    resolve_group_risk_budgets(group_spec, &elig_idx, &labels_row)
+                        .map_err(|e| LabError::Internal(e.to_string()))?
+                }
+                Some(RiskBudgetsSpec::Field(_)) => {
+                    return Err(LabError::Internal(
+                        "predict_live RiskBudgetsSpec::Field requires extras.risk_budgets_row"
+                            .into(),
+                    ));
+                }
+                Some(RiskBudgetsSpec::Equal) | None => vec![1.0 / (n_elig as f64); n_elig],
+            }
+        };
+        let rb_target_sum = (eff_target_sum - pinned_sum).max(0.0);
+        let sol = solve_risk_budget(
+            &cov_dense,
+            n_elig,
+            &budgets,
+            rb_target_sum,
+            spec.solver_tol,
+            spec.solver_max_iter,
+        )
+        .map_err(|e| {
+            LabError::Internal(format!(
+                "predict_live {} solve failed on {as_of_date}: {e}",
+                spec.solver.as_str()
+            ))
+        })?;
+        let mut full = pinned_weights;
+        for (&i, &w) in elig_idx.iter().zip(&sol.weights) {
+            if let Some(slot) = full.get_mut(i) {
+                *slot = w;
+            }
+        }
+        return Ok(LiveOptOutcome {
+            weights: full,
+            solver_status: if sol.converged {
+                "solved".to_string()
+            } else {
+                "almost_solved".to_string()
+            },
+            is_rebalance_day: is_reb,
+            eligible_mask: elig,
+        });
+    }
+
+    let alpha_full = transform_alpha(signal_row, &elig, spec.alpha_transform);
+    let PreparedSection {
+        act_idx,
+        alpha_act,
+        hp_act,
+        lb_act,
+        ub_act,
+        pinned_weights,
+        pinned_sum,
+        pinned_gross,
+        pinned_l1_delta,
+    } = prepare_section(&SectionPrepInput {
+        mode: spec.mode,
+        disqualified_policy: spec.disqualified_policy,
+        alpha: &alpha_full,
+        eligible: &elig,
+        h_prev: &h_prev,
+        min_weights: &min_ws,
+        max_weights: &vol_ubs,
+        can_buy: None,
+        can_sell: None,
+        obs_counts: obs_counts.as_deref(),
+        min_cov_obs: eff_min_obs,
+        eligible_only_active: false,
+    })
+    .map_err(|e| LabError::Internal(e.to_string()))?;
+    if act_idx.is_empty() {
+        return Ok(LiveOptOutcome {
+            weights: pinned_weights,
+            solver_status: "empty".to_string(),
+            is_rebalance_day: is_reb,
+            eligible_mask: elig,
+        });
+    }
+    let m = act_idx.len();
+
+    let group_act: Option<Vec<i64>> = group_ids.map(|g| {
+        act_idx
+            .iter()
+            .map(|&i| g.get(i).copied().unwrap_or(0))
+            .collect()
+    });
+    let enforce_target_sum = match spec.mode {
+        PortfolioMode::LongOnly | PortfolioMode::MarketNeutral => true,
+        PortfolioMode::Signed => spec.has_explicit_target_sum() || target_sum_override.is_some(),
+    };
+    let eff_target_sum_sub = eff_target_sum - pinned_sum;
+    let eff_gross_limit_sub = eff_gross_limit.map(|g| (g - pinned_gross).max(0.0));
+    let eff_net_bounds_sub = if enforce_target_sum {
+        None
+    } else {
+        spec.net_bounds
+            .map(|(lo, hi)| (lo - pinned_sum, hi - pinned_sum))
+    };
+    if pinned_l1_delta > 0.0 {
+        eff_max_to = eff_max_to.map(|cap| (cap - 0.5 * pinned_l1_delta).max(0.0));
+    }
+
+    // Match `research_opt.rs` cold-start & unavoidable box-clamp turnover relaxation.
+    let min_feasible_to = if eff_max_to.is_some() {
+        min_feasible_turnover(
+            &hp_act,
+            &lb_act,
+            &ub_act,
+            enforce_target_sum.then_some(eff_target_sum_sub),
+            eff_net_bounds_sub,
+        )
+    } else {
+        0.0
+    };
+    eff_max_to = adjust_turnover_cap_for_feasibility(
+        spec.mode,
+        cur_invested,
+        eff_target_sum,
+        eff_max_to,
+        min_feasible_to,
+    );
+
+    let (w_act, status) = match spec.solver {
+        ResearchOptSolver::Kkt => {
+            let w = solve_kkt_section(
+                &alpha_act,
+                &hp_act,
+                &lb_act,
+                &ub_act,
+                group_act.as_deref(),
+                &KktSolveParams {
+                    gamma: spec.gamma,
+                    lam_tc: spec.turnover_l1,
+                    max_group_weight: spec.max_group_weight,
+                    max_turnover_1way: eff_max_to,
+                    min_pos_weight: eff_min_pos,
+                    target_sum: eff_target_sum_sub,
+                },
+            )
+            .map_err(|e| {
+                LabError::Internal(format!(
+                    "predict_live KKT solve failed on {as_of_date}: {e}"
+                ))
+            })?;
+            (w, "solved".to_string())
+        }
+        ResearchOptSolver::Qp => {
+            let (cov_diag, cov_dense) = match spec
+                .covariance
+                .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
+            {
+                None => (None, None),
+                Some(method) => {
+                    let Some(rets) = returns_history else {
+                        return Ok(LiveOptOutcome {
+                            weights: h_prev,
+                            solver_status: "warmup_cov".to_string(),
+                            is_rebalance_day: is_reb,
+                            eligible_mask: elig,
+                        });
+                    };
+                    match estimate_masked_covariance(
+                        method,
+                        rets,
+                        n,
+                        cov_win_start..cov_win_end,
+                        &act_idx,
+                        eff_min_obs,
+                    )
+                    .map_err(|e| LabError::Internal(format!("live QP cov: {e}")))?
+                    {
+                        MaskedCovarianceEstimate::Warmup(_) => {
+                            return Ok(LiveOptOutcome {
+                                weights: h_prev,
+                                solver_status: "warmup_cov".to_string(),
+                                is_rebalance_day: is_reb,
+                                eligible_mask: elig,
+                            });
+                        }
+                        MaskedCovarianceEstimate::Diagonal(vars) => (Some(vars), None),
+                        MaskedCovarianceEstimate::Dense(sigma) => (None, Some(sigma)),
+                    }
+                }
+            };
+            let cov_arg = if let Some(ref d) = cov_dense {
+                ResearchQpCovariance::Dense(d.as_slice())
+            } else if let Some(ref v) = cov_diag {
+                ResearchQpCovariance::Diagonal(v.as_slice())
+            } else {
+                ResearchQpCovariance::None
+            };
+
+            let n_styles = extras.n_styles;
+            let styles_act: Option<Vec<f64>> = if n_styles > 0
+                && let Some(st) = extras.styles_row_major
+            {
+                let mut mat = Vec::with_capacity(m * n_styles);
+                for &i in &act_idx {
+                    let off = i * n_styles;
+                    for k in 0..n_styles {
+                        let v = st.get(off + k).copied().unwrap_or(0.0);
+                        mat.push(if v.is_finite() { v } else { 0.0 });
+                    }
+                }
+                Some(mat)
+            } else {
+                None
+            };
+
+            // AF-128 parity: wire dynamic benchmark row, "equal_weight" sentinel, or static
+            // benchmark_weights identically to `research_opt.rs`.
+            let bench_act: Option<Vec<f64>> = if let Some(br) = extras.benchmark_row {
+                Some(
+                    act_idx
+                        .iter()
+                        .map(|&i| {
+                            let v = br.get(i).copied().unwrap_or(0.0);
+                            if v.is_finite() { v } else { 0.0 }
+                        })
+                        .collect(),
+                )
+            } else if spec.is_equal_weight_benchmark() {
+                let n_elig = act_idx
+                    .iter()
+                    .filter(|&&i| elig.get(i).copied().unwrap_or(false))
+                    .count();
+                let w_ew = if n_elig > 0 {
+                    1.0 / (n_elig as f64)
+                } else {
+                    0.0
+                };
+                Some(
+                    act_idx
+                        .iter()
+                        .map(|&i| {
+                            if elig.get(i).copied().unwrap_or(false) {
+                                w_ew
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect(),
+                )
+            } else if let Some(ref bw) = spec.benchmark_weights {
+                if bw.len() != n {
+                    return Err(LabError::Internal(format!(
+                        "predict_live benchmark_weights length {} != n_symbols ({n})",
+                        bw.len()
+                    )));
+                }
+                let aligned_bw = match extras.symbols {
+                    Some(syms) => remap_canonical_1d(bw, syms),
+                    None => bw.clone(),
+                };
+                Some(
+                    act_idx
+                        .iter()
+                        .map(|&i| {
+                            let v = aligned_bw.get(i).copied().unwrap_or(0.0);
+                            if v.is_finite() { v } else { 0.0 }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let eff_active_risk = spec.active_risk.unwrap_or(bench_act.is_some());
+
+            let qp_mode = match spec.mode {
+                PortfolioMode::LongOnly => ResearchQpMode::LongOnly,
+                PortfolioMode::MarketNeutral | PortfolioMode::Signed => {
+                    ResearchQpMode::MarketNeutral
+                }
+            };
+            let sol = solve_research_qp(&ResearchQpProblem {
+                mode: qp_mode,
+                alpha: &alpha_act,
+                h_prev: &hp_act,
+                lb: &lb_act,
+                ub: &ub_act,
+                covariance: cov_arg,
+                risk_aversion: spec.risk_aversion,
+                regularization_l2: spec.regularization_l2,
+                turnover_l1: spec.turnover_l1,
+                turnover_l2: spec.turnover_l2,
+                max_turnover_1way: eff_max_to,
+                min_pos_weight: eff_min_pos,
+                target_sum: eff_target_sum_sub,
+                gross_limit: eff_gross_limit_sub,
+                group_ids: group_act.as_deref(),
+                group_neutral: spec.group_neutral,
+                max_group_weight: spec.max_group_weight,
+                styles: styles_act.as_deref(),
+                n_styles,
+                style_neutral: spec.style_neutral,
+                style_bounds: extras.style_bounds,
+                benchmark_weights: bench_act.as_deref(),
+                active_risk: eff_active_risk,
+                max_active_weight: spec.max_active_weight,
+                enforce_target_sum,
+                net_bounds: eff_net_bounds_sub,
+                solver_tol: spec.solver_tol,
+                solver_max_iter: spec.solver_max_iter,
+            })
+            .map_err(|e| {
+                LabError::Internal(format!("predict_live QP solve failed on {as_of_date}: {e}"))
+            })?;
+            (sol.weights, sol.status)
+        }
+        ResearchOptSolver::Erc | ResearchOptSolver::RiskBudget => {
+            return Err(LabError::Internal(
+                "predict_live ERC/RiskBudget solver should have been dispatched before QP/KKT path"
+                    .into(),
+            ));
+        }
+    };
+
+    let mut full = pinned_weights;
+    for (&i, &w) in act_idx.iter().zip(&w_act) {
+        if let Some(slot) = full.get_mut(i) {
+            *slot = w;
+        }
+    }
+    Ok(LiveOptOutcome {
+        weights: full,
+        solver_status: status,
+        is_rebalance_day: is_reb,
+        eligible_mask: elig,
+    })
+}
+
+/// Solve a single unlagged bar-`as_of` optimization step for `T+1 Open` target weights,
+/// honoring `BookSpec.rebalance_every` & `rebalance_anchor` (`AF-092`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "live optimization step carries signal, previous weights, constraints, covariance, and rebalance parameters"
+)]
+pub fn solve_live_opt_step_with_cadence(
+    as_of_date: &str,
+    dates: &[TradingDate],
+    as_of_idx: usize,
+    signal_row: &[f64],
+    mask_row: Option<&[bool]>,
+    max_w_row: Option<&[f64]>,
+    min_w_row: Option<&[f64]>,
+    adv_row: Option<&[f64]>,
+    group_ids: Option<&[i64]>,
+    target_sum_override: Option<f64>,
+    gross_limit_override: Option<f64>,
+    returns_history: Option<&[f64]>,
+    spec: &ResearchOptSpec,
+    current_weights: Option<&[f64]>,
+) -> Result<LiveOptOutcome, LabError> {
+    solve_live_opt_step_with_extras(
+        as_of_date,
+        dates,
+        as_of_idx,
+        signal_row,
+        mask_row,
+        max_w_row,
+        min_w_row,
+        adv_row,
+        group_ids,
+        target_sum_override,
+        gross_limit_override,
+        returns_history,
+        spec,
+        current_weights,
+        &LiveOptExtras::default(),
+    )
+}
+
+/// Backward-compatible wrapper around [`solve_live_opt_step_with_cadence`] without cadence dates.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "live optimization step carries signal, previous weights, constraints, covariance, and rebalance parameters"
+)]
+pub fn solve_live_opt_step(
+    as_of_date: &str,
+    signal_row: &[f64],
+    mask_row: Option<&[bool]>,
+    max_w_row: Option<&[f64]>,
+    min_w_row: Option<&[f64]>,
+    adv_row: Option<&[f64]>,
+    group_ids: Option<&[i64]>,
+    target_sum_override: Option<f64>,
+    gross_limit_override: Option<f64>,
+    spec: &ResearchOptSpec,
+    current_weights: Option<&[f64]>,
+) -> Result<Vec<f64>, LabError> {
+    let mut single_spec = spec.clone();
+    single_spec.rebalance_every = 1;
+    let outcome = solve_live_opt_step_with_cadence(
+        as_of_date,
+        &[],
+        0,
+        signal_row,
+        mask_row,
+        max_w_row,
+        min_w_row,
+        adv_row,
+        group_ids,
+        target_sum_override,
+        gross_limit_override,
+        None,
+        &single_spec,
+        current_weights,
+    )?;
+    Ok(outcome.weights)
+}
+
+/// Resolve and validate `as_of` date index against `dates` and `cutoff` (`as_of <= cutoff`).
+pub fn resolve_live_as_of_index(
+    dates: &[TradingDate],
+    as_of: Option<Date>,
+    cutoff: Option<Timestamp>,
+) -> Result<(usize, String), LabError> {
+    if dates.is_empty() {
+        return Err(LabError::Internal(
+            "predict_live: panel has no dates".into(),
+        ));
+    }
+    let cutoff_date = cutoff.map(|ts| {
+        let days = ts.micros().saturating_sub(1) / 86_400_000_000;
+        Date::from_days(days as u32)
+    });
+    let idx = match as_of {
+        Some(target) => {
+            if let Some(c) = cutoff_date
+                && target > c
+            {
+                return Err(LabError::Lookahead {
+                    detail: format!(
+                        "predict_live as_of={} exceeds lab cutoff={}",
+                        format_ymd(target),
+                        format_ymd(c)
+                    ),
+                });
+            }
+            dates
+                .iter()
+                .rposition(|d| *d <= TradingDate::from(target))
+                .ok_or_else(|| {
+                    LabError::Internal(format!(
+                        "predict_live: no trading session <= as_of={}",
+                        format_ymd(target)
+                    ))
+                })?
+        }
+        None => {
+            if let Some(c) = cutoff_date {
+                dates
+                    .iter()
+                    .rposition(|d| *d <= TradingDate::from(c))
+                    .ok_or_else(|| {
+                        LabError::Internal(format!(
+                            "predict_live: no trading session <= cutoff={}",
+                            format_ymd(c)
+                        ))
+                    })?
+            } else {
+                dates.len() - 1
+            }
+        }
+    };
+    let as_of_date = dates.get(idx).ok_or_else(|| {
+        LabError::Internal("predict_live: resolved as_of index out of bounds".into())
+    })?;
+    let as_of_civil = Date::try_from(*as_of_date)
+        .map_err(|e| LabError::Internal(format!("predict_live: invalid as_of_date: {e}")))?;
+    let as_of_str = format_ymd(as_of_civil);
+    Ok((idx, as_of_str))
+}
+
+/// Canonicalize a `LivePredictionResult` to deterministic lexicographical `symbols` order.
+pub fn canonicalize_live_prediction(mut res: LivePredictionResult) -> LivePredictionResult {
+    let n = res.symbols.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| res.symbols.get(a).cmp(&res.symbols.get(b)));
+    if order.iter().enumerate().all(|(i, &p)| i == p) {
+        return res;
+    }
+    res.symbols = order
+        .iter()
+        .filter_map(|&i| res.symbols.get(i).cloned())
+        .collect();
+    res.instruments = order
+        .iter()
+        .filter_map(|&i| res.instruments.get(i).copied())
+        .collect();
+    res.signal = order
+        .iter()
+        .filter_map(|&i| res.signal.get(i).copied())
+        .collect();
+    if let Some(tw) = res.target_weights {
+        res.target_weights = Some(order.iter().filter_map(|&i| tw.get(i).copied()).collect());
+    }
+    if let Some(rp) = res.ref_prices {
+        res.ref_prices = Some(order.iter().filter_map(|&i| rp.get(i).copied()).collect());
+    }
+    if let Some(caps) = res.max_weight_caps {
+        res.max_weight_caps = Some(order.iter().filter_map(|&i| caps.get(i).copied()).collect());
+    }
+    for flags in res.universe_flags.values_mut() {
+        *flags = order
+            .iter()
+            .filter_map(|&i| flags.get(i).copied())
+            .collect();
+    }
+    for vals in res.factor_values.values_mut() {
+        *vals = order.iter().filter_map(|&i| vals.get(i).copied()).collect();
+    }
+    for vals in res.model_scores.values_mut() {
+        *vals = order.iter().filter_map(|&i| vals.get(i).copied()).collect();
+    }
+    res
+}

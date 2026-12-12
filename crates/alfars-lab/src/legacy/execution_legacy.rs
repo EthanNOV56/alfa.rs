@@ -12,14 +12,14 @@ use alfars_executor::legacy::matching::ExecSessionId;
 use alfars_persistence::{Checkpoint, CheckpointStore};
 
 use crate::error::LabError;
-use crate::gates::{GateKind, GateRequest, GateVerdict};
 use crate::legacy::factor_warehouse::{self, LegacyLabWarehouseExt};
 use crate::legacy::task_graph::lab_methods::{
     empty_factor_registry, factor_registry_mut, factor_registry_ref, task_state, task_state_mut,
 };
 use crate::legacy::task_graph::records::{PortfolioRecord, StoredPlanJson, StoredTarget};
-use crate::release::DeploymentRecord;
 use crate::session::AlfarsLab;
+use crate::session::gates::{GateKind, GateRequest, GateVerdict};
+use crate::session::runtime::DeploymentRecord;
 
 pub mod account_backtest;
 pub mod package;

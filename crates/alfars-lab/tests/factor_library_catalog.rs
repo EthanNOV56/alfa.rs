@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::AlfarsLab;
-use alfars_lab::dataspec::DirectLabOptions;
-use alfars_lab::factor_library::DefinitionReadiness;
+use alfars_lab::data::DirectLabOptions;
+use alfars_lab::factors::library::DefinitionReadiness;
 use arrow::array::StringArray;
 use chrono::NaiveDate;
 

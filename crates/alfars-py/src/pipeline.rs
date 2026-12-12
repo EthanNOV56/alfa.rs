@@ -29,12 +29,7 @@ use alfars_data::panel::dataspec::UniverseSpec;
 use alfars_data::storage::parquet_filter::{
     filter_calendar_parquet_physically, filter_parquet_physically,
 };
-use alfars_lab::pipeline::{
-    BlendSpec, BlendWeights, LgbmSpec, LinearSpec, ModelSpec, OnlineExpertPipelineSpec,
-    PipelineSpec, TruncationAuditReport, TruncationAuditRow, UniverseSpecDto,
-    canonical_json_string, canonical_sha256_prefix16,
-};
-use alfars_lab::pipeline_runner::{
+use alfars_lab::pipeline::runner::{
     ExternalFactorPanel, FunnelRow, LGBM_MONOTONE_KEY, PipelineBookConfig, PipelineLiveOptions,
     PipelineModelOutput, PipelineRunOptions, PipelineRunner, PipelineSignalOutput,
     PseudoProdCacheContext, PseudoProdOutcome, PseudoProdRequest, RawMatrix, RoutingTableInput,
@@ -43,6 +38,11 @@ use alfars_lab::pipeline_runner::{
     effective_pipeline_factors, eval_lagged_factors_batch, eval_universe_mask_raw,
     extract_lgbm_spec_monotone, is_alpha_free_risk_solver, parse_lot_rounding, update_per_key_max,
     validate_lgbm_spec_monotone_af109, validate_online_expert_spec,
+};
+use alfars_lab::pipeline::{
+    BlendSpec, BlendWeights, LgbmSpec, LinearSpec, ModelSpec, OnlineExpertPipelineSpec,
+    PipelineSpec, TruncationAuditReport, TruncationAuditRow, UniverseSpecDto,
+    canonical_json_string, canonical_sha256_prefix16,
 };
 use alfars_strat::{
     LiveRefitMode, ParsedMonotoneConstraints, monotone_to_json_value,
@@ -2427,14 +2427,15 @@ impl PyPipelineRun {
         } else {
             self.signal.bind(py)
         };
-        let run_bt = |spec: alfars_lab::reports::ExecutionSpec| -> PyResult<Bound<'py, PyAny>> {
-            let kw = PyDict::new(py);
-            kw.set_item("exec", Bound::new(py, PyExecutionSpec { inner: spec })?)?;
-            if let Some(ref w) = inf_win_py {
-                kw.set_item("window", w)?;
-            }
-            lab.getattr("backtest")?.call((bt_target,), Some(&kw))
-        };
+        let run_bt =
+            |spec: alfars_lab::execution::reports::ExecutionSpec| -> PyResult<Bound<'py, PyAny>> {
+                let kw = PyDict::new(py);
+                kw.set_item("exec", Bound::new(py, PyExecutionSpec { inner: spec })?)?;
+                if let Some(ref w) = inf_win_py {
+                    kw.set_item("window", w)?;
+                }
+                lab.getattr("backtest")?.call((bt_target,), Some(&kw))
+            };
 
         // 4. Zero-Cost Opt Target (if opt present)
         if self.has_opt {
@@ -3160,34 +3161,39 @@ fn run_pipeline_impl(
         let f_syms: Vec<Option<Vec<String>>> = out
             .factors
             .iter()
-            .map(|(_, rec)| alfars_lab::t2_weights::resolve_symbols(&guard, rec.instruments()).ok())
+            .map(|(_, rec)| {
+                alfars_lab::execution::t2_weights::resolve_symbols(&guard, rec.instruments()).ok()
+            })
             .collect();
         let m_syms: Vec<Option<Vec<String>>> = out
             .models
             .iter()
             .map(|(_, m)| match m {
-                PipelineModelOutput::Linear(r) => alfars_lab::t2_weights::resolve_symbols(
-                    &guard,
-                    &r.baseline().signal.instruments,
-                )
-                .ok(),
-                PipelineModelOutput::Lgbm(r) => alfars_lab::t2_weights::resolve_symbols(
+                PipelineModelOutput::Linear(r) => {
+                    alfars_lab::execution::t2_weights::resolve_symbols(
+                        &guard,
+                        &r.baseline().signal.instruments,
+                    )
+                    .ok()
+                }
+                PipelineModelOutput::Lgbm(r) => alfars_lab::execution::t2_weights::resolve_symbols(
                     &guard,
                     &r.baseline().signal.instruments,
                 )
                 .ok(),
                 PipelineModelOutput::OnlineExpert(r) => {
-                    alfars_lab::t2_weights::resolve_symbols(&guard, r.instruments()).ok()
+                    alfars_lab::execution::t2_weights::resolve_symbols(&guard, r.instruments()).ok()
                 }
             })
             .collect();
         let s_syms: Option<Vec<String>> = match &out.signal {
             PipelineSignalOutput::SingleModel(_) => None,
             PipelineSignalOutput::Factor(rec) => {
-                alfars_lab::t2_weights::resolve_symbols(&guard, rec.instruments()).ok()
+                alfars_lab::execution::t2_weights::resolve_symbols(&guard, rec.instruments()).ok()
             }
             PipelineSignalOutput::Preview(prev) => {
-                alfars_lab::t2_weights::resolve_symbols(&guard, &prev.signal.instruments).ok()
+                alfars_lab::execution::t2_weights::resolve_symbols(&guard, &prev.signal.instruments)
+                    .ok()
             }
         };
         Ok::<_, PyErr>((out, f_syms, m_syms, s_syms))
@@ -4898,7 +4904,7 @@ pub(crate) fn audit_truncation_for_lab(
 /// `ref_prices`, `universe_flags`, `max_weight_caps`, `factor_values`, and `model_scores`.
 #[pyclass(name = "LivePrediction", frozen)]
 pub struct PyLivePrediction {
-    pub(crate) inner: alfars_lab::live_predict::LivePredictionResult,
+    pub(crate) inner: alfars_lab::pipeline::live_predict::LivePredictionResult,
 }
 
 #[pymethods]
@@ -5083,7 +5089,7 @@ pub(crate) fn predict_live_for_lab(
     unknown_initial_policy: &str,
     max_threads: Option<usize>,
 ) -> PyResult<PyLivePrediction> {
-    use alfars_lab::live_predict::UnknownInitialPolicy;
+    use alfars_lab::pipeline::live_predict::UnknownInitialPolicy;
 
     let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
         .map_err(alfars_lab::LabError::Strat)
@@ -5743,7 +5749,8 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
             .call(args_tuple, None)?;
     }
 
-    let exec_override: Option<alfars_lab::reports::ExecutionSpec> = if let Some(e_obj) = execution
+    let exec_override: Option<alfars_lab::execution::reports::ExecutionSpec> = if let Some(e_obj) =
+        execution
         && !e_obj.is_none()
     {
         let e = e_obj.extract::<PyRef<'_, PyExecutionSpec>>().map_err(|_| {

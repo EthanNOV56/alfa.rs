@@ -14,9 +14,9 @@ use super::{
     self as factor_warehouse, LegacyLabWarehouseExt, LegacyOnboardingPanelProvider,
     warehouse_state, warehouse_state_mut,
 };
-use crate::dataspec::factor_record::OnboardingPanelProvider;
+use crate::data::OnboardingPanelProvider;
 use crate::error::LabError;
-use crate::factor_library::{DefinitionReadiness, LibraryDirection};
+use crate::factors::library::{DefinitionReadiness, LibraryDirection};
 use crate::legacy::task_graph::lab_methods::{
     LegacyLabTaskGraphExt, empty_factor_registry, factor_registry_mut, factor_registry_ref,
 };

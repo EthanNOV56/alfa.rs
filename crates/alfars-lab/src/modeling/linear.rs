@@ -16,9 +16,9 @@ use alfars_strat::{
     score_linear_live_row,
 };
 
-use crate::dataspec::factor_record::FactorValueRecord;
+use crate::data::factor_record::FactorValueRecord;
 use crate::error::LabError;
-use crate::factor_postprocess::resolve_strat_mask;
+use crate::factors::postprocess::resolve_strat_mask;
 use crate::modeling::label::{
     LabelPanelEvidence, build_label_free_evidence, evaluate_research_label, factor_panel_views,
 };

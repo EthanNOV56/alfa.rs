@@ -24,10 +24,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
 use alfars_lab::LabError;
-use alfars_lab::declarative_warehouse::{
+use alfars_lab::governance::declarative_warehouse::{
     corr_matrix_report, render_catalog_html, render_catalog_markdown,
 };
-use alfars_lab::factor_board::{FactorBoardConfig, FactorBoardServer};
+use alfars_lab::governance::factor_board::{FactorBoardConfig, FactorBoardServer};
 use alfars_lab::legacy::factor_warehouse::{FactorCandidateSpec, FactorWarehouseRecord};
 use alfars_warehouse::declarative::{
     DeclarativeAliasRecord, DeclarativeCandidateInput, DeclarativeDisposition,

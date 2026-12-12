@@ -126,9 +126,9 @@ pub use streamed::{
     reopen_incomplete_phase_one, retained_owner_bytes, retained_vec_bytes,
 };
 
-use crate::dataspec::factor_record::OnboardingPanelProvider;
+use crate::data::OnboardingPanelProvider;
 use crate::error::LabError;
-use crate::factor_library::{
+use crate::factors::library::{
     LibraryDefinition, LibraryDirection, LibraryWarmup, check_ready_for_candidate,
     lookup_definition_warmup,
 };

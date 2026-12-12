@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use sha2::{Digest, Sha256};
 
 use alfars_lab::LabError;
-use alfars_lab::trial_ledger::{TrialLedgerMode, TrialSplitRole};
+use alfars_lab::governance::trial_ledger::{TrialLedgerMode, TrialSplitRole};
 
 use crate::conversions::{
     expand_tilde, extract_signal_matrix, lab_err, naive_date_to_temporal, normalize_naive_date,
@@ -29,10 +29,10 @@ use crate::trial_ledger::{
 
 pub(crate) fn parse_min_obs_policy(
     raw: &str,
-) -> PyResult<alfars_lab::t2_weights::QuantileMinObsPolicy> {
+) -> PyResult<alfars_lab::execution::t2_weights::QuantileMinObsPolicy> {
     match raw {
-        "raise" => Ok(alfars_lab::t2_weights::QuantileMinObsPolicy::Raise),
-        "skip_day" => Ok(alfars_lab::t2_weights::QuantileMinObsPolicy::SkipDay),
+        "raise" => Ok(alfars_lab::execution::t2_weights::QuantileMinObsPolicy::Raise),
+        "skip_day" => Ok(alfars_lab::execution::t2_weights::QuantileMinObsPolicy::SkipDay),
         other => Err(PyValueError::new_err(format!(
             "unknown min_obs_policy {other:?} (expected 'raise' or 'skip_day')"
         ))),
@@ -161,13 +161,14 @@ pub(crate) fn backtest_quantiles_impl<'py>(
 
     let mut lab = checked_lab(&lab_ref.inner)?;
     let research_cutoff = resolve_cutoff(&lab, cutoff, "backtest_quantiles")?;
-    let symbols = alfars_lab::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+    let symbols =
+        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
     let eff_bytes = max_bytes
         .or_else(|| lab.budget_max_bytes())
         .unwrap_or(8_589_934_592);
     let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
 
-    let request = alfars_lab::t2_weights::QuantileBacktestRequest {
+    let request = alfars_lab::execution::t2_weights::QuantileBacktestRequest {
         dates,
         instruments,
         symbols,
@@ -191,7 +192,7 @@ pub(crate) fn backtest_quantiles_impl<'py>(
         cache_dir: cache_dir.map(expand_tilde),
         ignore_tradability: !tradable,
         execution: exec_val,
-        rebalance: alfars_lab::t2_weights::ExplicitRebalance::Daily,
+        rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
         outside_participation,
         include_reverse_ls,
         oos_start: oos_start_date,
@@ -206,12 +207,10 @@ pub(crate) fn backtest_quantiles_impl<'py>(
         factor_name: None,
         min_obs_policy: parsed_min_obs_policy,
     };
-    let report =
-        alfars_lab::t2_weights::run_quantile_backtest(&mut lab, &request).map_err(|error| {
-            match error {
-                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                other => lab_err(other),
-            }
+    let report = alfars_lab::execution::t2_weights::run_quantile_backtest(&mut lab, &request)
+        .map_err(|error| match error {
+            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+            other => lab_err(other),
         })?;
     let raw = quantile_report_to_py_dict(py, &report)?;
     new_quantile_report_from_dict(py, raw.bind(py), oos_str)
@@ -393,12 +392,12 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
                 crate::conversions::fmt_trading_day(end_d),
             ));
         }
-        let symbols =
-            alfars_lab::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments)
+            .map_err(lab_err)?;
         let factor_name = Some(name.clone());
         batch_items.push((
             name,
-            alfars_lab::t2_weights::QuantileBacktestRequest {
+            alfars_lab::execution::t2_weights::QuantileBacktestRequest {
                 dates,
                 instruments,
                 symbols,
@@ -422,7 +421,7 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
                 cache_dir: cache_path.clone(),
                 ignore_tradability: !tradable,
                 execution: exec_val,
-                rebalance: alfars_lab::t2_weights::ExplicitRebalance::Daily,
+                rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
                 outside_participation,
                 include_reverse_ls,
                 oos_start: oos_start_date,
@@ -440,16 +439,17 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
         ));
     }
 
-    let (reports, batch_failures) = alfars_lab::t2_weights::run_quantile_backtest_many_ext(
-        &mut lab,
-        batch_items,
-        eff_threads,
-        ignore_failures,
-    )
-    .map_err(|error| match error {
-        LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-        other => lab_err(other),
-    })?;
+    let (reports, batch_failures) =
+        alfars_lab::execution::t2_weights::run_quantile_backtest_many_ext(
+            &mut lab,
+            batch_items,
+            eff_threads,
+            ignore_failures,
+        )
+        .map_err(|error| match error {
+            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+            other => lab_err(other),
+        })?;
     for (k, v) in batch_failures {
         failures_map.insert(k, v);
     }
@@ -469,27 +469,32 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
         };
         let target_h = ledger_horizon.unwrap_or(ic_horizon);
         let exec_str = match exec_val {
-            alfars_lab::t2_weights::ExplicitExecution::Open => "open",
-            alfars_lab::t2_weights::ExplicitExecution::Vwap => "vwap",
-            alfars_lab::t2_weights::ExplicitExecution::Close => "close",
+            alfars_lab::execution::t2_weights::ExplicitExecution::Open => "open",
+            alfars_lab::execution::t2_weights::ExplicitExecution::Vwap => "vwap",
+            alfars_lab::execution::t2_weights::ExplicitExecution::Close => "close",
         };
         let label_spec = format!("rank_ic_{exec_str}_h{target_h}");
 
         for (name, rep) in &reports {
-            let ic_summary =
-                if let Some(decay_entry) = rep.ic_decay.as_ref().and_then(|m| m.get(&target_h)) {
-                    match exec_val {
-                        alfars_lab::t2_weights::ExplicitExecution::Open => &decay_entry.open,
-                        alfars_lab::t2_weights::ExplicitExecution::Vwap => &decay_entry.vwap,
-                        alfars_lab::t2_weights::ExplicitExecution::Close => &decay_entry.close,
+            let ic_summary = if let Some(decay_entry) =
+                rep.ic_decay.as_ref().and_then(|m| m.get(&target_h))
+            {
+                match exec_val {
+                    alfars_lab::execution::t2_weights::ExplicitExecution::Open => &decay_entry.open,
+                    alfars_lab::execution::t2_weights::ExplicitExecution::Vwap => &decay_entry.vwap,
+                    alfars_lab::execution::t2_weights::ExplicitExecution::Close => {
+                        &decay_entry.close
                     }
-                } else {
-                    match exec_val {
-                        alfars_lab::t2_weights::ExplicitExecution::Open => &rep.rank_ic_open,
-                        alfars_lab::t2_weights::ExplicitExecution::Vwap => &rep.rank_ic_vwap,
-                        alfars_lab::t2_weights::ExplicitExecution::Close => &rep.rank_ic_close,
+                }
+            } else {
+                match exec_val {
+                    alfars_lab::execution::t2_weights::ExplicitExecution::Open => &rep.rank_ic_open,
+                    alfars_lab::execution::t2_weights::ExplicitExecution::Vwap => &rep.rank_ic_vwap,
+                    alfars_lab::execution::t2_weights::ExplicitExecution::Close => {
+                        &rep.rank_ic_close
                     }
-                };
+                }
+            };
             let expr_hash = expr_hashes
                 .get(name)
                 .cloned()

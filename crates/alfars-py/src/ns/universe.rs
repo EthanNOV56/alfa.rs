@@ -49,7 +49,7 @@ impl PyUniverseHandle {
         let d = naive_date_to_temporal(normalize_naive_date(day, "day")?)?;
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
-        alfars_lab::factor_matrix::universe_members_dynamic(&mut lab, &self.def.name, d)
+        alfars_lab::factors::matrix::universe_members_dynamic(&mut lab, &self.def.name, d)
             .map_err(lab_err)
     }
 
@@ -275,7 +275,7 @@ impl PyUniverseNS {
             .or_else(|| lab.budget_max_bytes())
             .unwrap_or(8_589_934_592);
         let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-        let stats = alfars_lab::factor_matrix::compute_universe_stats(
+        let stats = alfars_lab::factors::matrix::compute_universe_stats(
             &mut lab,
             &name,
             parsed_win,
@@ -307,7 +307,7 @@ impl PyUniverseNS {
         let d = naive_date_to_temporal(normalize_naive_date(day, "day")?)?;
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
-        alfars_lab::factor_matrix::universe_members_dynamic(&mut lab, &name, d).map_err(lab_err)
+        alfars_lab::factors::matrix::universe_members_dynamic(&mut lab, &name, d).map_err(lab_err)
     }
 
     #[getter]

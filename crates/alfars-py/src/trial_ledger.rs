@@ -12,7 +12,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use alfars_lab::trial_ledger::{
+use alfars_lab::governance::trial_ledger::{
     FactorLedgerSummary, FactorTrialRecord, StrategyLedgerSummary, StrategyTrialRecord,
     TestUnsealRecord, TestUnsealSummary, TrialLedger, TrialLedgerConfig, TrialLedgerMode,
     TrialScopeKey, TrialSplitRole,
@@ -85,7 +85,7 @@ impl PyTrialLedgerConfig {
                 }
             }
         };
-        let dir_path = alfars_lab::trial_ledger::resolve_trial_ledger_store_dir(
+        let dir_path = alfars_lab::governance::trial_ledger::resolve_trial_ledger_store_dir(
             explicit_dir,
             None,
             parsed_mode,

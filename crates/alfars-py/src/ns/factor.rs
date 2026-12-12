@@ -17,8 +17,8 @@ use pyo3::types::{PyDict, PyList, PyModule, PyString, PyTuple};
 
 use alfars_core::time::{Timestamp, TradingDate};
 use alfars_data::panel::dataspec::DataTable;
-use alfars_lab::factor_corr::{FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest};
-use alfars_lab::factor_postprocess::{
+use alfars_lab::factors::corr::{FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest};
+use alfars_lab::factors::postprocess::{
     IndustrySpec, MissingIndustryPolicy, PostprocessConfig, PostprocessCovariate, PostprocessMask,
     RegressWeightSpec, SizeSpec, StandardizeSpec, WinsorizeSpec,
 };
@@ -299,7 +299,7 @@ fn resolve_postprocess_covariates(
         for item_res in cov_seq.try_iter()? {
             let item = item_res?;
             if let Ok(expr_str) = item.extract::<String>() {
-                let lagged = alfars_lab::factor_postprocess::eval_lagged_plane_for_factor(
+                let lagged = alfars_lab::factors::postprocess::eval_lagged_plane_for_factor(
                     lab,
                     ref_factor,
                     &expr_str,
@@ -315,7 +315,7 @@ fn resolve_postprocess_covariates(
                     lagged_values: lagged,
                 });
             } else if let Ok(cov_factor) = item.extract::<PyRef<'_, PyFactor>>() {
-                let lagged = alfars_lab::factor_postprocess::extract_factor_plane_for_target(
+                let lagged = alfars_lab::factors::postprocess::extract_factor_plane_for_target(
                     ref_factor,
                     &cov_factor.inner,
                     "neutralize covariate",
@@ -348,7 +348,7 @@ fn resolve_postprocess_mask(
     };
     let mask_obj = mask_obj_py.bind(py);
     if let Ok(mask_str) = mask_obj.extract::<String>() {
-        let lagged = alfars_lab::factor_postprocess::eval_lagged_plane_for_factor(
+        let lagged = alfars_lab::factors::postprocess::eval_lagged_plane_for_factor(
             lab,
             ref_factor,
             &mask_str,
@@ -368,7 +368,7 @@ fn resolve_postprocess_mask(
             lagged_active: active,
         }))
     } else if let Ok(mask_factor) = mask_obj.extract::<PyRef<'_, PyFactor>>() {
-        let lagged = alfars_lab::factor_postprocess::extract_factor_plane_for_target(
+        let lagged = alfars_lab::factors::postprocess::extract_factor_plane_for_target(
             ref_factor,
             &mask_factor.inner,
             "mask",
@@ -595,7 +595,7 @@ impl PyFactorNS {
         max_bytes: Option<u64>,
         max_threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        alfars_lab::factor_matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
+        alfars_lab::factors::matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
         let eff_mask = if universe.is_some() && matches!(mask, OptArg::Unset) {
             None
@@ -607,7 +607,7 @@ impl PyFactorNS {
             .or_else(|| lab.budget_max_bytes())
             .unwrap_or(8_589_934_592);
         let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-        let raw = alfars_lab::factor_matrix::eval_raw_factor_matrix(
+        let raw = alfars_lab::factors::matrix::eval_raw_factor_matrix(
             &mut lab,
             &expression,
             direction,
@@ -741,7 +741,7 @@ impl PyFactorNS {
     ) -> PyResult<Py<PyAny>> {
         let items = extract_expr_items(expressions)?;
         for (_, expr) in &items {
-            alfars_lab::factor_matrix::reject_label_only_ops(expr).map_err(lab_err)?;
+            alfars_lab::factors::matrix::reject_label_only_ops(expr).map_err(lab_err)?;
         }
         let (eff_mask, inner_arc) = {
             let lab_ref = self.lab.borrow(py);
@@ -758,7 +758,7 @@ impl PyFactorNS {
                 .or_else(|| lab.budget_max_bytes())
                 .unwrap_or(8_589_934_592);
             let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-            alfars_lab::factor_matrix::eval_raw_factor_matrix_many(
+            alfars_lab::factors::matrix::eval_raw_factor_matrix_many(
                 &mut lab,
                 &items,
                 direction,
@@ -1087,7 +1087,7 @@ impl PyFactorNS {
         )?;
 
         let expanded_cache = cache_dir.map(expand_tilde);
-        let out = alfars_lab::factor_postprocess::postprocess_factor_with_extras(
+        let out = alfars_lab::factors::postprocess::postprocess_factor_with_extras(
             &mut lab,
             &factor.inner,
             &cfg,
@@ -1102,10 +1102,9 @@ impl PyFactorNS {
             LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
             other => lab_err(other),
         })?;
-        let symbols = factor
-            .symbols
-            .clone()
-            .or_else(|| alfars_lab::t2_weights::resolve_symbols(&lab, out.instruments()).ok());
+        let symbols = factor.symbols.clone().or_else(|| {
+            alfars_lab::execution::t2_weights::resolve_symbols(&lab, out.instruments()).ok()
+        });
         Ok(PyFactor {
             inner: out,
             symbols,
@@ -1193,7 +1192,7 @@ impl PyFactorNS {
             .map(|(name, f)| (name.clone(), &f.inner))
             .collect();
         let expanded_cache = cache_dir.map(expand_tilde);
-        let results = alfars_lab::factor_postprocess::postprocess_factors_many_with_extras(
+        let results = alfars_lab::factors::postprocess::postprocess_factors_many_with_extras(
             &mut lab,
             &factor_refs,
             &cfg,
@@ -1211,10 +1210,9 @@ impl PyFactorNS {
 
         let out_dict = PyDict::new(py);
         for ((name, rec), (_, orig)) in results.into_iter().zip(named.iter()) {
-            let symbols = orig
-                .symbols
-                .clone()
-                .or_else(|| alfars_lab::t2_weights::resolve_symbols(&lab, rec.instruments()).ok());
+            let symbols = orig.symbols.clone().or_else(|| {
+                alfars_lab::execution::t2_weights::resolve_symbols(&lab, rec.instruments()).ok()
+            });
             out_dict.set_item(
                 name,
                 PyFactor {
@@ -1317,7 +1315,7 @@ impl PyFactorNS {
             min_days,
             cutoff: norm_cutoff,
         };
-        let report = alfars_lab::factor_corr::compute_factor_corr_matrix(
+        let report = alfars_lab::factors::corr::compute_factor_corr_matrix(
             &lab,
             &factor_refs,
             extra_mask.as_ref(),
@@ -1994,7 +1992,7 @@ impl PyFactorNS {
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
         })?;
-        let rendered = alfars_lab::declarative_warehouse::export_declarative_catalog(
+        let rendered = alfars_lab::governance::declarative_warehouse::export_declarative_catalog(
             wh,
             format,
             parsed_role,

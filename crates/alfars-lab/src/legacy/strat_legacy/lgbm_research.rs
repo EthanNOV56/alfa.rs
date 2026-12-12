@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::catalog::{self, StratCatalogSelection};
 use super::catalog_source::{CatalogInputs, CatalogSource};
 use super::library::StratLibrarySelection;
-use crate::dataspec::factor_record::FactorPanelLineage;
+use crate::data::FactorPanelLineage;
 use crate::error::LabError;
 use crate::legacy::factor_warehouse::{LegacyLabWarehouseExt, onboarding, warehouse_state};
 use crate::legacy::task_graph::lab_methods::LegacyLabTaskGraphExt;

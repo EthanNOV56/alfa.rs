@@ -25,7 +25,7 @@ use alfars_expr::legacy::qcut::{
 use alfars_expr::legacy::registry::FactorRegistry;
 use alfars_strat::legacy::factor_warehouse::{MissingAction, MissingHandling, SynthesisMethod};
 
-pub use crate::dataspec::factor_record::{
+pub use crate::data::{
     FactorPanelLineage, FactorRevisionChainWire, FactorRevisionEntryWire, FactorValueProvenance,
     FactorValueRecord, NamedDataRevision, NamedDataVersion, NamedPanelInputLineage,
     StableCalendarLineage, StablePanelVersion, StablePriceBasis, StableUniverseVersion,

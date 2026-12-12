@@ -17,18 +17,18 @@ use alfars_core::time::TradingDate;
 use alfars_data::panel::dataspec::{
     ColumnData, DataTable, InMemoryEnvOptions, naive_date_to_epoch_days,
 };
-use alfars_lab::dataspec::DirectLabOptions;
-use alfars_lab::factor_corr::{FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix};
-use alfars_lab::factor_matrix::{
+use alfars_lab::data::DirectLabOptions;
+use alfars_lab::factors::corr::{FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix};
+use alfars_lab::factors::matrix::{
     FactorMatrixCandidate, FactorMatrixRequest, eval_raw_factor_matrix,
     eval_raw_factor_matrix_many, run_factor_matrix,
 };
-use alfars_lab::factor_postprocess::{
+use alfars_lab::factors::postprocess::{
     MissingIndustryPolicy, PostprocessConfig, PostprocessCovariate, PostprocessMask,
     RegressWeightSpec, StandardizeSpec, WinsorizeSpec, postprocess_factor_with_extras,
     postprocess_factors_many_with_extras,
 };
-use alfars_lab::trial_ledger::{
+use alfars_lab::governance::trial_ledger::{
     FactorTrialRecord, StrategyTrialRecord, TestUnsealRecord, TrialLedgerConfig, TrialLedgerMode,
     TrialScopeKey, TrialSplitRole,
 };

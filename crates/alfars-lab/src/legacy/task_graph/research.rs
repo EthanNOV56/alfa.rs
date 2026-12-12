@@ -1,7 +1,7 @@
 //! Research batch orchestration types (lab-surface §1.2).
 
 use super::scheduler::TaskSpec;
-use crate::gates::PreflightReport;
+use crate::session::gates::PreflightReport;
 
 /// Batch submission envelope for research workloads.
 #[derive(Debug, Clone, PartialEq)]
