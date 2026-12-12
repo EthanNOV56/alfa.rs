@@ -144,7 +144,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-executor",
         "alfars-expr",
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::factor_warehouse"] == [
         "alfars-lab",
@@ -152,17 +151,14 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::registry"] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_strat::legacy::factor_warehouse"
     ] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert "alfars_strat::legacy::factor_warehouse" not in cfg["architecture"].get(
         "legacy_internal_seams", {}
@@ -192,16 +188,13 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert "alfars_book::legacy::optimizer" not in cfg["architecture"]["legacy_quarantine"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_portfolio::legacy::t4"] == [
         "alfars-executor",
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::matching"] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::research"] == [
         "alfars-lab",
@@ -209,11 +202,9 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::serial_matrix"] == [
         "alfars-diag",
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::account_matrix"] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::portfolio_t4"] == [
         "alfars-lab",
@@ -222,7 +213,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert "alfars_executor::legacy::lob_experiment" not in cfg["architecture"]["legacy_quarantine"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::factor_evidence"] == [
         "alfars-lab",
-        "alfars-py",
         "alfars-warehouse",
     ]
     # ADR-019 milestone: alfars-mine is 100% legacy-free (0 consumed allowlists, 0 legacy module).
@@ -238,7 +228,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert "crates/alfars-mine/src/gpu_similarity.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::screen"] == [
         "alfars-lab",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_warehouse::legacy::execution_storage"
@@ -250,33 +239,24 @@ def test_repo_policy_covers_all_21_crates() -> None:
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::task_graph"] == [
         "alfars-distributed",
-        "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::factor_warehouse"] == [
         "alfars-distributed",
-        "alfars-py",
     ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::strat_legacy"] == [
-        "alfars-py",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::opt_portfolio_legacy"] == [
-        "alfars-py",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::execution_legacy"] == [
-        "alfars-py",
-    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::strat_legacy"] == []
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::opt_portfolio_legacy"] == []
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::execution_legacy"] == []
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::local_mine_legacy"] == [
         "alfars-distributed",
-        "alfars-py",
     ]
-    assert cfg["architecture"]["legacy_quarantine"][
-        "alfars_lab::legacy::research_bundle_legacy"
-    ] == [
-        "alfars-py",
-    ]
-    # ADR-022 Stages 1-3 milestone: alfars, alfars-server & alfars-cli are 100% legacy-free (0 consumed allowlists)
-    # and all 5 alfars-cli binary roots are locked under `#![forbid(unsafe_code)]`.
-    for clean_l4 in ("alfars", "alfars-server", "alfars-cli"):
+    assert (
+        cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::research_bundle_legacy"]
+        == []
+    )
+    # ADR-022 + ADR-023 Stage 2b milestone: 100% of Layer 4 (alfars, alfars-server, alfars-cli, alfars-py)
+    # is 100% legacy-free (0 consumed allowlists) and all 5 alfars-cli binary roots are locked under
+    # `#![forbid(unsafe_code)]`.
+    for clean_l4 in ("alfars", "alfars-server", "alfars-cli", "alfars-py"):
         assert not any(
             clean_l4 in allowlist
             for allowlist in cfg["architecture"]["legacy_quarantine"].values()

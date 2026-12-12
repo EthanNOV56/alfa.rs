@@ -473,7 +473,7 @@ def test_family1_live_limits_and_mining_wave_spec_sha256_parity(tmp_path: Path) 
     cfg_path, _meta = _write_synthetic_coordinator_toml(tmp_path)
     lab = al.AlfarsLab.from_config(str(cfg_path))
     try:
-        profile = lab.factor.profile()
+        profile = lab.cluster.profile()
         assert "FactorResearchProfile(" in repr(profile)
         profile_serde = {
             "family_alias": profile.family_alias,
@@ -1264,7 +1264,7 @@ def test_family5_live_replay_coordination_audit_all_16_kinds_and_tamper_matrix()
 
 def test_stage3_pyo3_docstrings_pyi_literals_and_distributed_mining_repo_root() -> None:
     """Verify Stage 3 docstrings, exact .pyi Literal annotations, and test_distributed_mining REPO_ROOT fix."""
-    # Top-level function + distributed classes + AlfarsLab.cluster + FactorResearch methods docstrings
+    # Top-level function + distributed classes + AlfarsLab.cluster docstrings
     assert al.replay_coordination_audit.__doc__ and "SignedAuditEvent" in al.replay_coordination_audit.__doc__
     assert al.AlfarsLab.cluster.__doc__ and "ClusterNS" in al.AlfarsLab.cluster.__doc__
 
@@ -1275,37 +1275,15 @@ def test_stage3_pyo3_docstrings_pyi_literals_and_distributed_mining_repo_root() 
         al.ResearchWorkerSession,
         al.ResearchWorkerDrainReceipt,
         al.FactorResearchProfile,
-        al.FactorResearch,
     ):
         assert cls.__doc__ and len(cls.__doc__.strip()) > 10, f"missing __doc__ on {cls}"
-
-    for method_name in (
-        "catalog",
-        "definition",
-        "candidate",
-        "plan_onboarding",
-        "revise_onboarding_resources",
-        "repair_onboarding_declaration",
-        "repair_onboarding_execution",
-        "onboard",
-        "onboarding_status",
-        "profile",
-        "reserve",
-        "test_batch",
-        "revise_policy",
-        "get",
-        "history",
-        "aliases",
-        "list",
-    ):
-        doc = getattr(al.FactorResearch, method_name).__doc__
-        assert doc and len(doc.strip()) > 10, f"missing __doc__ on FactorResearch.{method_name}"
 
     lab = al.AlfarsLab.from_env()
     try:
         cluster_cls = type(lab.cluster)
         assert cluster_cls.__doc__ and "Single-authority" in cluster_cls.__doc__
         for m in (
+            "profile",
             "snapshot",
             "start",
             "stop",

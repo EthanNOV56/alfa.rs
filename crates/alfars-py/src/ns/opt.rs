@@ -9,8 +9,6 @@ use pyo3::types::{PyDict, PyModule, PyString, PyTuple};
 
 use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
-use alfars_lab::legacy::opt_portfolio_legacy::LegacyLabOptExt;
-use alfars_lab::legacy::strat_legacy::LegacyLabStratExt;
 
 use crate::conversions::{
     OptArg, extract_initial_weights, extract_signal_matrix, lab_err, naive_date_to_temporal,
@@ -21,15 +19,9 @@ use crate::lab::{PyLab, checked_lab};
 use crate::lab_backtest::backtest_impl;
 use crate::ns::PyOnlineExpertResult;
 use crate::ns::factor::eval_factor_inner;
-use crate::opt::{
-    PyDailyStyleDeclaration, PyDailyStyleReport, PyOptComparison, PyOptRun, PyOptimizeConfig,
-    PyPureStylePortfolioReport,
-};
+use crate::opt::{PyDailyStyleDeclaration, PyDailyStyleReport, PyPureStylePortfolioReport};
 use crate::opt_spec::{PyBookSpec, PyOptResult};
-use crate::strat::{
-    PyStratFactorBenchmark, PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview,
-    PyStratResearchBacktest,
-};
+use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
 
 fn resolve_budget_bytes(lab: &alfars_lab::AlfarsLab, explicit: Option<usize>) -> usize {
     explicit
@@ -53,7 +45,7 @@ fn is_mapping_or_series(obj: &Bound<'_, PyAny>) -> bool {
 }
 
 /// Decoupled portfolio optimization (KKT & Clarabel QP), closed-loop account
-/// backtesting, daily style diagnostics, and warehouse neutral opt lookup (`lab.opt`).
+/// backtesting, and daily style diagnostics (`lab.opt`).
 #[pyclass(name = "OptNS")]
 pub struct PyOptNS {
     pub(crate) lab: Py<PyLab>,
@@ -313,13 +305,6 @@ impl PyOptNS {
             return Err(crate::LookaheadError::new_err(
                 "lab.opt.optimize cannot accept an unlagged LivePrediction (lag_sessions=0, for_execution_session='next_open'); pass a lagged Factor/Strat signal or use lab.predict_live(..., optimizer=...) for T+1 Open weights",
             ));
-        }
-        if let Ok(opt_cfg) = target.extract::<PyOptimizeConfig>() {
-            let lab_ref = self.lab.borrow(py);
-            let mut lab = checked_lab(&lab_ref.inner)?;
-            let prep = lab.prepare_opt(opt_cfg.inner).map_err(lab_err)?;
-            let run = lab.complete_opt(&prep).map_err(lab_err)?;
-            return Ok(Bound::new(py, PyOptRun { inner: run })?.into_any().unbind());
         }
 
         // AF-045: support optimizer= ergonomic alias alongside spec=
@@ -599,58 +584,6 @@ impl PyOptNS {
             ));
         }
 
-        // Legacy sealed controlled replay for StratFactorBenchmark & native-library LGBM
-        if !has_spec && let Ok(bench) = research.extract::<PyRef<'_, PyStratFactorBenchmark>>() {
-            let (Some(s), Some(e)) = (start, end) else {
-                return Err(PyValueError::new_err(
-                    "start and end dates are required for StratFactorBenchmark replay",
-                ));
-            };
-            let sd = naive_date_to_temporal(normalize_naive_date(s, "start")?)?;
-            let ed = naive_date_to_temporal(normalize_naive_date(e, "end")?)?;
-            let window = DateRange::new(sd, ed)
-                .ok_or_else(|| PyValueError::new_err("start must be <= end"))?;
-            let lab_ref = self.lab.borrow(py);
-            let mut lab = checked_lab(&lab_ref.inner)?;
-            let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
-            let inner = lab
-                .backtest_factor_opt(&bench.inner, window, cap)
-                .map_err(|error| match error {
-                    LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                    other => lab_err(other),
-                })?;
-            return Ok(Bound::new(py, PyStratResearchBacktest { inner })?
-                .into_any()
-                .unbind());
-        }
-
-        if !has_spec
-            && let Ok(lgbm) = research.extract::<PyRef<'_, PyStratLgbmResearch>>()
-            && lgbm.inner.has_native_library_origin()
-        {
-            let (Some(s), Some(e)) = (start, end) else {
-                return Err(PyValueError::new_err(
-                    "start and end dates are required for native-library LGBM replay",
-                ));
-            };
-            let sd = naive_date_to_temporal(normalize_naive_date(s, "start")?)?;
-            let ed = naive_date_to_temporal(normalize_naive_date(e, "end")?)?;
-            let window = DateRange::new(sd, ed)
-                .ok_or_else(|| PyValueError::new_err("start must be <= end"))?;
-            let lab_ref = self.lab.borrow(py);
-            let mut lab = checked_lab(&lab_ref.inner)?;
-            let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
-            let inner =
-                lab.backtest_lgbm_opt(&lgbm.inner, window, cap)
-                    .map_err(|error| match error {
-                        LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                        other => lab_err(other),
-                    })?;
-            return Ok(Bound::new(py, PyStratResearchBacktest { inner })?
-                .into_any()
-                .unbind());
-        }
-
         let eff_bytes = {
             let lab_ref = self.lab.borrow(py);
             let lab = checked_lab(&lab_ref.inner)?;
@@ -740,7 +673,7 @@ impl PyOptNS {
         if !is_signal {
             return Err(PyTypeError::new_err(
                 "Opt replay requires a Factor, StratPreview, StratLinearResearch, \
-                 StratLgbmResearch, OnlineExpertResult, StratFactorBenchmark, OptResult, or Expr str",
+                 StratLgbmResearch, OnlineExpertResult, OptResult, or Expr str",
             ));
         }
 
@@ -849,24 +782,6 @@ impl PyOptNS {
             OptArg::Unset,
         )?;
         Ok(res.into_any().unbind())
-    }
-
-    fn get(&self, py: Python<'_>, run_id: String) -> PyResult<PyOptRun> {
-        let id = alfars_contracts::domain_ids::opt::OptRunId::parse(&run_id)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let lab_ref = self.lab.borrow(py);
-        let lab = checked_lab(&lab_ref.inner)?;
-        Ok(PyOptRun {
-            inner: lab.get_opt(&id).map_err(lab_err)?,
-        })
-    }
-
-    fn comparison(&self, py: Python<'_>, fingerprint: String) -> PyResult<PyOptComparison> {
-        let lab_ref = self.lab.borrow(py);
-        let lab = checked_lab(&lab_ref.inner)?;
-        Ok(PyOptComparison {
-            inner: lab.get_opt_comparison(&fingerprint).map_err(lab_err)?,
-        })
     }
 
     fn __repr__(&self) -> &'static str {

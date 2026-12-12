@@ -295,28 +295,6 @@ def test_evaluate_multiple_testing_fail_closed_validation() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_repaired_diag_config_validation_repr_and_docs() -> None:
-    """DiagConfig validates inference_lag in 1..=2520 (ValueError on <=0) and exposes __repr__/doc."""
-    fr = al.FactorRunConfig("1", "x = close; x", "CN")
-    bt = al.FactorBacktestConfig(
-        factor_run=fr,
-        bins=2,
-        booksize=1_000_000.0,
-        capacity_booksize=1_000_000.0,
-        folds=[(("2024-06-03", "2024-06-04"), ("2024-06-07", "2024-06-11"))],
-        final_holdout=("2024-06-14", "2024-06-17"),
-        max_task_allocation_bytes=1_000_000,
-    )
-    cfg = al.DiagConfig(fr, bt, inference_lag=5)
-    assert cfg.inference_lag == 5
-    assert "DiagConfig(" in repr(cfg) and "inference_lag=5" in repr(cfg)
-    assert al.DiagConfig.__doc__ and al.DiagConfig.to_spec.__doc__
-
-    for bad_lag in (-5, 0, 2521):
-        with pytest.raises(ValueError, match="inference_lag"):
-            al.DiagConfig(fr, bt, inference_lag=bad_lag)
-
-
 def test_repaired_backtest_result_periodic_w_rf_mapping_and_validation() -> None:
     """Verify periodic_table('W'), date-aligned `rf` Mapping fix, and fail-closed validation."""
     rng = np.random.default_rng(20261217)
@@ -426,11 +404,8 @@ def test_repaired_backtest_comparison_pbo_validation_repr_and_all_docstrings() -
     ts = al.Tearsheet("<svg/>")
     assert "Tearsheet(" in repr(ts)
 
-    # Verify non-empty docstrings across all repaired diagnostic classes and standalone functions.
+    # Verify non-empty docstrings across all diagnostic classes and standalone functions.
     for obj in (
-        al.DiagConfig,
-        al.FactorTestReport,
-        al.StratBenchmarkComparison,
         al.Tearsheet,
         al.QuantileReport,
         al.QuantileReportCollection,

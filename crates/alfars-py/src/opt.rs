@@ -1,18 +1,15 @@
 use std::sync::Arc;
 
 use alfars_core::time::MarketTz;
-use alfars_lab::legacy::opt_portfolio_legacy::OptRunRecord;
-use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec};
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDateTime, PyDict, PyModule};
 
-use super::portfolio::{PyBook, PyBookInner};
-use super::tasks::PyTaskSpec;
-
-use super::conversions::*;
+use super::conversions::{
+    extract_1d_f64, extract_1d_i64, fmt_trading_day, timestamp_to_py, trading_date_to_py,
+};
 
 pub(super) fn parse_market_tz(raw: &str) -> PyResult<MarketTz> {
     let trimmed = raw.trim();
@@ -319,105 +316,6 @@ impl PyExposurePreprocessDeclaration {
     }
 }
 
-/// Single named style exposure dimension bound to a warehouse FactorReleaseId and preprocessing rule.
-#[pyclass(name = "ChinaStyleExposureDimension", from_py_object)]
-#[derive(Clone)]
-pub struct PyChinaStyleExposureDimension {
-    pub(super) inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension,
-}
-
-#[pymethods]
-impl PyChinaStyleExposureDimension {
-    #[new]
-    fn new(
-        name: String,
-        release_id: String,
-        preprocess: PyExposurePreprocessDeclaration,
-    ) -> PyResult<Self> {
-        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(&release_id)
-            .map_err(|error| PyValueError::new_err(format!("release id invalid: {error:?}")))?;
-        let inner = alfars_book::legacy::neutral_qp::ChinaStyleExposureDimension {
-            name,
-            release_id,
-            preprocess: preprocess.inner,
-        };
-        inner
-            .validate()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn name(&self) -> String {
-        self.inner.name.clone()
-    }
-    #[getter]
-    fn release_id(&self) -> String {
-        self.inner.release_id.as_str().to_string()
-    }
-    #[getter]
-    fn preprocess(&self) -> PyExposurePreprocessDeclaration {
-        PyExposurePreprocessDeclaration {
-            inner: self.inner.preprocess.clone(),
-        }
-    }
-    fn __repr__(&self) -> String {
-        let pre = PyExposurePreprocessDeclaration {
-            inner: self.inner.preprocess.clone(),
-        }
-        .__repr__();
-        format!(
-            "ChinaStyleExposureDimension(name={:?}, release_id='{}', preprocess={pre})",
-            self.inner.name,
-            self.inner.release_id.as_str(),
-        )
-    }
-}
-
-/// Ordered collection of style exposure dimensions for warehouse neutral optimization.
-#[pyclass(name = "ChinaStyleExposureSet", from_py_object)]
-#[derive(Clone)]
-pub struct PyChinaStyleExposureSet {
-    pub(super) inner: alfars_book::legacy::neutral_qp::ChinaStyleExposureSet,
-}
-
-#[pymethods]
-impl PyChinaStyleExposureSet {
-    #[new]
-    fn new(dimensions: Vec<PyChinaStyleExposureDimension>) -> PyResult<Self> {
-        let inner = alfars_book::legacy::neutral_qp::ChinaStyleExposureSet {
-            dimensions: dimensions.into_iter().map(|value| value.inner).collect(),
-        };
-        inner
-            .validate()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(Self { inner })
-    }
-
-    #[getter]
-    fn dimensions(&self) -> Vec<PyChinaStyleExposureDimension> {
-        self.inner
-            .dimensions
-            .iter()
-            .cloned()
-            .map(|inner| PyChinaStyleExposureDimension { inner })
-            .collect()
-    }
-    fn __repr__(&self) -> String {
-        let names = self
-            .inner
-            .dimensions
-            .iter()
-            .map(|d| format!("{:?}", d.name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "ChinaStyleExposureSet(n_dimensions={}, names=[{names}])",
-            self.inner.dimensions.len(),
-        )
-    }
-}
-
 /// Ledoit-Wolf shrinkage covariance estimator declaration (trailing lookback and minimum observation count).
 #[pyclass(name = "LedoitWolfDeclaration", from_py_object)]
 #[derive(Clone)]
@@ -448,47 +346,6 @@ impl PyLedoitWolfDeclaration {
         format!(
             "LedoitWolfDeclaration(lookback_sessions={}, minimum_observations={})",
             self.inner.lookback_sessions, self.inner.minimum_observations,
-        )
-    }
-}
-
-/// Mean-variance objective declaration (risk aversion, L2 turnover penalty, and L2 weight regularization).
-#[pyclass(name = "NeutralObjectiveDeclaration", from_py_object)]
-#[derive(Clone)]
-pub struct PyNeutralObjectiveDeclaration {
-    pub(super) inner: alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration,
-}
-
-#[pymethods]
-impl PyNeutralObjectiveDeclaration {
-    #[new]
-    fn new(risk_aversion: f64, turnover_l2: f64, regularization_l2: f64) -> PyResult<Self> {
-        let inner = alfars_book::legacy::neutral_qp::NeutralObjectiveDeclaration {
-            risk_aversion,
-            turnover_l2,
-            regularization_l2,
-        };
-        inner
-            .validate()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(Self { inner })
-    }
-    #[getter]
-    fn risk_aversion(&self) -> f64 {
-        self.inner.risk_aversion
-    }
-    #[getter]
-    fn turnover_l2(&self) -> f64 {
-        self.inner.turnover_l2
-    }
-    #[getter]
-    fn regularization_l2(&self) -> f64 {
-        self.inner.regularization_l2
-    }
-    fn __repr__(&self) -> String {
-        format!(
-            "NeutralObjectiveDeclaration(risk_aversion={}, turnover_l2={}, regularization_l2={})",
-            self.inner.risk_aversion, self.inner.turnover_l2, self.inner.regularization_l2,
         )
     }
 }
@@ -525,146 +382,6 @@ impl PyClarabelSolverDeclaration {
         format!(
             "ClarabelSolverDeclaration(tolerance={}, max_iterations={})",
             self.inner.tolerance, self.inner.max_iterations,
-        )
-    }
-}
-
-/// Portfolio neutrality and position-cap constraint declaration for Clarabel optimization.
-#[pyclass(name = "NeutralConstraintDeclaration", from_py_object)]
-#[derive(Clone)]
-pub struct PyNeutralConstraintDeclaration {
-    pub(super) inner: alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration,
-}
-
-#[pymethods]
-impl PyNeutralConstraintDeclaration {
-    #[new]
-    #[pyo3(signature = (max_position=None, industry_neutral=true, style_neutral=true))]
-    fn new(
-        max_position: Option<f64>,
-        industry_neutral: bool,
-        style_neutral: bool,
-    ) -> PyResult<Self> {
-        let inner = alfars_book::legacy::neutral_qp::NeutralConstraintDeclaration {
-            max_position,
-            industry_neutral,
-            style_neutral,
-        };
-        inner
-            .validate()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(Self { inner })
-    }
-    #[getter]
-    fn max_position(&self) -> Option<f64> {
-        self.inner.max_position
-    }
-    #[getter]
-    fn industry_neutral(&self) -> bool {
-        self.inner.industry_neutral
-    }
-    #[getter]
-    fn style_neutral(&self) -> bool {
-        self.inner.style_neutral
-    }
-    fn __repr__(&self) -> String {
-        format!(
-            "NeutralConstraintDeclaration(max_position={}, industry_neutral={}, style_neutral={})",
-            py_opt_f64(self.inner.max_position),
-            py_bool(self.inner.industry_neutral),
-            py_bool(self.inner.style_neutral),
-        )
-    }
-}
-
-/// Warehouse-governed single-date portfolio optimization request configuration.
-#[pyclass(name = "OptimizeConfig", from_py_object)]
-#[derive(Clone)]
-pub struct PyOptimizeConfig {
-    pub(super) inner: alfars_book::legacy::neutral_qp::OptRunRequest,
-}
-
-#[pymethods]
-impl PyOptimizeConfig {
-    #[new]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "PyO3 constructor maps directly onto all OptRunRequest fields"
-    )]
-    #[pyo3(signature = (strat_fingerprint, rebalance_at, previous_run_id, universe_name, return_dataset_name, style_set, covariance, objective, solver, constraints, max_task_allocation_bytes))]
-    fn new(
-        strat_fingerprint: String,
-        rebalance_at: &Bound<'_, PyAny>,
-        previous_run_id: Option<String>,
-        universe_name: String,
-        return_dataset_name: String,
-        style_set: PyChinaStyleExposureSet,
-        covariance: PyLedoitWolfDeclaration,
-        objective: PyNeutralObjectiveDeclaration,
-        solver: PyClarabelSolverDeclaration,
-        constraints: PyNeutralConstraintDeclaration,
-        max_task_allocation_bytes: usize,
-    ) -> PyResult<Self> {
-        let previous_run = previous_run_id
-            .map(|value| alfars_contracts::domain_ids::opt::OptRunId::parse(&value))
-            .transpose()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let inner = alfars_book::legacy::neutral_qp::OptRunRequest {
-            strat_fingerprint,
-            rebalance_at: ts_from_py(rebalance_at)?,
-            previous_run,
-            universe_name,
-            return_dataset_name,
-            style_set: style_set.inner,
-            covariance: covariance.inner,
-            objective: objective.inner,
-            solver: solver.inner,
-            constraints: constraints.inner,
-            max_task_allocation_bytes,
-        };
-        inner
-            .validate()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(Self { inner })
-    }
-
-    fn to_spec(&self) -> PyResult<PyTaskSpec> {
-        let digest = self
-            .inner
-            .deterministic_fingerprint()
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(PyTaskSpec {
-            inner: TaskSpec {
-                id: TaskId::new(format!("opt-{digest}")),
-                kind: TaskKind::BookRun,
-                inputs: vec![serde_json::to_string(&self.inner).map_err(|error| {
-                    PyValueError::new_err(format!("Opt request encoding failed: {error}"))
-                })?],
-                outputs: vec![format!("opt-{digest}")],
-                retry: RetryPolicy {
-                    error_class: ErrorClass::NonRetryable,
-                    max_attempts: 0,
-                    backoff: alfars_core::time::Duration::from_micros(0),
-                },
-                depends_on: vec![],
-            },
-        })
-    }
-
-    #[getter]
-    fn request_fingerprint(&self) -> PyResult<String> {
-        self.inner
-            .deterministic_fingerprint()
-            .map_err(|error| PyValueError::new_err(error.to_string()))
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "OptimizeConfig(universe={:?}, return_dataset={:?}, n_styles={}, max_bytes={})",
-            self.inner.universe_name,
-            self.inner.return_dataset_name,
-            self.inner.style_set.dimensions.len(),
-            self.inner.max_task_allocation_bytes,
         )
     }
 }
@@ -1034,104 +751,6 @@ impl PyPureStylePortfolioReport {
             self.inner.styles().style_names().len(),
             self.inner.industry_names().len(),
             self.inner.max_exposure_error(),
-        )
-    }
-}
-
-/// Independent constraint residual verification report for a committed OptRun.
-#[pyclass(name = "OptComparison", from_py_object)]
-#[derive(Clone)]
-pub struct PyOptComparison {
-    pub(super) inner: alfars_diag::OptCmpReport,
-}
-
-#[pymethods]
-impl PyOptComparison {
-    #[getter]
-    fn fingerprint(&self) -> String {
-        self.inner.deterministic_fingerprint().to_string()
-    }
-    #[getter]
-    fn status(&self) -> String {
-        self.inner.status().to_string()
-    }
-    #[getter]
-    fn weight_sum_residual(&self) -> f64 {
-        self.inner.weight_sum_residual()
-    }
-    #[getter]
-    fn max_industry_residual(&self) -> f64 {
-        self.inner.max_industry_residual()
-    }
-    #[getter]
-    fn max_style_residual(&self) -> f64 {
-        self.inner.max_style_residual()
-    }
-    #[getter]
-    fn max_bound_residual(&self) -> f64 {
-        self.inner.max_bound_residual()
-    }
-    #[getter]
-    fn tolerance(&self) -> f64 {
-        self.inner.tolerance()
-    }
-    fn __repr__(&self) -> String {
-        format!(
-            "OptComparison(status={:?}, weight_sum_residual={:.3e}, max_bound_residual={:.3e})",
-            self.inner.status(),
-            self.inner.weight_sum_residual(),
-            self.inner.max_bound_residual(),
-        )
-    }
-}
-
-/// Committed warehouse optimization run record containing weights, book metadata, and verification comparison.
-#[pyclass(name = "OptRun", from_py_object)]
-#[derive(Clone)]
-pub struct PyOptRun {
-    pub(super) inner: OptRunRecord,
-}
-
-#[pymethods]
-impl PyOptRun {
-    #[getter]
-    fn id(&self) -> String {
-        self.inner.id().as_str().to_string()
-    }
-    #[getter]
-    fn request_fingerprint(&self) -> String {
-        self.inner.request_fingerprint().to_string()
-    }
-    #[getter]
-    fn weights_artifact(&self) -> String {
-        self.inner.weights_artifact().as_str().to_string()
-    }
-    #[getter]
-    fn weights(&self) -> Vec<f64> {
-        self.inner.weights().to_vec()
-    }
-    #[getter]
-    fn comparison(&self) -> PyOptComparison {
-        PyOptComparison {
-            inner: self.inner.comparison().clone(),
-        }
-    }
-    #[getter]
-    fn book(&self) -> PyBook {
-        PyBook {
-            inner: PyBookInner::Neutral {
-                book: self.inner.book().clone(),
-                opt_run_id: self.inner.id().clone(),
-            },
-        }
-    }
-    fn __repr__(&self) -> String {
-        let id = self.inner.id().as_str();
-        let short_id = &id[..id.len().min(12)];
-        format!(
-            "OptRun(id='{short_id}', n_assets={}, status={:?})",
-            self.inner.weights().len(),
-            self.inner.comparison().status(),
         )
     }
 }

@@ -308,16 +308,14 @@ def test_repaired_alfars_py_surface_repr_docstrings_and_bounds(tmp_path: Path) -
         lab.set_cutoff("2024-07-31")
         assert repr(lab) == 'AlfarsLab(cutoff="2024-07-31", generation=1)'
 
-        # All 9 *NS namespace handles have concise deterministic __repr__ and non-empty __doc__
+        # All 7 core *NS namespace handles have concise deterministic __repr__ and non-empty __doc__
         expected_ns = {
             "universe": "UniverseNS()",
             "data": "DataNS()",
             "factor": "FactorNS()",
             "strat": "StratNS()",
             "opt": "OptNS()",
-            "bundle": "BundleNS()",
             "cluster": "ClusterNS()",
-            "mine": "MineNS()",
             "ml": "MlNS()",
         }
         for attr, expected_repr in expected_ns.items():
@@ -325,17 +323,13 @@ def test_repaired_alfars_py_surface_repr_docstrings_and_bounds(tmp_path: Path) -
             assert repr(ns_obj) == expected_repr
             assert type(ns_obj).__doc__ and len(type(ns_obj).__doc__.strip()) > 10
 
-        # Repaired DTO classes expose informative __repr__ & docstrings
+        # Clean core DTO classes expose informative __repr__ & docstrings
         ds = al.DataSource("syn", "parquet", ["1d"], {"root": "synthetic"})
         assert "DataSource(" in repr(ds) and al.DataSource.__doc__
         env = al.DataEnv("research", [ds], "syn", None, "syn", "syn")
         assert "DataEnv(" in repr(env) and al.DataEnv.__doc__
-        sync_cfg = al.DataSyncConfig("syn_1d", ("2024-01-02", "2024-01-31"), "incremental")
-        assert "DataSyncConfig(" in repr(sync_cfg) and al.DataSyncConfig.__doc__
-        fr_cfg = al.FactorRunConfig("f1", "cs_rank(close)", "CN")
-        assert "FactorRunConfig(" in repr(fr_cfg) and al.FactorRunConfig.__doc__
 
-        # All audited DataSpec / Book / Strat classes carry non-empty docstrings
+        # All audited DataSpec / Factor / Strat classes carry non-empty docstrings
         for cls_name in (
             "UniverseSpec",
             "TableSource",
@@ -352,26 +346,13 @@ def test_repaired_alfars_py_surface_repr_docstrings_and_bounds(tmp_path: Path) -
             "IntradayRollupJoin",
             "OptionSurfaceJoin",
             "ForeignAsset",
-            "Book",
             "Factor",
-            "Strat",
             "StratPreview",
             "StratLgbmResearch",
             "StratLinearResearch",
-            "ResearchPackage",
-            "ResearchBundleRoot",
-            "ResearchBundleManifest",
-            "ResearchBundleImportReceipt",
         ):
             cls = getattr(al, cls_name)
             assert cls.__doc__ and len(cls.__doc__.strip()) > 10, f"missing __doc__ on {cls_name}"
-
-        # Checked u32 day bounds on refresh() / paper_session() (reject > u32::MAX cleanly)
-        too_big = (1 << 32) + 5
-        with pytest.raises(ValueError, match="u32"):
-            lab.refresh("pf-1", (0, too_big))
-        with pytest.raises(ValueError, match="u32"):
-            lab.paper_session("plan-1", (too_big, too_big))
 
         # Deduplicated configure_factor_warehouse: path + overrides + clear(None)
         wh_dir = tmp_path / "wh_store"

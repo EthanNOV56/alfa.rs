@@ -1,4 +1,4 @@
-//! Native Rust `ClusterNS` (`lab.cluster` and `lab.mine.cluster`).
+//! Native Rust `ClusterNS` (`lab.cluster`).
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -75,7 +75,7 @@ fn require_coordinator_mut(
     })
 }
 
-/// Single-authority distributed discovery control surface (`lab.cluster` / `lab.mine.cluster`).
+/// Single-authority distributed discovery control surface (`lab.cluster`).
 #[pyclass(name = "ClusterNS")]
 pub struct PyClusterNS {
     pub(crate) lab: Py<PyLab>,

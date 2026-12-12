@@ -862,26 +862,24 @@ def test_oracle_declarative_fdr_power_and_transitions_match_rust_diag() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. Repaired PyO3 Warehouse Classes: `__repr__`, Docstrings & Getters (17 Classes)
+# 6. Clean Core PyO3 Warehouse & Distributed Classes: `__repr__`, Docstrings & Getters
 # ---------------------------------------------------------------------------
 
 
 def test_repaired_pyo3_warehouse_classes_repr_docstrings_and_getters() -> None:
-    """Verify all 17 repaired classes in `factor_warehouse.rs` and `cluster_warehouse.rs`."""
+    """Verify clean core classes in `declarative_warehouse.rs` and `cluster_warehouse.rs`."""
     audited_classes = (
-        # factor_warehouse.rs (10)
-        al.GateEvidence,
+        # declarative_warehouse.rs
         al.FactorCandidate,
-        al.FactorReserveConfig,
         al.FactorReservation,
-        al.FactorBatchTestConfig,
-        al.FactorBatchEntry,
-        al.FactorWarehouseRecord,
-        al.FactorWarehousePage,
-        al.FactorHistory,
-        al.FactorBatchReport,
-        # cluster_warehouse.rs (7)
-        al.FactorResearch,
+        al.FactorWarehouseConfig,
+        al.FactorWarehouse,
+        al.FactorBoardServer,
+        al.DeclarativeFactorRecord,
+        al.DeclarativeFactorPage,
+        al.DeclarativeFactorHistory,
+        al.DeclarativeFactorBatchReport,
+        # cluster_warehouse.rs (6)
         al.FactorResearchProfile,
         al.DistributedTaskLimits,
         al.MiningWaveSpec,
@@ -893,58 +891,20 @@ def test_repaired_pyo3_warehouse_classes_repr_docstrings_and_getters() -> None:
         assert isinstance(cls.__doc__, str) and cls.__doc__.strip(), f"{cls.__name__} missing doc"
         assert "__repr__" in cls.__dict__, f"{cls.__name__} missing custom __repr__"
 
-    # GateEvidence getters + __repr__
-    ev = al.GateEvidence(
-        definition_doc="docs/def.md",
-        inspection_report="docs/inspect.md",
-        code_id="crates/alfars-warehouse/src/lib.rs",
-        dependency_data=[1, 2, 3],
-        version="v2",
-        author="qa-auditor",
-    )
-    assert ev.definition_doc == "docs/def.md"
-    assert ev.inspection_report == "docs/inspect.md"
-    assert ev.code_id == "crates/alfars-warehouse/src/lib.rs"
-    assert ev.dependency_data == [1, 2, 3]
-    assert ev.version == "v2"
-    assert ev.author == "qa-auditor"
-    assert "GateEvidence(" in repr(ev) and "qa-auditor" in repr(ev)
-
-    # FactorCandidate __repr__ + FactorReserveConfig.candidate getter & __repr__
+    # FactorCandidate __repr__ & getters (legacy GateEvidence retired in ADR-023 Stage 2b)
     cand = al.FactorCandidate(
         name="rev_5d",
         expression="x = close; x",
-        evidence=ev,
         universe="default",
         direction="reverse",
         tags=["reversal"],
     )
+    assert cand.name == "rev_5d"
+    assert cand.universe == "default"
+    assert cand.direction == "reverse"
+    assert cand.tags == ["reversal"]
+    assert not hasattr(cand, "evidence")
     assert "FactorCandidate(" in repr(cand) and "rev_5d" in repr(cand)
-    reserve_cfg = al.FactorReserveConfig(cand)
-    assert reserve_cfg.candidate.name == "rev_5d"
-    assert reserve_cfg.candidate.evidence.author == "qa-auditor"
-    assert "FactorReserveConfig(" in repr(reserve_cfg) and "rev_5d" in repr(reserve_cfg)
-
-    # FactorBatchTestConfig __repr__
-    batch_cfg = al.FactorBatchTestConfig(
-        [cand],
-        family="rev-family",
-        fdr_method="by",
-        fdr_alpha=0.05,
-        minimum_effect=0.01,
-        desired_power=0.80,
-        actor="qa",
-        reason="repr contract check",
-        window=("2024-01-01", "2024-06-30"),
-        folds=[(("2024-01-01", "2024-02-29"), ("2024-03-01", "2024-03-29"))],
-        final_holdout=("2024-04-01", "2024-06-30"),
-        bins=5,
-        booksize=1_000_000.0,
-        capacity_booksize=1_000_000.0,
-        participation_cap=0.05,
-        max_task_allocation_bytes=1024**3,
-    )
-    assert "FactorBatchTestConfig(" in repr(batch_cfg) and "rev-family" in repr(batch_cfg)
 
     # DistributedTaskLimits __repr__
     limits = al.DistributedTaskLimits(

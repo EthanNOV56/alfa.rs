@@ -1514,56 +1514,22 @@ def test_erc_and_group_risk_budgets_match_spinu_newton_oracle(tmp_path: Path) ->
 
 def test_adr013_stage3_python_surface_validation_repr_and_cleanup() -> None:
     """Verify ADR-013 Stage 3 surface cleanup, constructor validation & informative `__repr__`."""
-    # 1. Dead unconstructable OptPreparation shim deleted
+    # 1. Dead unconstructable OptPreparation shim deleted; clean core declarations retained
     assert not hasattr(al, "OptPreparation")
     assert "OptPreparation" not in al.__all__
     assert "solve_kkt" in al.__all__
 
+    # 2. ExposurePreprocessDeclaration validation & __repr__
     pre = al.ExposurePreprocessDeclaration(0.01, True)
-    rel_a = "a" * 64
-    rel_b = "b" * 64
+    assert "ExposurePreprocessDeclaration(" in repr(pre)
+    assert pre.winsorize_quantile == 0.01 and pre.standardize is True
 
-    # 2. ChinaStyleExposureDimension validation & __repr__
-    dim_a = al.ChinaStyleExposureDimension("size", rel_a, pre)
-    assert "ChinaStyleExposureDimension(" in repr(dim_a)
-    assert "size" in repr(dim_a) and rel_a in repr(dim_a)
-    for bad_name in ("", "   ", "\t\n"):
-        with pytest.raises(ValueError):
-            al.ChinaStyleExposureDimension(bad_name, rel_a, pre)
-    with pytest.raises(ValueError):
-        al.ChinaStyleExposureDimension("size", "not-a-sha256", pre)
+    # 3. LedoitWolfDeclaration validation & __repr__
+    lw = al.LedoitWolfDeclaration(60, 20)
+    assert "LedoitWolfDeclaration(" in repr(lw)
+    assert lw.lookback_sessions == 60 and lw.minimum_observations == 20
 
-    # 3. ChinaStyleExposureSet validation & __repr__
-    dim_b = al.ChinaStyleExposureDimension("beta", rel_b, pre)
-    dim_dup_name = al.ChinaStyleExposureDimension("size", rel_b, pre)
-    dim_dup_rel = al.ChinaStyleExposureDimension("momentum", rel_a, pre)
-    empty_set = al.ChinaStyleExposureSet([])
-    assert "n_dimensions=0" in repr(empty_set)
-    valid_set = al.ChinaStyleExposureSet([dim_a, dim_b])
-    assert "ChinaStyleExposureSet(n_dimensions=2" in repr(valid_set)
-    assert "size" in repr(valid_set) and "beta" in repr(valid_set)
-    with pytest.raises(ValueError):
-        al.ChinaStyleExposureSet([dim_a, dim_dup_name])
-    with pytest.raises(ValueError):
-        al.ChinaStyleExposureSet([dim_a, dim_dup_rel])
-
-    # 4. NeutralObjectiveDeclaration validation & __repr__
-    obj = al.NeutralObjectiveDeclaration(1.5, 0.25, 1e-5)
-    assert "NeutralObjectiveDeclaration(" in repr(obj)
-    assert "risk_aversion=1.5" in repr(obj)
-    for bad_args in (
-        (0.0, 0.0, 0.0),
-        (-1.0, 0.0, 0.0),
-        (float("nan"), 0.0, 0.0),
-        (1.0, -0.01, 0.0),
-        (1.0, float("nan"), 0.0),
-        (1.0, 0.0, -1e-6),
-        (1.0, 0.0, float("inf")),
-    ):
-        with pytest.raises(ValueError):
-            al.NeutralObjectiveDeclaration(*bad_args)
-
-    # 5. ClarabelSolverDeclaration validation & __repr__
+    # 4. ClarabelSolverDeclaration validation & __repr__
     slv = al.ClarabelSolverDeclaration(1e-8, 500)
     assert "ClarabelSolverDeclaration(tolerance=" in repr(slv)
     assert "max_iterations=500" in repr(slv)
@@ -1578,33 +1544,7 @@ def test_adr013_stage3_python_surface_validation_repr_and_cleanup() -> None:
         with pytest.raises(ValueError):
             al.ClarabelSolverDeclaration(*bad_args)
 
-    # 6. NeutralConstraintDeclaration validation & __repr__
-    con_none = al.NeutralConstraintDeclaration(None, True, True)
-    assert "max_position=None" in repr(con_none)
-    con_cap = al.NeutralConstraintDeclaration(0.08, True, False)
-    assert "NeutralConstraintDeclaration(max_position=0.08" in repr(con_cap)
-    assert "style_neutral=False" in repr(con_cap)
-    for bad_cap in (0.0, -0.05, 1.01, float("nan"), float("inf")):
-        with pytest.raises(ValueError):
-            al.NeutralConstraintDeclaration(bad_cap, True, True)
-
-    # 7. OptimizeConfig & OptNS __repr__
-    cfg = al.OptimizeConfig(
-        "c" * 64,
-        "2024-05-20",
-        None,
-        "hs300",
-        "stock_1d",
-        valid_set,
-        al.LedoitWolfDeclaration(60, 20),
-        obj,
-        slv,
-        con_cap,
-        256 * 1024 * 1024,
-    )
-    assert "OptimizeConfig(" in repr(cfg)
-    assert "hs300" in repr(cfg) and "n_styles=2" in repr(cfg)
-
+    # 5. OptNS __repr__
     lab = al.AlfarsLab.from_env()
     assert repr(lab.opt) == "OptNS()"
     lab.close()

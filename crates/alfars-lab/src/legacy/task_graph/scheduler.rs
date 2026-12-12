@@ -5814,20 +5814,6 @@ mod tests {
                 ..
             })
         ));
-
-        let pyi = include_str!("../../../../../py-alfars/alfars/__init__.pyi");
-        let python = include_str!("../../../../../py-alfars/tests/test_lib_surface.py");
-        for token in [
-            "class PortfolioConfig:",
-            "class PortfolioOrder:",
-            "class PortfolioFill:",
-            "class PortfolioDailySnapshot:",
-            "def to_spec(self) -> TaskSpec:",
-        ] {
-            assert!(pyi.contains(token), "missing Python type token {token}");
-        }
-        assert!(python.contains("lib_portfolio_persistable"));
-        assert!(python.contains("PortfolioConfig"));
     }
 
     fn evidence_json() -> String {
@@ -11790,12 +11776,6 @@ mod tests {
             include_str!("../../../../alfars-expr/src/legacy/qcut.rs"),
             include_str!("records.rs"),
             include_str!("scheduler.rs"),
-            include_str!("../../../../alfars-py/src/lib.rs"),
-            include_str!("../../../../alfars-py/src/conversions.rs"),
-            include_str!("../../../../alfars-py/src/diag.rs"),
-            include_str!("../../../../alfars-py/src/factor.rs"),
-            include_str!("../../../../alfars-py/src/factor_warehouse.rs"),
-            include_str!("../../../../alfars-py/src/lab.rs"),
         ];
         let grandfathered = [
             // Literal names used only by negative retirement anchors.

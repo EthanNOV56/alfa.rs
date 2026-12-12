@@ -28,19 +28,18 @@ use alfars_lab::governance::declarative_warehouse::{
     corr_matrix_report, render_catalog_html, render_catalog_markdown,
 };
 use alfars_lab::governance::factor_board::{FactorBoardConfig, FactorBoardServer};
-use alfars_lab::legacy::factor_warehouse::FactorWarehouseRecord;
 use alfars_warehouse::declarative::{
     DeclarativeAliasRecord, DeclarativeCandidateInput, DeclarativeDisposition,
     DeclarativeFactorBatchReport, DeclarativeFactorHistory, DeclarativeFactorPage,
     DeclarativeFactorRecord, DeclarativeFactorWarehouse, DeclarativeFamilyPolicy,
     DeclarativeFreshness, DeclarativeLifecycle, DeclarativeOosVerdict, DeclarativePowerStatus,
-    DeclarativeWarehouseConfig, DeclarativeWarehouseError, DistributionSummaryPayload, FactorRole,
-    IcDecayHorizonStats, NearestPeerEntry, QuantileProfilePayload, YearlyIcStats,
+    DeclarativeReservation, DeclarativeWarehouseConfig, DeclarativeWarehouseError,
+    DistributionSummaryPayload, FactorRole, IcDecayHorizonStats, NearestPeerEntry,
+    QuantileProfilePayload, YearlyIcStats,
 };
 
 use crate::arrow_bridge::{record_batch_to_pandas, record_batch_to_polars};
 use crate::conversions::{expand_tilde, lab_err, normalize_naive_date};
-use crate::factor_warehouse::PyFactorCandidate;
 use crate::ns::PyFactorCorrMatrix;
 
 pub(crate) const UNBOUND_WAREHOUSE_MSG: &str = "FactorWarehouse is not configured on this lab; \
@@ -97,6 +96,211 @@ fn normalize_opt_text(raw: Option<String>) -> Option<String> {
     })
 }
 
+/// Declarative factor expression candidate with provenance metadata.
+#[pyclass(name = "FactorCandidate", from_py_object)]
+#[derive(Clone)]
+pub struct PyFactorCandidate {
+    pub(crate) inner: DeclarativeCandidateInput,
+}
+
+#[pymethods]
+impl PyFactorCandidate {
+    #[new]
+    #[pyo3(signature = (
+        name,
+        expression,
+        *,
+        universe="default",
+        direction="long",
+        tags=None,
+        market="CN",
+        supersedes=None,
+        revision_reason=None,
+        role="alpha",
+        pillar=None,
+        hypothesis=None
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches public Python FactorCandidate constructor signature with metadata kwargs"
+    )]
+    fn new(
+        name: String,
+        expression: String,
+        universe: &str,
+        direction: &str,
+        tags: Option<Vec<String>>,
+        market: &str,
+        supersedes: Option<String>,
+        revision_reason: Option<String>,
+        role: &str,
+        pillar: Option<String>,
+        hypothesis: Option<String>,
+    ) -> PyResult<Self> {
+        if name.trim().is_empty() || expression.trim().is_empty() || universe.trim().is_empty() {
+            return Err(PyValueError::new_err(
+                "name, expression, and universe must be non-empty",
+            ));
+        }
+        if market.trim().is_empty() || market == "A" {
+            return Err(PyValueError::new_err(
+                "market must be \"CN\" or a non-empty asset-class market identifier; aliases such as \"A\" are not accepted",
+            ));
+        }
+        let parsed_role = alfars_lab::FactorRole::parse(role)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if !matches!(direction, "long" | "reverse") {
+            return Err(PyValueError::new_err(
+                "direction must be \"long\"|\"reverse\"",
+            ));
+        }
+        if supersedes.is_some() != revision_reason.is_some()
+            || revision_reason
+                .as_deref()
+                .is_some_and(|reason| reason.trim().is_empty())
+        {
+            return Err(PyValueError::new_err(
+                "supersedes and a non-empty revision_reason must be supplied together",
+            ));
+        }
+        let validated_supersedes = supersedes
+            .map(alfars_contracts::domain_ids::expr::FactorReleaseId::parse)
+            .transpose()
+            .map_err(|error| PyValueError::new_err(format!("invalid supersedes id: {error:?}")))?
+            .map(|id| id.as_str().to_string());
+        let mut tags = tags.unwrap_or_default();
+        if tags.iter().any(|tag| tag.trim().is_empty()) {
+            return Err(PyValueError::new_err("tags must be non-empty strings"));
+        }
+        tags.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+        tags.dedup();
+        let trimmed_u = universe.trim();
+        let stored_universe = if trimmed_u == "default" {
+            None
+        } else {
+            Some(trimmed_u.to_string())
+        };
+        Ok(Self {
+            inner: DeclarativeCandidateInput {
+                name,
+                expression,
+                universe: stored_universe,
+                direction: direction.to_string(),
+                role: parsed_role,
+                tags,
+                market: market.to_string(),
+                supersedes: validated_supersedes,
+                revision_reason,
+                truncation_max_diff: None,
+                paper_vs_live_gap: None,
+                max_peer_corr: None,
+                pillar: normalize_opt_text(pillar),
+                hypothesis: normalize_opt_text(hypothesis),
+            },
+        })
+    }
+
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.name.clone()
+    }
+    #[getter]
+    fn expression(&self) -> String {
+        self.inner.expression.clone()
+    }
+    #[getter]
+    fn universe(&self) -> String {
+        self.inner
+            .universe
+            .as_deref()
+            .unwrap_or("default")
+            .to_string()
+    }
+    #[getter]
+    fn direction(&self) -> &str {
+        self.inner.direction.as_str()
+    }
+    #[getter]
+    fn tags(&self) -> Vec<String> {
+        self.inner.tags.clone()
+    }
+    #[getter]
+    fn market(&self) -> String {
+        self.inner.market.clone()
+    }
+    #[getter]
+    fn supersedes(&self) -> Option<String> {
+        self.inner.supersedes.clone()
+    }
+    #[getter]
+    fn revision_reason(&self) -> Option<String> {
+        self.inner.revision_reason.clone()
+    }
+    #[getter]
+    fn role(&self) -> &'static str {
+        self.inner.role.as_str()
+    }
+    /// Optional economic research pillar / category tag (`AF-112`).
+    #[getter]
+    fn pillar(&self) -> Option<&str> {
+        self.inner.pillar.as_deref()
+    }
+    /// Optional economic hypothesis description (`AF-112`).
+    #[getter]
+    fn hypothesis(&self) -> Option<&str> {
+        self.inner.hypothesis.as_deref()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorCandidate(name={:?}, universe={:?}, direction={:?}, role={:?}, market={:?})",
+            self.inner.name,
+            self.universe(),
+            self.direction(),
+            self.inner.role.as_str(),
+            self.inner.market,
+        )
+    }
+}
+
+/// Deterministic identity reservation receipt returned after reserving a FactorCandidate.
+#[pyclass(name = "FactorReservation", from_py_object)]
+#[derive(Clone)]
+pub struct PyFactorReservation {
+    pub(crate) inner: DeclarativeReservation,
+}
+
+#[pymethods]
+impl PyFactorReservation {
+    #[getter]
+    fn candidate_id(&self) -> String {
+        self.inner.candidate_id.clone()
+    }
+    #[getter]
+    fn definition_id(&self) -> String {
+        self.inner.definition_id.clone()
+    }
+    #[getter]
+    fn release_id(&self) -> String {
+        self.inner.release_id.clone()
+    }
+    #[getter]
+    fn factor_id(&self) -> u64 {
+        self.inner.factor_id
+    }
+    #[getter]
+    fn existing_definition_alias(&self) -> bool {
+        self.inner.existing_definition_alias
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorReservation(factor_id={}, release_id={:?}, existing_definition_alias={})",
+            self.inner.factor_id, self.inner.release_id, self.inner.existing_definition_alias,
+        )
+    }
+}
+
 pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFactorCandidate {
     let trimmed_u = a.universe.trim();
     let universe = if trimmed_u.is_empty() || trimmed_u == "default" {
@@ -121,7 +325,6 @@ pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFacto
             pillar: a.pillar,
             hypothesis: a.hypothesis,
         },
-        legacy_evidence: None,
     }
 }
 
@@ -1054,78 +1257,6 @@ pub(crate) fn declarative_records_to_record_batch(
         )),
     ];
 
-    RecordBatch::try_new(schema, arrays)
-        .map_err(|e| PyRuntimeError::new_err(format!("failed to build warehouse RecordBatch: {e}")))
-}
-
-pub(crate) fn legacy_records_to_record_batch(
-    records: &[FactorWarehouseRecord],
-) -> PyResult<RecordBatch> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("display_name", DataType::Utf8, false),
-        Field::new("release_id", DataType::Utf8, false),
-        Field::new("definition_id", DataType::Utf8, false),
-        Field::new("lifecycle", DataType::Utf8, false),
-        Field::new("freshness", DataType::Utf8, false),
-        Field::new("adjusted_q_value", DataType::Float64, true),
-        Field::new("observed_effect", DataType::Float64, true),
-        Field::new("alias_count", DataType::UInt64, false),
-        Field::new("actor", DataType::Utf8, false),
-        Field::new("reason", DataType::Utf8, false),
-        Field::new("is_current", DataType::Boolean, false),
-    ]));
-    let lifecycle_s = |lc: alfars_contracts::domain_ids::expr::FactorLifecycle| match lc {
-        alfars_contracts::domain_ids::expr::FactorLifecycle::Sandbox => "sandbox",
-        alfars_contracts::domain_ids::expr::FactorLifecycle::Candidate => "candidate",
-        alfars_contracts::domain_ids::expr::FactorLifecycle::Registered => "registered",
-        alfars_contracts::domain_ids::expr::FactorLifecycle::Rejected => "rejected",
-        alfars_contracts::domain_ids::expr::FactorLifecycle::Invalidated => "invalidated",
-        alfars_contracts::domain_ids::expr::FactorLifecycle::Retired => "retired",
-    };
-    let freshness_s = |fr: alfars_contracts::domain_ids::expr::FactorFreshness| match fr {
-        alfars_contracts::domain_ids::expr::FactorFreshness::Valid => "valid",
-        alfars_contracts::domain_ids::expr::FactorFreshness::Due => "due",
-        alfars_contracts::domain_ids::expr::FactorFreshness::Invalid => "invalid",
-    };
-    let arrays: Vec<ArrayRef> = vec![
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| r.display_name.as_str()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| r.release_id.as_str()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| r.definition_id.as_str()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| lifecycle_s(r.lifecycle)),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| freshness_s(r.freshness)),
-        )),
-        Arc::new(Float64Array::from_iter(
-            records
-                .iter()
-                .map(|r| r.adjusted_q_value.filter(|v| v.is_finite())),
-        )),
-        Arc::new(Float64Array::from_iter(
-            records
-                .iter()
-                .map(|r| r.observed_effect.filter(|v| v.is_finite())),
-        )),
-        Arc::new(UInt64Array::from_iter_values(
-            records.iter().map(|r| r.alias_count as u64),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| r.actor.as_str()),
-        )),
-        Arc::new(StringArray::from_iter_values(
-            records.iter().map(|r| r.reason.as_str()),
-        )),
-        Arc::new(BooleanArray::from_iter(
-            records.iter().map(|r| Some(r.is_current)),
-        )),
-    ];
     RecordBatch::try_new(schema, arrays)
         .map_err(|e| PyRuntimeError::new_err(format!("failed to build warehouse RecordBatch: {e}")))
 }

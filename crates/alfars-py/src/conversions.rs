@@ -4,78 +4,52 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyInt, PyList, PyModule, PyString, PyTuple,
-    PyTzInfo,
+    PyBool, PyBytes, PyDate, PyDateTime, PyDict, PyInt, PyModule, PyString, PyTzInfo,
 };
 
-use alfars_core::time::{Date, MarketTz, Timestamp, TradingDate};
-use alfars_lab::legacy::research_bundle_legacy::ResearchBundleLimits;
-use alfars_lab::legacy::task_graph::{Report, TaskKind, TaskState};
+use alfars_core::time::{Date, DateRange, MarketTz, Timestamp, TradingDate};
 use alfars_lab::{ErrorDisposition, FactorValueRecord, GateKind, GateVerdict, LabError};
 
 use super::{AlfarsError, LookaheadError};
 
+use super::factor::PyFactor;
 use super::ns::PyOnlineExpertResult;
 use super::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
-
-use super::backtest_records::{
-    PyBacktestRunRecord, PyBacktestRunRecordInner, PyExecutionReconcileReport,
-};
-use super::diag::PyFactorTestReport;
-use super::factor::{PyFactor, PyFactorBacktestReport, PyFactorScreenReport};
-use super::factor_warehouse::{PyFactorBatchReport, PyFactorReservation};
-use super::mine::PyMineRecommendations;
-use super::opt::PyOptRun;
-use super::portfolio::{PyBook, PyBookInner, PyPortfolio};
-use super::strat::PyStrat;
 
 // ---------------------------------------------------------------------------
 // Conversions
 // ---------------------------------------------------------------------------
 
-pub(super) fn kind_name(kind: &TaskKind) -> &'static str {
-    match kind {
-        TaskKind::DataSync => "DataSync",
-        TaskKind::FactorRun => "FactorRun",
-        TaskKind::StratRun => "StratRun",
-        TaskKind::PortfolioRun => "PortfolioRun",
-        TaskKind::BookRun => "BookRun",
-        TaskKind::MineRun => "MineRun",
-        TaskKind::DiagRun => "DiagRun",
-        TaskKind::RiskRun => "RiskRun",
-        TaskKind::ReportRun => "ReportRun",
-        TaskKind::Publish => "Publish",
-        TaskKind::Backup => "Backup",
-        TaskKind::FactorReserve => "FactorReserve",
-        TaskKind::BacktestRun => "BacktestRun",
-        TaskKind::ReconcileRun => "ReconcileRun",
-        TaskKind::MatrixScreenRun => "MatrixScreenRun",
-        TaskKind::FactorBacktestRun => "FactorBacktestRun",
-        TaskKind::FactorBatchRun => "FactorBatchRun",
-    }
+pub(super) fn parse_factor_research_date(value: &str) -> PyResult<Date> {
+    let parsed = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|error| PyValueError::new_err(format!("invalid date {value:?}: {error}")))?;
+    Date::from_civil(
+        Datelike::year(&parsed),
+        Datelike::month(&parsed) as u8,
+        Datelike::day(&parsed) as u8,
+    )
+    .ok_or_else(|| PyValueError::new_err(format!("invalid date {value:?}")))
 }
 
-pub(super) fn kind_from_str(s: &str) -> PyResult<TaskKind> {
-    match s {
-        "DataSync" => Ok(TaskKind::DataSync),
-        "FactorRun" => Ok(TaskKind::FactorRun),
-        "StratRun" => Ok(TaskKind::StratRun),
-        "PortfolioRun" => Ok(TaskKind::PortfolioRun),
-        "BookRun" => Ok(TaskKind::BookRun),
-        "MineRun" => Ok(TaskKind::MineRun),
-        "DiagRun" => Ok(TaskKind::DiagRun),
-        "RiskRun" => Ok(TaskKind::RiskRun),
-        "ReportRun" => Ok(TaskKind::ReportRun),
-        "Publish" => Ok(TaskKind::Publish),
-        "Backup" => Ok(TaskKind::Backup),
-        "FactorReserve" => Ok(TaskKind::FactorReserve),
-        "BacktestRun" => Ok(TaskKind::BacktestRun),
-        "ReconcileRun" => Ok(TaskKind::ReconcileRun),
-        "MatrixScreenRun" => Ok(TaskKind::MatrixScreenRun),
-        "FactorBacktestRun" => Ok(TaskKind::FactorBacktestRun),
-        "FactorBatchRun" => Ok(TaskKind::FactorBatchRun),
-        other => Err(PyValueError::new_err(format!("unknown TaskKind '{other}'"))),
-    }
+pub(super) fn parse_factor_research_range(value: &(String, String)) -> PyResult<DateRange> {
+    DateRange::new(
+        parse_factor_research_date(&value.0)?,
+        parse_factor_research_date(&value.1)?,
+    )
+    .ok_or_else(|| PyValueError::new_err("date range start must not follow end"))
+}
+
+pub(super) fn format_factor_research_date(value: Date) -> String {
+    chrono::NaiveDate::try_from(value)
+        .map(|nd| nd.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| format!("day-{}", value.days()))
+}
+
+pub(super) fn format_factor_research_range(value: DateRange) -> (String, String) {
+    (
+        format_factor_research_date(value.start()),
+        format_factor_research_date(value.end()),
+    )
 }
 
 pub(super) fn gate_kind_name(kind: &GateKind) -> &'static str {
@@ -261,45 +235,6 @@ pub(super) fn nonnegative_u64_arg(name: &str, value: &Bound<'_, PyAny>) -> PyRes
         .map_err(|_| PyMemoryError::new_err(format!("{name} cannot fit the byte-count width")))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "maps all 11 ResearchBundleLimits keyword fields directly from Python bundle.export/import"
-)]
-pub(super) fn research_bundle_limits_from_py(
-    max_roots: &Bound<'_, PyAny>,
-    max_entries: &Bound<'_, PyAny>,
-    max_edges: &Bound<'_, PyAny>,
-    max_code_hashes: &Bound<'_, PyAny>,
-    max_depth: &Bound<'_, PyAny>,
-    max_name_bytes: &Bound<'_, PyAny>,
-    max_manifest_bytes: &Bound<'_, PyAny>,
-    max_blob_bytes: &Bound<'_, PyAny>,
-    max_archive_bytes: &Bound<'_, PyAny>,
-    max_payload_bytes: &Bound<'_, PyAny>,
-    max_task_allocation_bytes: &Bound<'_, PyAny>,
-) -> PyResult<ResearchBundleLimits> {
-    Ok(ResearchBundleLimits {
-        max_roots: positive_usize_arg("max_roots", max_roots)?,
-        max_entries: positive_usize_arg("max_entries", max_entries)?,
-        max_edges: positive_usize_arg("max_edges", max_edges)?,
-        max_code_hashes: positive_usize_arg("max_code_hashes", max_code_hashes)?,
-        max_depth: positive_usize_arg("max_depth", max_depth)?,
-        max_name_bytes: positive_usize_arg("max_name_bytes", max_name_bytes)?,
-        max_manifest_bytes: positive_u64_arg("max_manifest_bytes", max_manifest_bytes)?,
-        max_blob_bytes: positive_u64_arg("max_blob_bytes", max_blob_bytes)?,
-        max_archive_bytes: positive_u64_arg("max_archive_bytes", max_archive_bytes)?,
-        max_payload_bytes: positive_u64_arg("max_payload_bytes", max_payload_bytes)?,
-        max_task_allocation_bytes: positive_usize_arg(
-            "max_task_allocation_bytes",
-            max_task_allocation_bytes,
-        )?,
-    })
-}
-
-pub(super) fn portfolio_err(error: alfars_portfolio::legacy::t4::T4PortfolioError) -> PyErr {
-    lab_err(LabError::from(error))
-}
-
 pub(super) fn core_portfolio_err(error: alfars_portfolio::PortfolioError) -> PyErr {
     match error {
         alfars_portfolio::PortfolioError::InvalidInput { detail }
@@ -331,64 +266,6 @@ pub(super) fn exec_err_to_py(error: alfars_executor::ExecError) -> PyErr {
         alfars_executor::ExecError::ResourceLimit(detail) => PyMemoryError::new_err(detail),
         alfars_executor::ExecError::Venue => PyRuntimeError::new_err("venue error"),
         other => PyValueError::new_err(other.to_string()),
-    }
-}
-
-pub(super) fn report_to_py<'py>(py: Python<'py>, report: Report) -> PyResult<Bound<'py, PyAny>> {
-    match report {
-        Report::Reservation(inner) => {
-            Ok(Bound::new(py, PyFactorReservation::from_legacy(inner))?.into_any())
-        }
-        Report::Diag(r) => Ok(Bound::new(py, PyFactorTestReport { inner: r })?.into_any()),
-        Report::Strat(s) => Ok(Bound::new(py, PyStrat { inner: s })?.into_any()),
-        Report::Opt(inner) => Ok(Bound::new(py, PyOptRun { inner })?.into_any()),
-        Report::Book(b) => Ok(Bound::new(
-            py,
-            PyBook {
-                inner: PyBookInner::Legacy(b),
-            },
-        )?
-        .into_any()),
-        Report::LegacyPortfolio(_) => Err(AlfarsError::new_err(
-            "LegacyPortfolio Python surface has been retired; use Portfolio",
-        )),
-        Report::Portfolio(inner) => Ok(Bound::new(py, PyPortfolio { inner })?.into_any()),
-        Report::FactorRun(fv) => Ok(Bound::new(
-            py,
-            PyFactor {
-                inner: fv,
-                symbols: None,
-            },
-        )?
-        .into_any()),
-        Report::Backtest(bt) => Ok(Bound::new(
-            py,
-            PyBacktestRunRecord {
-                inner: PyBacktestRunRecordInner::Legacy(Box::new(bt)),
-            },
-        )?
-        .into_any()),
-        Report::AccountBacktest(inner) => Ok(Bound::new(
-            py,
-            PyBacktestRunRecord {
-                inner: PyBacktestRunRecordInner::Account(Box::new(inner)),
-            },
-        )?
-        .into_any()),
-        Report::MatrixScreen(ms) => {
-            Ok(Bound::new(py, PyFactorScreenReport { inner: ms })?.into_any())
-        }
-        Report::FactorBacktest(record) => {
-            Ok(Bound::new(py, PyFactorBacktestReport { inner: record })?.into_any())
-        }
-        Report::Reconcile(r) => {
-            Ok(Bound::new(py, PyExecutionReconcileReport { inner: r })?.into_any())
-        }
-        Report::Sync(_) => Err(PyRuntimeError::new_err(
-            "SyncReport Python projection lands with the live DataSync journey batch (cr-057beta)",
-        )),
-        Report::FactorBatch(inner) => Ok(Bound::new(py, PyFactorBatchReport { inner })?.into_any()),
-        Report::Mine(inner) => Ok(Bound::new(py, PyMineRecommendations { inner })?.into_any()),
     }
 }
 
@@ -575,18 +452,6 @@ pub(super) fn normalize_date_iso(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
         .to_string())
 }
 
-pub(super) fn state_name(state: &TaskState) -> &'static str {
-    match state {
-        TaskState::Queued => "Queued",
-        TaskState::Running => "Running",
-        TaskState::Succeeded => "Succeeded",
-        TaskState::Failed => "Failed",
-        TaskState::Cancelled => "Cancelled",
-        TaskState::Retrying => "Retrying",
-        TaskState::Blocked => "Blocked",
-    }
-}
-
 pub(super) fn verdict_str(v: &GateVerdict) -> String {
     match v {
         GateVerdict::Pass => "Pass".to_string(),
@@ -613,28 +478,6 @@ pub(super) fn fmt_date(d: Date) -> String {
         .unwrap_or_else(|_| format!("day-{}", d.days()))
 }
 
-pub(super) fn freeze_py_value(
-    py: Python<'_>,
-    value: &Bound<'_, PyAny>,
-    mapping_proxy: &Bound<'_, PyAny>,
-) -> PyResult<Py<PyAny>> {
-    if let Ok(mapping) = value.cast::<PyDict>() {
-        let frozen = PyDict::new(py);
-        for (key, item) in mapping.iter() {
-            frozen.set_item(key, freeze_py_value(py, &item, mapping_proxy)?)?;
-        }
-        return Ok(mapping_proxy.call1((frozen,))?.unbind());
-    }
-    if let Ok(sequence) = value.cast::<PyList>() {
-        let frozen = sequence
-            .iter()
-            .map(|item| freeze_py_value(py, &item, mapping_proxy))
-            .collect::<PyResult<Vec<_>>>()?;
-        return Ok(PyTuple::new(py, frozen)?.into_any().unbind());
-    }
-    Ok(value.clone().unbind())
-}
-
 pub(super) fn serde_to_py_dict<T: serde::Serialize>(
     py: Python<'_>,
     value: &T,
@@ -644,14 +487,6 @@ pub(super) fn serde_to_py_dict<T: serde::Serialize>(
     Ok(PyModule::import(py, "json")?
         .call_method1("loads", (encoded,))?
         .unbind())
-}
-
-pub(super) fn serde_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<PyAny>> {
-    let encoded = serde_json::to_string(value)
-        .map_err(|error| PyRuntimeError::new_err(format!("report projection failed: {error}")))?;
-    let decoded = PyModule::import(py, "json")?.call_method1("loads", (encoded,))?;
-    let mapping_proxy = PyModule::import(py, "types")?.getattr("MappingProxyType")?;
-    freeze_py_value(py, &decoded, &mapping_proxy)
 }
 
 pub(super) fn trading_date_to_py<'py>(
@@ -689,27 +524,6 @@ pub(super) fn timestamp_to_py<'py>(
         value.minute() as u8,
         value.second() as u8,
         value.timestamp_subsec_micros(),
-        Some(&timezone),
-    )
-}
-
-pub(super) fn trading_date_time_to_py<'py>(
-    py: Python<'py>,
-    date: TradingDate,
-) -> PyResult<Bound<'py, PyDateTime>> {
-    let value = Date::try_from(date)
-        .and_then(chrono::NaiveDate::try_from)
-        .map_err(|e| PyValueError::new_err(format!("trading date out of range: {e}")))?;
-    let timezone = utc_tzinfo(py)?;
-    PyDateTime::new(
-        py,
-        value.year(),
-        value.month() as u8,
-        value.day() as u8,
-        0,
-        0,
-        0,
-        0,
         Some(&timezone),
     )
 }

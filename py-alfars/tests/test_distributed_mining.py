@@ -221,7 +221,7 @@ def _limits() -> al.DistributedTaskLimits:
 def _wait_for_wave(lab: Lab, wave_id: str, timeout: float) -> al.MiningWave:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        wave = lab.mine.cluster.wave(wave_id)
+        wave = lab.cluster.wave(wave_id)
         if wave.discovery_completed_task_count == wave.discovery_task_count:
             return wave
         if wave.state == "aborted":
@@ -239,9 +239,9 @@ def test_distributed_mining_copy_and_run_real_data(tmp_path: Path) -> None:
     lab.set_data_range("2018-05-02", "2018-06-01")
     lab.universe.define("distributed_python", base="cap_top(8)")
 
-    profile = lab.factor.profile()
+    profile = lab.cluster.profile()
     limits = _limits()
-    snapshot_id, scope_id, instruments = lab.mine.cluster.snapshot("stock_1d", profile, limits)
+    snapshot_id, scope_id, instruments = lab.cluster.snapshot("stock_1d", profile, limits)
     mines = [
         al.MineConfig(
             "rank_ic",
@@ -261,11 +261,11 @@ def test_distributed_mining_copy_and_run_real_data(tmp_path: Path) -> None:
     )
     projected = spec.discovery_requests
     assert isinstance(projected, tuple)
-    assert [request.to_spec().inputs for request in projected] == [
-        request.to_spec().inputs for request in mines
+    assert [request.deterministic_fingerprint for request in projected] == [
+        request.deterministic_fingerprint for request in mines
     ]
 
-    endpoint = lab.mine.cluster.start()
+    endpoint = lab.cluster.start()
     worker_config, _credential_file = _write_worker_config(tmp_path, endpoint, credential)
     process = subprocess.Popen(
         [str(worker_binary), "--config", str(worker_config)],
@@ -275,17 +275,17 @@ def test_distributed_mining_copy_and_run_real_data(tmp_path: Path) -> None:
     )
     stopped = False
     try:
-        wave = lab.mine.cluster.start_discovery(lab.mine.cluster.create(spec).id)
+        wave = lab.cluster.start_discovery(lab.cluster.create(spec).id)
         wave = _wait_for_wave(lab, wave.id, 900)
-        wave = lab.mine.cluster.close_discovery(wave.id)
+        wave = lab.cluster.close_discovery(wave.id)
         assert wave.state == "discovery_closed"
 
         old_session = next(
             worker
-            for worker in lab.mine.cluster.workers(maximum=limits.max_workers)
+            for worker in lab.cluster.workers(maximum=limits.max_workers)
             if worker.node_name == "linux-python-miner"
         )
-        receipt = lab.mine.cluster.drain(old_session.worker_id)
+        receipt = lab.cluster.drain(old_session.worker_id)
         assert receipt.active_task_count == 0
         process.wait(timeout=310)
         assert process.returncode == 0, process.stderr.read()
@@ -302,7 +302,7 @@ def test_distributed_mining_copy_and_run_real_data(tmp_path: Path) -> None:
             current_session = next(
                 (
                     worker
-                    for worker in lab.mine.cluster.workers(maximum=limits.max_workers)
+                    for worker in lab.cluster.workers(maximum=limits.max_workers)
                     if worker.node_name == "linux-python-miner"
                     and worker.session_id != old_session.session_id
                 ),
@@ -314,15 +314,15 @@ def test_distributed_mining_copy_and_run_real_data(tmp_path: Path) -> None:
         if current_session is None:
             raise TimeoutError("distributed worker did not re-register")
 
-        report = lab.mine.cluster.admit(wave.id)
-        assert isinstance(report, al.FactorBatchReport)
-        assert lab.mine.cluster.wave(wave.id).state == "published"
+        report = lab.cluster.admit(wave.id)
+        assert isinstance(report, dict)
+        assert lab.cluster.wave(wave.id).state == "published"
 
-        receipt = lab.mine.cluster.drain(current_session.worker_id)
+        receipt = lab.cluster.drain(current_session.worker_id)
         assert receipt.active_task_count == 0
         process.wait(timeout=310)
         assert process.returncode == 0, process.stderr.read()
-        lab.mine.cluster.stop()
+        lab.cluster.stop()
         stopped = True
     finally:
         if process.poll() is None:
@@ -334,7 +334,7 @@ def test_distributed_mining_copy_and_run_real_data(tmp_path: Path) -> None:
                 process.wait(timeout=10)
         if not stopped:
             try:
-                lab.mine.cluster.stop()
+                lab.cluster.stop()
             except RuntimeError:
                 pass
 

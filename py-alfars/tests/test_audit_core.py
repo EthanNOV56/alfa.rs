@@ -590,46 +590,12 @@ def test_oracle_utc_covers_and_exchange_approval_evidence() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Repaired `tasks.rs` Governance/Ops Classes + Live Lab Ops Coverage
+# 5. Clean Governance/Ops Classes (`governance.rs`) + Live Lab Ops Coverage
 # ---------------------------------------------------------------------------
 
 
 def test_repaired_tasks_classes_getters_validation_repr_and_docstrings() -> None:
-    """Verify repaired getters, constructor validation, __repr__, and docstrings on all 14 tasks.rs classes."""
-    retry = al.RetryPolicy("Retryable", max_attempts=2, backoff_micros=500)
-    assert retry.error_class == "Retryable" and retry.max_attempts == 2 and retry.backoff_micros == 500
-    assert "RetryPolicy(" in repr(retry)
-
-    spec = al.TaskSpec(
-        id="t-1",
-        kind="ReportRun",
-        inputs=["2024-01-01", "2024-01-31"],
-        outputs=["audit-report"],
-        retry=retry,
-        depends_on=[],
-    )
-    assert "TaskSpec(" in repr(spec)
-
-    graph = al.TaskGraph(tasks=[spec], edges=[], version="v1")
-    assert "TaskGraph(" in repr(graph)
-
-    batch = al.ResearchBatch(
-        batch_id="batch-alpha",
-        tasks=[spec],
-        priority=5,
-        cancel_policy="Graceful",
-        preemption="PreemptQueued",
-    )
-    assert batch.batch_id == "batch-alpha"
-    assert len(batch.tasks) == 1 and batch.tasks[0].id == "t-1"
-    assert batch.priority == 5
-    assert batch.cancel_policy == "Graceful"
-    assert batch.preemption == "PreemptQueued"
-    assert "ResearchBatch(" in repr(batch) and "batch-alpha" in repr(batch)
-
-    with pytest.raises(ValueError, match="batch_id"):
-        al.ResearchBatch(batch_id="   ", tasks=[])
-
+    """Verify getters, constructor validation, __repr__, and docstrings on governance.rs & audit classes."""
     # ReleasePlan: accept date, datetime, str, int (YYYYMMDD and epoch micros) window endpoints
     for win in (
         (datetime.date(2024, 1, 2), datetime.date(2024, 1, 31)),
@@ -705,23 +671,18 @@ def test_repaired_tasks_classes_getters_validation_repr_and_docstrings() -> None
     with pytest.raises(ValueError, match="trigger"):
         al.IncidentProtocol("inc-2", "   ", "Degrade", [])
 
-    # Non-empty docstrings across all 14 tasks.rs classes, audit reports, and standalone functions
+    # Non-empty docstrings across all 8 governance.rs classes, audit reports, and standalone functions
     for obj in (
-        al.TaskGraph,
-        al.TaskSpec,
-        al.RetryPolicy,
-        al.ResearchBatch,
         al.GateRequest,
         al.GateReport,
         al.PreflightCheck,
-        al.PreflightReport,
-        al.RunReport,
         al.ReleasePlan,
         al.DeploymentRecord,
         al.WatchdogReport,
         al.TelemetryEvent,
         al.IncidentProtocol,
         al.ExecutionReconcileReport,
+        al.Fill,
         al.TruncationAuditReport,
         al.reconcile_plan_fills,
         al.verify_audit_wal,
@@ -729,8 +690,8 @@ def test_repaired_tasks_classes_getters_validation_repr_and_docstrings() -> None
         assert getattr(obj, "__doc__", None), f"{obj} missing docstring"
 
 
-def test_live_lab_gate_preflight_telemetry_incident_and_deploy_ops() -> None:
-    """End-to-end offline coverage for `lab.gate`, `lab.preflight`, `lab.telemetry`, `lab.incident`."""
+def test_live_lab_gate_telemetry_incident_and_deploy_ops() -> None:
+    """End-to-end offline coverage for `lab.gate`, `lab.deploy`, `lab.watchdog`, `lab.telemetry`, `lab.incident`."""
     lab = al.AlfarsLab.from_env()
 
     # 1. SubmitGate blocks before cutoff/data_range and passes after configuration
@@ -758,16 +719,7 @@ def test_live_lab_gate_preflight_telemetry_incident_and_deploy_ops() -> None:
     assert lab.gate(req_params).verdict == "Pass"
     assert lab.gate(al.GateRequest("ParamConsistency", ["k=1", "k=2"])).verdict.startswith("Block:")
 
-    # 2. Preflight over ResearchBatch reports check details and timestamp
-    retry = al.RetryPolicy("NonRetryable", 0, 0)
-    missing_task = al.TaskSpec("t-pre", "ReportRun", ["missing.artifact"], ["out"], retry, [])
-    preflight = lab.preflight(al.ResearchBatch("batch-pre", [missing_task]))
-    assert preflight.ok is False
-    assert preflight.at > 0
-    assert len(preflight.checks) == 1 and preflight.checks[0].status == "Fail"
-    assert "PreflightReport(" in repr(preflight)
-
-    # 3. Deploy + Watchdog + Telemetry emit real DeploymentRecord, WatchdogReport, TelemetryEvent
+    # 2. Deploy + Watchdog + Telemetry emit real DeploymentRecord, WatchdogReport, TelemetryEvent
     plan = al.ReleasePlan(
         release_id="rel-ops-1",
         version="v2.0.0",
@@ -798,16 +750,7 @@ def test_live_lab_gate_preflight_telemetry_incident_and_deploy_ops() -> None:
     assert ev.at > 0
     assert "TelemetryEvent(" in repr(ev)
 
-    # 4. RunReport repr via task submission + rerun
-    report_task = al.TaskSpec(
-        "r-ops", "ReportRun", ["2024-01-01", "2024-01-31"], ["audit-report"], retry, []
-    )
-    gid = lab.submit(al.TaskGraph([report_task], [], "v1"))
-    run_rep = lab.rerun(gid)
-    assert run_rep.state == "Succeeded"
-    assert "RunReport(" in repr(run_rep)
-
-    # 5. Incident protocol records monotonic audit archive IDs
+    # 3. Incident protocol records monotonic audit archive IDs
     inc_id_1 = lab.incident(
         al.IncidentProtocol("inc-ops-1", "feed-lag", "Degrade", ["switch-backup"])
     )

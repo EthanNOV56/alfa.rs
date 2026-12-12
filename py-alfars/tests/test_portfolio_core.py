@@ -325,100 +325,24 @@ def test_plan_portfolio_rebalance_fail_closed_errors() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. All 8 `Portfolio*` Python Classes: Docstrings, `__repr__` & Cutoff Parity
+# 3. Clean Portfolio Surface Docstrings & Retired Legacy T4 Class Guard
 # ---------------------------------------------------------------------------
 
 
-def test_portfolio_classes_docstrings_repr_and_yyyymmdd_cutoff_parity() -> None:
-    """Verify runtime docstrings, `__repr__`, and `YYYYMMDD` cutoff parsing on all 8 classes."""
-    portfolio_classes = [
-        al.PortfolioSleeve,
-        al.PortfolioReconstructionSegment,
-        al.PortfolioMatchingConfig,
-        al.PortfolioConfig,
-        al.PortfolioOrder,
-        al.PortfolioFill,
-        al.PortfolioDailySnapshot,
-        al.Portfolio,
-    ]
-    for cls in portfolio_classes:
-        assert isinstance(cls.__doc__, str) and cls.__doc__.strip(), (
-            f"{cls.__name__}.__doc__ must be non-empty"
-        )
-        assert "__repr__" in cls.__dict__, f"{cls.__name__} must define custom __repr__"
-
+def test_portfolio_functions_docstrings_and_legacy_t4_retired() -> None:
+    """Verify docstrings on core portfolio functions and confirm legacy T4 classes are retired."""
     for fn in (al.blend_sleeves, al.plan_portfolio_rebalance):
         assert isinstance(fn.__doc__, str) and fn.__doc__.strip()
 
-    # Constructible T4 config classes accept `str`, `date`, and `int` (YYYYMMDD) windows + emit informative repr.
-    seg_str = al.PortfolioReconstructionSegment(("2024-05-20", "2024-05-21"), "depth_snapshot_10")
-    seg_int = al.PortfolioReconstructionSegment((20240520, date(2024, 5, 21)), "incremental_l2")
-    assert repr(seg_str) == (
-        "PortfolioReconstructionSegment(window=('2024-05-20', '2024-05-21'), mode='depth_snapshot_10')"
-    )
-    assert repr(seg_int) == (
-        "PortfolioReconstructionSegment(window=('2024-05-20', '2024-05-21'), mode='incremental_l2')"
-    )
-
-    sessions = [
-        (9 * 3_600_000 + 30 * 60_000, 11 * 3_600_000 + 30 * 60_000),
-        (13 * 3_600_000, 15 * 3_600_000),
-    ]
-    matching = al.PortfolioMatchingConfig(
-        participation_ratio=0.1,
-        deadline_policy="carry",
-        auction_phases=["open"],
-        continuous_sessions=sessions,
-    )
-    assert repr(matching) == (
-        "PortfolioMatchingConfig(participation_ratio=0.1, deadline_policy='carry', n_sessions=2)"
-    )
-
-    # `PortfolioConfig` research_cutoff rejects bool & invalid YYYYMMDD int before sleeve checks,
-    # and treats valid YYYYMMDD int, ISO str, and datetime.date symmetrically.
-    base_kwargs = {
-        "allocation": "equal",
-        "window": ("2024-05-20", "2024-05-20"),
-        "market_dataset": "stock_1d",
-        "tick_dataset": "portfolio_tick",
-        "rule_catalog": "cn_cash_equity_v1",
-        "reconstruction_segments": [seg_str],
-        "matching": matching,
-        "execution_benchmark": "canonical_daily_vwap",
-        "sizing_policy": "fixed_at_decision",
-        "sizing_source": "previous_session_close_v1",
-        "benchmark_window": None,
-        "initial_cash": 1_000_000.0,
-        "commission_rate": 0.0003,
-        "minimum_commission": 5.0,
-        "fixed_fee_per_order": 0.0,
-        "sell_stamp_rate": 0.0005,
-        "max_sleeves": 2,
-        "max_input_books": 2,
-        "max_rebalance_dates": 1,
-        "max_assets": 64,
-        "max_target_cells": 64,
-        "max_reconstruction_segments": 1,
-        "max_market_events": 2_000_000,
-        "max_event_chunks": 256,
-        "max_events_per_chunk": 10_000,
-        "max_book_levels": 100,
-        "max_reconciliation_snapshots": 1,
-        "max_mark_sessions": 1,
-        "max_mark_cells": 64,
-        "max_release_schedule_cells": 160_000,
-        "max_orders": 100_000,
-        "max_fills": 100_000,
-        "max_dependency_edges": 64,
-        "max_artifact_bytes": 512 * 1024**2,
-        "max_task_allocation_bytes": 2 * 1024**3,
-    }
-    with pytest.raises(TypeError, match="bool is not a valid date"):
-        al.PortfolioConfig([], research_cutoff=True, **base_kwargs)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="non-negative"):
-        al.PortfolioConfig([], research_cutoff=-1, **base_kwargs)
-    with pytest.raises(ValueError, match="invalid YYYYMMDD"):
-        al.PortfolioConfig([], research_cutoff=20240230, **base_kwargs)
-    for symmetric_cutoff in (20240520, "2024-05-20", date(2024, 5, 20)):
-        with pytest.raises(ValueError, match="sleeve count exceeds"):
-            al.PortfolioConfig([], research_cutoff=symmetric_cutoff, **base_kwargs)
+    for retired in (
+        "Book",
+        "PortfolioSleeve",
+        "PortfolioReconstructionSegment",
+        "PortfolioMatchingConfig",
+        "PortfolioConfig",
+        "PortfolioOrder",
+        "PortfolioFill",
+        "PortfolioDailySnapshot",
+        "Portfolio",
+    ):
+        assert not hasattr(al, retired), f"retired legacy class {retired} must not be exposed"

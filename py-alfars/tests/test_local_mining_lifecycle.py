@@ -8,13 +8,13 @@ from alfars import AlfarsLab
 def test_local_mine_close_rejects_retained_namespaces():
     lab = AlfarsLab.from_env()
     factors = lab.factor
-    mining = lab.mine
+    cluster = lab.cluster
     universe = lab.universe
     lab.close()
     lab.close()
     for operation in (
         factors.profile,
-        lambda: mining.status("0" * 64),
+        lambda: cluster.workers(maximum=1),
         lambda: universe.current,
         lambda: lab.epoch,
         lab.telemetry,

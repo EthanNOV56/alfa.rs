@@ -9,10 +9,8 @@ from __future__ import annotations
 import importlib
 import json
 import math
-import os
 import sys
 from collections.abc import Iterator, Mapping
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -824,24 +822,9 @@ def test_oracle_resolve_recommendations_and_provider_cas_state_machine() -> None
 # ---------------------------------------------------------------------------
 
 
-def test_repaired_mining_classes_docstrings_repr_getters_and_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verify all 9 repaired PyO3 mining classes expose docstrings, deterministic __repr__, getters, and strict validation."""
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    # 1. MineProviderSelection: tilde expansion, non-empty validation, __repr__, docstring
-    sel = al.MineProviderSelection("~/providers.toml", "deepseek_v4")
-    assert sel.config_path == str(tmp_path / "providers.toml")
-    assert sel.profile_name == "deepseek_v4"
-    assert "MineProviderSelection(" in repr(sel) and "deepseek_v4" in repr(sel)
-    assert al.MineProviderSelection.__doc__
-    with pytest.raises(ValueError):
-        al.MineProviderSelection("   ", "deepseek_v4")
-    with pytest.raises(ValueError):
-        al.MineProviderSelection("/tmp/providers.toml", "   ")
-
-    # 2. MineConfig: all read-only getters, __repr__, docstring, bool/str rejection
+def test_repaired_mining_classes_docstrings_repr_getters_and_validation() -> None:
+    """Verify clean core PyO3 mining & cluster classes expose docstrings, deterministic __repr__, getters, and strict validation."""
+    # 1. MineConfig: all read-only getters, __repr__, docstring, bool/str rejection
     window = (("2024-01-01", "2024-02-29"), ("2024-03-01", "2024-03-29"), None)
     cfg = al.MineConfig("rank_ic", (1, 2, 3), ("add", "neg"), ("close",), window, 12, 1 << 22, "gp")
     assert cfg.objective == "rank_ic"
@@ -856,6 +839,7 @@ def test_repaired_mining_classes_docstrings_repr_getters_and_validation(
     assert len(cfg.deterministic_fingerprint) == 64
     assert "MineConfig(" in repr(cfg) and "source=\"gp\"" in repr(cfg)
     assert al.MineConfig.__doc__
+    assert not hasattr(cfg, "to_spec")
 
     ext_cfg = al.MineConfig(
         "rank_ic", [1, 2], ["add"], ["close"], window, 12, 1 << 22, "external_model", _sample_external_decl_json()
@@ -872,120 +856,18 @@ def test_repaired_mining_classes_docstrings_repr_getters_and_validation(
     with pytest.raises(TypeError):
         al.MineConfig("rank_ic", [1, 2], "add", ["close"], window, 12, 1 << 22, "gp")
 
-    # 3. MineWorkflowDiscoveryRequest: __repr__, docstring, getters
-    disc = al.MineWorkflowDiscoveryRequest(cfg, provider=sel)
-    assert disc.request.deterministic_fingerprint == cfg.deterministic_fingerprint
-    assert disc.provider is not None and disc.provider.profile_name == "deepseek_v4"
-    assert "MineWorkflowDiscoveryRequest(" in repr(disc) and "deepseek_v4" in repr(disc)
-    assert al.MineWorkflowDiscoveryRequest.__doc__
+    # 2. Docstring and __repr__ on MineRecommendations
+    assert al.MineRecommendations.__doc__, "missing docstring on MineRecommendations"
+    assert "__repr__" in al.MineRecommendations.__dict__, "missing __repr__ on MineRecommendations"
 
-    # 4. MineWorkflowRequest: docstring, from_file tilde expansion, __repr__, to_dict
-    assert al.MineWorkflowRequest.__doc__
-    with pytest.raises((FileNotFoundError, OSError, RuntimeError, ValueError)):
-        al.MineWorkflowRequest.from_file("~/nonexistent-mine-workflow.toml")
-
-    profile_dict: dict[str, Any] = {
-        "family_alias": "mine-core-offline",
-        "family_description": "Synthetic offline workflow binding check",
-        "market": "CN",
-        "universe": "synth_u",
-        "fdr_method": "BenjaminiYekutieli",
-        "fdr_alpha": 0.05,
-        "minimum_effect": 0.01,
-        "desired_power": 0.8,
-        "actor": "mine-core-test",
-        "window": {
-            "start": oracle.oracle_civil_to_days("2024-01-01"),
-            "end": oracle.oracle_civil_to_days("2024-06-30"),
-        },
-        "folds": [
-            {
-                "train": {
-                    "start": oracle.oracle_civil_to_days("2024-01-01"),
-                    "end": oracle.oracle_civil_to_days("2024-02-29"),
-                },
-                "validation": {
-                    "start": oracle.oracle_civil_to_days("2024-03-01"),
-                    "end": oracle.oracle_civil_to_days("2024-03-29"),
-                },
-            }
-        ],
-        "final_holdout": {
-            "start": oracle.oracle_civil_to_days("2024-04-01"),
-            "end": oracle.oracle_civil_to_days("2024-06-30"),
-        },
-        "bins": 5,
-        "booksize": 1_000_000.0,
-        "capacity_booksize": 1_000_000.0,
-        "participation_cap": 0.05,
-        "max_task_allocation_bytes": 1 << 24,
-        "deterministic_fingerprint": "",
-    }
-    profile_dict["deterministic_fingerprint"] = oracle.oracle_framed_sha256_json(
-        b"alfars.factor-research-profile\x00", profile_dict
-    )
-    workflow_json = {
-        "profile": profile_dict,
-        "discovery_requests": [
-            {
-                "request": {
-                    "objective": "rank_ic",
-                    "universe": [1, 2, 3],
-                    "operators": ["add", "neg"],
-                    "fields": ["close"],
-                    "train": {
-                        "start": oracle.oracle_civil_to_days("2024-01-01"),
-                        "end": oracle.oracle_civil_to_days("2024-02-29"),
-                    },
-                    "validation": {
-                        "start": oracle.oracle_civil_to_days("2024-03-01"),
-                        "end": oracle.oracle_civil_to_days("2024-03-29"),
-                    },
-                    "test": None,
-                    "budget": 12,
-                    "max_task_allocation_bytes": 1 << 22,
-                    "source": "Gp",
-                },
-                "provider": None,
-            }
-        ],
-        "seed": 7,
-        "max_cache_bytes": 0,
-        "max_task_allocation_bytes": 1 << 24,
-        "max_directed_candidates": 4,
-    }
-    (tmp_path / "mine-workflow.json").write_text(json.dumps(workflow_json), encoding="utf-8")
-    wf_from_tilde = al.MineWorkflowRequest.from_file("~/mine-workflow.json")
-    assert "MineWorkflowRequest(" in repr(wf_from_tilde) and "seed=7" in repr(wf_from_tilde)
-    wf_dict = wf_from_tilde.to_dict()
-    assert isinstance(wf_dict, dict) and wf_dict["seed"] == 7
-    profile = wf_from_tilde.profile
-    wf_constructed = al.MineWorkflowRequest(
-        profile,
-        [disc],
-        seed=9,
-        max_cache_bytes=0,
-        max_task_allocation_bytes=1 << 24,
-        max_directed_candidates=4,
-    )
-    assert "MineWorkflowRequest(" in repr(wf_constructed) and "seed=9" in repr(wf_constructed)
-
-    # 5-7. Docstrings and __repr__ on MineWorkflowStatus, MineWorkflowPreflight, MineRecommendations
-    for cls in (al.MineWorkflowStatus, al.MineWorkflowPreflight, al.MineRecommendations):
-        assert cls.__doc__, f"missing docstring on {cls.__name__}"
-        assert "__repr__" in cls.__dict__, f"missing __repr__ on {cls.__name__}"
-
-    # 8-9. MineNS & ClusterNS: __repr__, docstrings, ClusterNS validation & closed-lab rejection
+    # 3. ClusterNS: __repr__, docstrings, validation & closed-lab rejection
     lab = al.AlfarsLab.from_env()
-    mining = lab.mine
+    assert not hasattr(lab, "mine")
     cluster = lab.cluster
-    assert repr(mining) == "MineNS()"
     assert repr(cluster) == "ClusterNS()"
-    assert type(mining).__doc__
     assert type(cluster).__doc__
-    for method_name in ("preflight", "plan", "discover", "freeze_and_evaluate", "resume", "status"):
-        assert getattr(mining, method_name).__doc__, f"missing docstring on MineNS.{method_name}"
     for method_name in (
+        "profile",
         "snapshot",
         "start",
         "stop",
@@ -1004,19 +886,7 @@ def test_repaired_mining_classes_docstrings_repr_getters_and_validation(
     with pytest.raises(ValueError, match="maximum"):
         cluster.workers(maximum=0)
 
-    # Empty dataset rejected before coordinator lookup
-    limits = al.DistributedTaskLimits(
-        16, 1024, 1024, 32, 4, 8, 64, 32, 1024, 1024, 1024, 1024, 4, 2, 1024 * 1024
-    )
-    with pytest.raises(ValueError, match="dataset must be non-empty"):
-        cluster.snapshot("   ", profile, limits)
-
-    # Closed lab rejects retained MineNS & ClusterNS operations
+    # Closed lab rejects retained ClusterNS operations
     lab.close()
     with pytest.raises(RuntimeError, match="Lab is closed"):
-        mining.status("0" * 64)
-    with pytest.raises(RuntimeError, match="Lab is closed"):
-        _ = mining.cluster
-    with pytest.raises(RuntimeError, match="Lab is closed"):
         cluster.workers(maximum=1)
-    assert os.path.isabs(sel.config_path)

@@ -9,15 +9,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use alfars_core::time::{Date, DateRange, Timestamp};
-use alfars_lab::legacy::task_graph::{
-    ErrorClass, LegacyLabTaskGraphExt, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
-};
 use alfars_lab::{AlfarsLab, LabError};
 
 use crate::conversions::{
     lab_err, naive_date_to_temporal, normalize_naive_date, parse_window_pair,
 };
-use crate::data_env::PyDataSyncConfig;
 use crate::lab::{PyLab, checked_lab};
 
 /// Shared cutoff-enforced, calendar-aligned market panel loader backing both
@@ -143,7 +139,7 @@ pub(crate) fn load_market_panel_py(
     Ok(dict.into_any().unbind())
 }
 
-/// `lab.data` namespace: `sync`, `panel`, and `attach`.
+/// `lab.data` namespace: `panel`, `attach`, `string_columns`, and `string_panel`.
 #[pyclass(name = "DataNS")]
 pub struct PyDataNS {
     pub(crate) lab: Py<PyLab>,
@@ -151,49 +147,6 @@ pub struct PyDataNS {
 
 #[pymethods]
 impl PyDataNS {
-    #[pyo3(signature = (dataset, *, window=None, mode="incremental"))]
-    fn sync(
-        &self,
-        py: Python<'_>,
-        dataset: String,
-        window: Option<&Bound<'_, PyAny>>,
-        mode: &str,
-    ) -> PyResult<String> {
-        let win: Option<(String, String)> = match window {
-            Some(w) if !w.is_none() => {
-                let (s, e) = parse_window_pair(w, "window")?;
-                Some((
-                    s.format("%Y-%m-%d").to_string(),
-                    e.format("%Y-%m-%d").to_string(),
-                ))
-            }
-            _ => None,
-        };
-        let _cfg = PyDataSyncConfig::new(dataset.clone(), win.clone(), mode.to_string())?;
-        let (w0, w1) = win.unwrap_or_default();
-        let task = TaskSpec {
-            id: TaskId::new(format!("datasync-{dataset}")),
-            kind: TaskKind::DataSync,
-            inputs: vec![dataset, w0, w1, mode.to_string()],
-            outputs: vec!["sync-output".to_string()],
-            retry: RetryPolicy {
-                error_class: ErrorClass::NonRetryable,
-                max_attempts: 0,
-                backoff: alfars_core::time::Duration::from_micros(0),
-            },
-            depends_on: Vec::new(),
-        };
-        let graph = TaskGraph {
-            tasks: vec![task],
-            edges: Vec::new(),
-            version: "v1".to_string(),
-            concurrency_rules: Vec::new(),
-        };
-        let lab_ref = self.lab.borrow(py);
-        let mut lab = checked_lab(&lab_ref.inner)?;
-        Ok(lab.submit(&graph).map_err(lab_err)?.as_str().to_string())
-    }
-
     /// Load cutoff-enforced, calendar-aligned market matrices.
     #[pyo3(signature = (codes=None, fields=None, *, window=None, cutoff=None, adjusted=true, max_bytes=None, max_threads=None))]
     #[allow(

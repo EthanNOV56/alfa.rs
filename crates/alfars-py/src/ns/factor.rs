@@ -1,6 +1,6 @@
 //! Native Rust `FactorNS` (`lab.factor`): combines Expr DSL evaluation,
-//! custom matrix/Polars construction, cross-sectional postprocessing, and all
-//! warehouse/catalog/onboarding methods (formerly `FactorResearch`).
+//! custom matrix/Polars construction, cross-sectional postprocessing, and
+//! declarative FactorWarehouse management.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -22,16 +22,14 @@ use alfars_lab::factors::postprocess::{
     IndustrySpec, MissingIndustryPolicy, PostprocessConfig, PostprocessCovariate, PostprocessMask,
     RegressWeightSpec, SizeSpec, StandardizeSpec, WinsorizeSpec,
 };
-use alfars_lab::legacy::factor_warehouse::LegacyLabWarehouseExt;
 use alfars_lab::{AlfarsLab, LabError};
 
 use crate::arrow_bridge::{py_to_record_batch, record_batch_to_polars};
-use crate::cluster_warehouse::PyFactorResearch;
 use crate::conversions::{
     OptArg, expand_tilde, lab_err, naive_date_to_temporal, normalize_naive_date,
 };
+use crate::declarative_warehouse::{PyFactorCandidate, PyFactorReservation};
 use crate::factor::PyFactor;
-use crate::factor_warehouse::{PyFactorCandidate, PyFactorReservation};
 use crate::lab::{PyLab, checked_lab};
 
 pub(crate) use super::factor_ops::{eval_factor_inner, eval_factors_inner, factor_from_matrix_raw};
@@ -512,18 +510,10 @@ impl PyFactorCorrMatrix {
 }
 
 /// `lab.factor` namespace: Expr DSL evaluation, custom matrices, cross-sectional
-/// post-processing, and warehouse/catalog/onboarding verbs.
+/// post-processing, and declarative FactorWarehouse verbs.
 #[pyclass(name = "FactorNS")]
 pub struct PyFactorNS {
     pub(crate) lab: Py<PyLab>,
-}
-
-impl PyFactorNS {
-    fn research(&self, py: Python<'_>) -> PyFactorResearch {
-        PyFactorResearch {
-            lab: Arc::clone(&self.lab.borrow(py).inner),
-        }
-    }
 }
 
 #[pymethods]
@@ -1340,134 +1330,40 @@ impl PyFactorNS {
     }
 
     // -----------------------------------------------------------------------
-    // Warehouse / catalog / onboarding verbs (forwarded to PyFactorResearch)
+    // Declarative FactorWarehouse verbs
     // -----------------------------------------------------------------------
 
-    #[pyo3(signature = (*, readiness=None))]
-    fn catalog(&self, py: Python<'_>, readiness: Option<&str>) -> PyResult<Py<PyAny>> {
-        self.research(py).catalog(py, readiness)
-    }
-
-    fn definition(&self, py: Python<'_>, id: &str) -> PyResult<Py<PyAny>> {
-        self.research(py).definition(py, id)
-    }
-
-    #[pyo3(signature = (id, *, universe, direction))]
-    fn candidate(
+    /// Return the active declarative :class:`FactorWarehouseConfig` bound via
+    /// ``lab.configure_factor_warehouse(...)``.
+    fn profile(
         &self,
         py: Python<'_>,
-        id: &str,
-        universe: &str,
-        direction: &str,
-    ) -> PyResult<PyFactorCandidate> {
-        self.research(py).candidate(id, universe, direction)
-    }
-
-    #[pyo3(signature = (ids=None, *, chunk_size=1, max_allocation_bytes=4_294_967_296, evaluation="daily_library", share_exchange_catalog=None))]
-    fn plan_onboarding(
-        &self,
-        py: Python<'_>,
-        ids: Option<Vec<String>>,
-        chunk_size: usize,
-        max_allocation_bytes: u64,
-        evaluation: &str,
-        share_exchange_catalog: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
-        self.research(py).plan_onboarding(
-            py,
-            ids,
-            chunk_size,
-            max_allocation_bytes,
-            evaluation,
-            share_exchange_catalog,
-        )
-    }
-
-    #[pyo3(signature = (plan_id, *, chunk_size, max_allocation_bytes))]
-    fn revise_onboarding_resources(
-        &self,
-        py: Python<'_>,
-        plan_id: &str,
-        chunk_size: usize,
-        max_allocation_bytes: u64,
-    ) -> PyResult<Py<PyAny>> {
-        self.research(py)
-            .revise_onboarding_resources(py, plan_id, chunk_size, max_allocation_bytes)
-    }
-
-    fn repair_onboarding_declaration(&self, py: Python<'_>, plan_id: &str) -> PyResult<Py<PyAny>> {
-        self.research(py).repair_onboarding_declaration(py, plan_id)
-    }
-
-    fn repair_onboarding_execution(&self, py: Python<'_>, plan_id: &str) -> PyResult<Py<PyAny>> {
-        self.research(py).repair_onboarding_execution(py, plan_id)
-    }
-
-    fn onboard(&self, py: Python<'_>, plan_id: &str) -> PyResult<Py<PyAny>> {
-        self.research(py).onboard(py, plan_id)
-    }
-
-    fn onboarding_status(&self, py: Python<'_>, plan_id: &str) -> PyResult<Py<PyAny>> {
-        self.research(py).onboarding_status(py, plan_id)
-    }
-
-    /// Return the active factor warehouse profile / configuration.
-    ///
-    /// Returns :class:`FactorResearchProfile` when a legacy research-store warehouse is bound,
-    /// or :class:`FactorWarehouseConfig` when configured via ``lab.configure_factor_warehouse(...)``.
-    fn profile(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    ) -> PyResult<crate::declarative_warehouse::PyFactorWarehouseConfig> {
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, decl_cfg) = {
-            let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse()
-                    .map(|wh| wh.config().clone()),
-            )
-        };
-        drop(lab_ref);
-        if has_legacy {
-            return Ok(self
-                .research(py)
-                .profile()?
-                .into_pyobject(py)?
-                .into_any()
-                .unbind());
-        }
-        if let Some(cfg) = decl_cfg {
-            return Ok(
-                crate::declarative_warehouse::PyFactorWarehouseConfig { inner: cfg }
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind(),
-            );
-        }
-        Err(PyRuntimeError::new_err(
-            crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
-        ))
+        let lab = checked_lab(&lab_ref.inner)?;
+        let cfg = lab
+            .declarative_factor_warehouse()
+            .ok_or_else(|| {
+                PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
+            })?
+            .config()
+            .clone();
+        Ok(crate::declarative_warehouse::PyFactorWarehouseConfig { inner: cfg })
     }
 
     /// Reserve a factor candidate with canonical AST synonym deduplication.
     ///
-    /// Accepts :class:`FactorCandidate` (or a candidate dict when declarative warehouse is bound).
+    /// Accepts :class:`FactorCandidate` or a candidate mapping when a declarative warehouse is bound.
     fn reserve(
         &self,
         py: Python<'_>,
         candidate: &Bound<'_, PyAny>,
     ) -> PyResult<PyFactorReservation> {
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
+        let has_decl = {
             let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
+            lab.declarative_factor_warehouse().is_some()
         };
-        if has_legacy {
-            drop(lab_ref);
-            let py_cand: PyFactorCandidate = candidate.extract()?;
-            return self.research(py).reserve(py_cand);
-        }
         if !has_decl {
             return Err(PyRuntimeError::new_err(
                 crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
@@ -1491,8 +1387,7 @@ impl PyFactorNS {
 
     /// Evaluate and admit a batch of factor candidates under Train-only PIT & FDR governance.
     ///
-    /// When a declarative warehouse is bound via ``lab.configure_factor_warehouse(...)``,
-    /// enforces tiered ``role='alpha'`` vs ``role='context'`` admission gates, shares ``M_cum``
+    /// Enforces tiered ``role='alpha'`` vs ``role='context'`` admission gates, shares ``M_cum``
     /// with ``TrialLedger``, persists falsified graveyard records, and returns
     /// :class:`DeclarativeFactorBatchReport` (with ``.to_polars()`` / ``.summary_table()``).
     #[pyo3(signature = (
@@ -1527,39 +1422,12 @@ impl PyFactorNS {
         mask: Option<String>,
         actor: Option<String>,
         family: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> PyResult<crate::declarative_warehouse::PyDeclarativeFactorBatchReport> {
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
+        let has_decl = {
             let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
+            lab.declarative_factor_warehouse().is_some()
         };
-        if has_legacy {
-            drop(lab_ref);
-            if window.is_some_and(|v| !v.is_none())
-                || train_end.is_some_and(|v| !v.is_none())
-                || groups.is_some()
-                || ic_horizon.is_some()
-                || execution.is_some()
-                || mask.is_some()
-                || actor.is_some()
-                || family.is_some()
-            {
-                return Err(PyValueError::new_err(
-                    "window, train_end, groups, ic_horizon, execution, mask, actor, and family \
-                     require declarative FactorWarehouse via lab.configure_factor_warehouse(...)",
-                ));
-            }
-            let py_cands: Vec<PyFactorCandidate> = candidates.extract()?;
-            return Ok(self
-                .research(py)
-                .test_batch(py_cands, fdr_alpha, reason)?
-                .into_pyobject(py)?
-                .into_any()
-                .unbind());
-        }
         if !has_decl {
             return Err(PyRuntimeError::new_err(
                 crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
@@ -1623,10 +1491,7 @@ impl PyFactorNS {
             crate::declarative_warehouse::PyDeclarativeFactorBatchReport {
                 inner: report,
                 config: cfg,
-            }
-            .into_pyobject(py)?
-            .into_any()
-            .unbind(),
+            },
         )
     }
 
@@ -1659,48 +1524,9 @@ impl PyFactorNS {
         reason: String,
         max_task_allocation_bytes: Option<u64>,
         min_monotonicity: Option<f64>,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> PyResult<crate::declarative_warehouse::PyDeclarativeFactorBatchReport> {
+        let _ = max_task_allocation_bytes;
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
-            let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
-        };
-        if has_legacy {
-            drop(lab_ref);
-            if min_monotonicity.is_some() {
-                return Err(PyValueError::new_err(
-                    "min_monotonicity requires declarative FactorWarehouse via lab.configure_factor_warehouse(...)",
-                ));
-            }
-            let bytes = max_task_allocation_bytes.ok_or_else(|| {
-                PyValueError::new_err(
-                    "max_task_allocation_bytes is required for legacy FactorWarehouse revise_policy",
-                )
-            })?;
-            return Ok(self
-                .research(py)
-                .revise_policy(
-                    family_id,
-                    fdr_method,
-                    fdr_alpha,
-                    minimum_effect,
-                    desired_power,
-                    actor,
-                    reason,
-                    bytes,
-                )?
-                .into_pyobject(py)?
-                .into_any()
-                .unbind());
-        }
-        if !has_decl {
-            return Err(PyRuntimeError::new_err(
-                crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
-            ));
-        }
         let lab = checked_lab(&lab_ref.inner)?;
         let cfg = lab
             .declarative_factor_warehouse()
@@ -1725,37 +1551,17 @@ impl PyFactorNS {
             crate::declarative_warehouse::PyDeclarativeFactorBatchReport {
                 inner: report,
                 config: cfg,
-            }
-            .into_pyobject(py)?
-            .into_any()
-            .unbind(),
+            },
         )
     }
 
     /// Fetch the current warehouse record for ``release_id``.
-    fn get(&self, py: Python<'_>, release_id: String) -> PyResult<Py<PyAny>> {
+    fn get(
+        &self,
+        py: Python<'_>,
+        release_id: String,
+    ) -> PyResult<crate::declarative_warehouse::PyDeclarativeFactorRecord> {
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
-            let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
-        };
-        if has_legacy {
-            drop(lab_ref);
-            return Ok(self
-                .research(py)
-                .get(release_id)?
-                .into_pyobject(py)?
-                .into_any()
-                .unbind());
-        }
-        if !has_decl {
-            return Err(PyRuntimeError::new_err(
-                crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
-            ));
-        }
         let lab = checked_lab(&lab_ref.inner)?;
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
@@ -1763,12 +1569,7 @@ impl PyFactorNS {
         let rec = wh
             .get(&release_id)
             .map_err(crate::declarative_warehouse::map_warehouse_err)?;
-        Ok(
-            crate::declarative_warehouse::PyDeclarativeFactorRecord { inner: rec }
-                .into_pyobject(py)?
-                .into_any()
-                .unbind(),
-        )
+        Ok(crate::declarative_warehouse::PyDeclarativeFactorRecord { inner: rec })
     }
 
     /// Fetch paginated decision history for ``release_id``.
@@ -1779,29 +1580,8 @@ impl PyFactorNS {
         release_id: String,
         after_event_id: Option<String>,
         limit: usize,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> PyResult<crate::declarative_warehouse::PyDeclarativeFactorHistory> {
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
-            let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
-        };
-        if has_legacy {
-            drop(lab_ref);
-            return Ok(self
-                .research(py)
-                .history(release_id, after_event_id, limit)?
-                .into_pyobject(py)?
-                .into_any()
-                .unbind());
-        }
-        if !has_decl {
-            return Err(PyRuntimeError::new_err(
-                crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
-            ));
-        }
         let lab = checked_lab(&lab_ref.inner)?;
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
@@ -1809,12 +1589,7 @@ impl PyFactorNS {
         let hist = wh
             .history(&release_id, after_event_id.as_deref(), limit)
             .map_err(crate::declarative_warehouse::map_warehouse_err)?;
-        Ok(
-            crate::declarative_warehouse::PyDeclarativeFactorHistory { inner: hist }
-                .into_pyobject(py)?
-                .into_any()
-                .unbind(),
-        )
+        Ok(crate::declarative_warehouse::PyDeclarativeFactorHistory { inner: hist })
     }
 
     /// Fetch synonym aliases registered under ``release_id``.
@@ -1827,24 +1602,6 @@ impl PyFactorNS {
         limit: usize,
     ) -> PyResult<Vec<PyFactorCandidate>> {
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
-            let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
-        };
-        if has_legacy {
-            drop(lab_ref);
-            return self
-                .research(py)
-                .aliases(release_id, after_candidate_id, limit);
-        }
-        if !has_decl {
-            return Err(PyRuntimeError::new_err(
-                crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
-            ));
-        }
         let lab = checked_lab(&lab_ref.inner)?;
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
@@ -1892,7 +1649,7 @@ impl PyFactorNS {
         role: Option<&str>,
         pillar: Option<String>,
         search: Option<String>,
-    ) -> PyResult<Py<PyAny>> {
+    ) -> PyResult<crate::declarative_warehouse::PyDeclarativeFactorPage> {
         let eff_freshness = match freshness {
             Some(f) => f,
             None => match status {
@@ -1901,34 +1658,10 @@ impl PyFactorNS {
             },
         };
         let lab_ref = self.lab.borrow(py);
-        let (has_legacy, has_decl) = {
+        let has_decl = {
             let lab = checked_lab(&lab_ref.inner)?;
-            (
-                lab.has_legacy_factor_warehouse(),
-                lab.declarative_factor_warehouse().is_some(),
-            )
+            lab.declarative_factor_warehouse().is_some()
         };
-        if has_legacy {
-            drop(lab_ref);
-            if role.is_some() || pillar.is_some() || search.is_some() {
-                return Err(PyValueError::new_err(
-                    "role, pillar, and search filters require declarative FactorWarehouse via lab.configure_factor_warehouse(...)",
-                ));
-            }
-            return Ok(self
-                .research(py)
-                .list(
-                    status,
-                    eff_freshness,
-                    family_id,
-                    tags,
-                    after_release_id,
-                    limit,
-                )?
-                .into_pyobject(py)?
-                .into_any()
-                .unbind());
-        }
         if !has_decl {
             return Err(PyRuntimeError::new_err(
                 crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG,
@@ -1970,10 +1703,7 @@ impl PyFactorNS {
         Ok(crate::declarative_warehouse::PyDeclarativeFactorPage {
             inner: page,
             config: cfg,
-        }
-        .into_pyobject(py)?
-        .into_any()
-        .unbind())
+        })
     }
 
     /// Export a read-only Train-only static Markdown or HTML catalog of admitted factors
@@ -1990,11 +1720,6 @@ impl PyFactorNS {
         let parsed_role = crate::declarative_warehouse::parse_opt_role(role)?;
         let lab_ref = self.lab.borrow(py);
         let lab = checked_lab(&lab_ref.inner)?;
-        if lab.has_legacy_factor_warehouse() {
-            return Err(PyValueError::new_err(
-                "export_catalog requires declarative FactorWarehouse via lab.configure_factor_warehouse(...)",
-            ));
-        }
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
         })?;

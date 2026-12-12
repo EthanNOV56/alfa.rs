@@ -22,8 +22,92 @@ use alfars_persistence::PersistenceError;
 use alfars_persistence::wal::{WalConfig, WalOpenMode, WalSyncPolicy};
 
 use super::AlfarsError;
-use super::backtest_records::{PyExecutionReconcileReport, PyFill};
 use super::conversions::nonnegative_u64_arg;
+
+/// Execution reconciliation summary comparing expected vs. realized fill quantities and slippage.
+#[pyclass(name = "ExecutionReconcileReport", from_py_object)]
+#[derive(Clone)]
+pub struct PyExecutionReconcileReport {
+    pub inner: alfars_audit::recon::ExecutionReconcileReport,
+}
+
+#[pymethods]
+impl PyExecutionReconcileReport {
+    #[getter]
+    fn plan_id(&self) -> String {
+        self.inner.plan_id.clone()
+    }
+    #[getter]
+    fn expected_qty(&self) -> f64 {
+        self.inner.expected_qty
+    }
+    #[getter]
+    fn actual_qty(&self) -> f64 {
+        self.inner.actual_qty
+    }
+    #[getter]
+    fn fill_rate(&self) -> f64 {
+        self.inner.fill_rate
+    }
+    #[getter]
+    fn slippage_bps(&self) -> f64 {
+        self.inner.slippage_bps
+    }
+    #[getter]
+    fn deviation(&self) -> f64 {
+        self.inner.deviation
+    }
+    #[getter]
+    fn format_version(&self) -> String {
+        self.inner.format_version.clone()
+    }
+    #[getter]
+    fn at(&self) -> u64 {
+        self.inner.at
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "ExecutionReconcileReport(plan_id={:?}, fill_rate={:.4}, slippage_bps={:.2}, deviation={:.4})",
+            self.inner.plan_id, self.inner.fill_rate, self.inner.slippage_bps, self.inner.deviation,
+        )
+    }
+}
+
+/// Executed paper/simulation fill entry carrying instrument id, quantity, fill price, and fees.
+#[pyclass(name = "Fill", from_py_object)]
+#[derive(Clone)]
+pub struct PyFill {
+    pub inner: alfars_executor::Fill,
+}
+
+#[pymethods]
+impl PyFill {
+    #[getter]
+    fn instrument(&self) -> u64 {
+        self.inner.instrument.as_u64()
+    }
+    #[getter]
+    fn filled_qty(&self) -> f64 {
+        self.inner.filled_qty
+    }
+    #[getter]
+    fn price(&self) -> f64 {
+        self.inner.price
+    }
+    #[getter]
+    fn fees(&self) -> f64 {
+        self.inner.fees
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "Fill(instrument={}, filled_qty={}, price={}, fees={})",
+            self.inner.instrument.as_u64(),
+            self.inner.filled_qty,
+            self.inner.price,
+            self.inner.fees,
+        )
+    }
+}
 
 fn mapping_get<'py>(
     obj: &Bound<'py, PyAny>,

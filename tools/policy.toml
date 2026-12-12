@@ -65,7 +65,6 @@ time = ["alfars-cli"]
     "alfars-executor",
     "alfars-expr",
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_expr::legacy::factor_warehouse" = [
     "alfars-lab",
@@ -73,28 +72,22 @@ time = ["alfars-cli"]
 ]
 "alfars_expr::legacy::registry" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_expr::legacy::qcut" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_strat::legacy::factor_warehouse" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_book::legacy::neutral_qp" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_portfolio::legacy::t4" = [
     "alfars-executor",
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_executor::legacy::matching" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_executor::legacy::research" = [
     "alfars-lab",
@@ -102,23 +95,19 @@ time = ["alfars-cli"]
 "alfars_executor::legacy::serial_matrix" = [
     "alfars-diag",
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_executor::legacy::account_matrix" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_executor::legacy::portfolio_t4" = [
     "alfars-lab",
 ]
 "alfars_diag::legacy::factor_evidence" = [
     "alfars-lab",
-    "alfars-py",
     "alfars-warehouse",
 ]
 "alfars_diag::legacy::screen" = [
     "alfars-lab",
-    "alfars-py",
 ]
 "alfars_warehouse::legacy::execution_storage" = [
     "alfars-lab",
@@ -128,28 +117,17 @@ time = ["alfars-cli"]
 ]
 "alfars_lab::legacy::task_graph" = [
     "alfars-distributed",
-    "alfars-py",
 ]
 "alfars_lab::legacy::factor_warehouse" = [
     "alfars-distributed",
-    "alfars-py",
 ]
-"alfars_lab::legacy::strat_legacy" = [
-    "alfars-py",
-]
-"alfars_lab::legacy::opt_portfolio_legacy" = [
-    "alfars-py",
-]
-"alfars_lab::legacy::execution_legacy" = [
-    "alfars-py",
-]
+"alfars_lab::legacy::strat_legacy" = []
+"alfars_lab::legacy::opt_portfolio_legacy" = []
+"alfars_lab::legacy::execution_legacy" = []
 "alfars_lab::legacy::local_mine_legacy" = [
     "alfars-distributed",
-    "alfars-py",
 ]
-"alfars_lab::legacy::research_bundle_legacy" = [
-    "alfars-py",
-]
+"alfars_lab::legacy::research_bundle_legacy" = []
 
 # Pre-Stage-3 core-to-legacy internal seams inside `alfars-data` (shrink-only; 0 seams for `legacy::execution`).
 [architecture.legacy_internal_seams]

@@ -1,7 +1,7 @@
 //! Unified `AlfarsLab` (`PyLab`) — single Rust owner holding session state,
 //! direct in-memory panel state, lifecycle guards, orchestration verbs, and
-//! all 8 native `*NS` namespace getters (`universe`, `data`, `factor`, `strat`,
-//! `opt`, `bundle`, `cluster`, `mine`).
+//! all 7 native `*NS` namespace getters (`universe`, `data`, `factor`, `strat`,
+//! `opt`, `cluster`, `ml`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use chrono::NaiveDate;
-use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyDict, PyString, PyType};
 
@@ -17,25 +17,22 @@ use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange, SystemClock, Timestamp};
 use alfars_data::panel::dataspec::UniverseSpec;
-use alfars_lab::legacy::execution_legacy::LegacyLabExecutionExt;
-use alfars_lab::legacy::task_graph::{LegacyLabTaskGraphExt, TaskId, TaskKind, scheduler};
 use alfars_lab::{AlfarsLab, LabError};
 use alfars_persistence::PersistenceStore;
 
-use super::backtest_records::PyPaperSession;
-use super::bundle::PyResearchPackage;
 use super::conversions::{
     OptArg, expand_tilde, lab_err, naive_date_to_temporal, normalize_naive_date,
-    parse_contract_multiplier_arg, positive_u64_arg, positive_usize_arg, report_to_py, ts_from_py,
+    parse_contract_multiplier_arg, positive_u64_arg, positive_usize_arg, ts_from_py,
 };
 use super::data_env::PyDataEnv;
 use super::factor::PyFactor;
+use super::governance::{
+    PyDeploymentRecord, PyGateReport, PyGateRequest, PyIncidentProtocol, PyReleasePlan,
+    PyTelemetryEvent, PyWatchdogReport,
+};
 use super::lab_backtest::{backtest_impl, backtest_many_impl, benchmark_impl};
 use super::lab_quantiles::{backtest_quantiles_impl, backtest_quantiles_many_impl};
-use super::ns::{
-    PyBundleNS, PyClusterNS, PyDataNS, PyFactorNS, PyMineNS, PyMlNS, PyOptNS, PyStratNS,
-    PyUniverseNS,
-};
+use super::ns::{PyClusterNS, PyDataNS, PyFactorNS, PyMlNS, PyOptNS, PyStratNS, PyUniverseNS};
 use super::pipeline::{
     PyPipelineComparison, PyPipelineRun, PyPseudoProdResult, PyTruncationAuditReport,
     audit_parity_for_lab, audit_truncation_for_lab, run_pipeline_for_lab, run_pipelines_for_lab,
@@ -44,10 +41,6 @@ use super::pipeline::{
 use super::reports::{
     PyBacktestComparison, PyBacktestResult, PyEpochView, PyExecutionSpec, PyQuantileReport,
     PyQuantileReportCollection,
-};
-use super::tasks::{
-    PyDeploymentRecord, PyGateReport, PyGateRequest, PyIncidentProtocol, PyPreflightReport,
-    PyReleasePlan, PyResearchBatch, PyRunReport, PyTaskGraph, PyTelemetryEvent, PyWatchdogReport,
 };
 use super::trial_ledger::{
     PyFactorLedgerReport, PyStrategyLedgerReport, PyTrialLedgerConfig, build_factor_trial_record,
@@ -77,7 +70,7 @@ static NEXT_LAB_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Quantitative research workstation orchestrator owning the PIT data
 /// environment, research cutoff epoch, namespaces (`universe`, `data`,
-/// `factor`, `strat`, `opt`, `bundle`, `cluster`, `mine`), pipeline runner,
+/// `factor`, `strat`, `opt`, `cluster`, `ml`), pipeline runner,
 /// and backtest/live-prediction verbs.
 #[pyclass(name = "AlfarsLab")]
 pub struct PyLab {
@@ -107,13 +100,6 @@ pub(crate) fn checked_lab(owner: &Mutex<AlfarsLab>) -> PyResult<MutexGuard<'_, A
         return Err(PyRuntimeError::new_err("Lab is closed"));
     }
     Ok(guard)
-}
-
-pub(crate) fn local_mine_err(error: LabError) -> PyErr {
-    match error {
-        LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-        other => lab_err(other),
-    }
 }
 
 impl PyLab {
@@ -282,26 +268,12 @@ impl PyLab {
         Ok(PyOptNS { lab: py_lab })
     }
 
-    #[getter]
-    fn bundle(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<PyBundleNS> {
-        drop(checked_lab(&slf.inner)?);
-        let py_lab: Py<PyLab> = slf.into_pyobject(py)?.unbind();
-        Ok(PyBundleNS { lab: py_lab })
-    }
-
     /// Single-authority distributed discovery control namespace (`ClusterNS`).
     #[getter]
     fn cluster(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<PyClusterNS> {
         drop(checked_lab(&slf.inner)?);
         let py_lab: Py<PyLab> = slf.into_pyobject(py)?.unbind();
         Ok(PyClusterNS { lab: py_lab })
-    }
-
-    #[getter]
-    fn mine(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<PyMineNS> {
-        drop(checked_lab(&slf.inner)?);
-        let py_lab: Py<PyLab> = slf.into_pyobject(py)?.unbind();
-        Ok(PyMineNS { lab: py_lab })
     }
 
     #[getter]
@@ -942,80 +914,8 @@ impl PyLab {
     }
 
     // -----------------------------------------------------------------------
-    // Orchestration & Governance Verbs
+    // Governance Verbs
     // -----------------------------------------------------------------------
-
-    fn import_package(&self, pkg: PyResearchPackage) -> PyResult<String> {
-        let mut lab = checked_lab(&self.inner)?;
-        lab.import_package(pkg.inner).map_err(lab_err)
-    }
-
-    fn refresh(&self, portfolio_id: String, window: (u64, u64)) -> PyResult<String> {
-        let mut lab = checked_lab(&self.inner)?;
-        let start_days = u32::try_from(window.0)
-            .map_err(|_| PyValueError::new_err("window start day out of u32 range"))?;
-        let end_days = u32::try_from(window.1)
-            .map_err(|_| PyValueError::new_err("window end day out of u32 range"))?;
-        let range = DateRange::new(
-            alfars_core::time::Date::from_days(start_days),
-            alfars_core::time::Date::from_days(end_days),
-        )
-        .ok_or_else(|| PyValueError::new_err("window start > end"))?;
-        Ok(lab
-            .refresh(&portfolio_id, range)
-            .map_err(lab_err)?
-            .as_str()
-            .to_string())
-    }
-
-    fn paper_session(&self, plan_id: String, window: (u64, u64)) -> PyResult<PyPaperSession> {
-        let mut lab = checked_lab(&self.inner)?;
-        let start_days = u32::try_from(window.0)
-            .map_err(|_| PyValueError::new_err("window start day out of u32 range"))?;
-        let end_days = u32::try_from(window.1)
-            .map_err(|_| PyValueError::new_err("window end day out of u32 range"))?;
-        let range = DateRange::new(
-            alfars_core::time::Date::from_days(start_days),
-            alfars_core::time::Date::from_days(end_days),
-        )
-        .ok_or_else(|| PyValueError::new_err("window start > end"))?;
-        Ok(PyPaperSession {
-            inner: Some(lab.paper_session(&plan_id, range).map_err(lab_err)?),
-        })
-    }
-
-    fn submit(&self, graph: PyTaskGraph) -> PyResult<String> {
-        for spec in &graph.inner.tasks {
-            if spec.kind == TaskKind::PortfolioRun {
-                scheduler::portfolio_request_from_task(spec).map_err(lab_err)?;
-            }
-        }
-        let mut lab = checked_lab(&self.inner)?;
-        Ok(lab
-            .submit(&graph.inner)
-            .map_err(lab_err)?
-            .as_str()
-            .to_string())
-    }
-
-    fn cancel(&self, task_id: String) -> PyResult<()> {
-        let mut lab = checked_lab(&self.inner)?;
-        lab.cancel(&TaskId::new(task_id)).map_err(lab_err)
-    }
-
-    fn rerun(&self, task_id: String) -> PyResult<PyRunReport> {
-        let mut lab = checked_lab(&self.inner)?;
-        Ok(PyRunReport {
-            inner: lab.rerun(&TaskId::new(task_id)).map_err(lab_err)?,
-        })
-    }
-
-    fn preflight(&self, batch: PyResearchBatch) -> PyResult<PyPreflightReport> {
-        let lab = checked_lab(&self.inner)?;
-        Ok(PyPreflightReport {
-            inner: lab.preflight(&batch.inner),
-        })
-    }
 
     fn gate(&self, request: PyGateRequest) -> PyResult<PyGateReport> {
         let lab = checked_lab(&self.inner)?;
@@ -1057,22 +957,6 @@ impl PyLab {
     fn incident(&self, protocol: PyIncidentProtocol) -> PyResult<u64> {
         let mut lab = checked_lab(&self.inner)?;
         Ok(lab.incident(&protocol.inner).map_err(lab_err)?.0)
-    }
-
-    fn result<'py>(&self, py: Python<'py>, task_id: String) -> PyResult<Bound<'py, PyAny>> {
-        let lab = checked_lab(&self.inner)?;
-        let report = lab.result(&TaskId::new(task_id)).map_err(lab_err)?;
-        report_to_py(py, report)
-    }
-
-    fn results<'py>(&self, py: Python<'py>, graph_id: String) -> PyResult<Bound<'py, PyDict>> {
-        let lab = checked_lab(&self.inner)?;
-        let reports = lab.results(&TaskId::new(graph_id)).map_err(lab_err)?;
-        let out = PyDict::new(py);
-        for (task_id, report) in reports {
-            out.set_item(task_id.as_str(), report_to_py(py, report)?)?;
-        }
-        Ok(out)
     }
 
     // -----------------------------------------------------------------------

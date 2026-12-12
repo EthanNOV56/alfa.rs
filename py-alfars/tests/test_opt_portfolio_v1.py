@@ -7,7 +7,6 @@ is verified separately against the sibling research repository's cached validati
 
 from __future__ import annotations
 
-import datetime as dt
 from pathlib import Path
 
 import numpy as np
@@ -199,35 +198,8 @@ def test_af020_all_zero_respects_limit_down_lock(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# AF-021: OptimizeConfig date parsing, relaxed validation, daily_styles error
+# AF-021: daily_styles actionable error on field universe
 # ---------------------------------------------------------------------------
-
-
-def test_af021_optimize_config_dates_and_relaxed_validation():
-    fps = []
-    for d_arg in (
-        dt.date(2023, 4, 10),
-        "2023-04-10",
-        20230410,
-        dt.datetime(2023, 4, 10, 0, 0, tzinfo=dt.UTC),
-    ):
-        cfg = al.OptimizeConfig(
-            "a" * 64,
-            d_arg,
-            None,
-            "hs300",
-            "stock_1d",
-            al.ChinaStyleExposureSet([]),
-            al.LedoitWolfDeclaration(60, 20),
-            al.NeutralObjectiveDeclaration(1.0, 1.0, 0.5),
-            al.ClarabelSolverDeclaration(1e-8, 500),
-            al.NeutralConstraintDeclaration(0.05, False, False),
-            256 * 1024 * 1024,
-        )
-        fps.append(cfg.request_fingerprint)
-        spec = cfg.to_spec()
-        assert spec.id.startswith("opt-")
-    assert len(set(fps)) == 1
 
 
 def test_af021_daily_styles_actionable_error_on_field_universe(tmp_path: Path):
@@ -504,16 +476,10 @@ partition_keys = []
 
 
 def test_af024_af025_closed_loop_interop_lot_size_sqrt_impact_and_docstrings(tmp_path: Path):
-    # AF-025: non-empty docstrings on all opt classes
+    # AF-025: non-empty docstrings on all clean core opt & risk classes
     for name in (
-        "OptimizeConfig",
-        "OptRun",
         "BookSpec",
         "OptResult",
-        "NeutralConstraintDeclaration",
-        "NeutralObjectiveDeclaration",
-        "ChinaStyleExposureDimension",
-        "ChinaStyleExposureSet",
         "ExposurePreprocessDeclaration",
         "LedoitWolfDeclaration",
         "ClarabelSolverDeclaration",

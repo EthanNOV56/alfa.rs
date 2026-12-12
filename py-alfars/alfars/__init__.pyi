@@ -55,13 +55,6 @@ class UniverseNS:
     def current(self) -> str | None: ...
 
 class DataNS:
-    def sync(
-        self,
-        dataset: str,
-        *,
-        window: tuple[date | int | str, date | int | str] | None = None,
-        mode: str = "incremental",
-    ) -> str: ...
     def panel(
         self,
         codes: Sequence[str] | None = None,
@@ -293,30 +286,7 @@ class FactorNS:
         cutoff: date | int | str | None = None,
         max_threads: int | None = None,
     ) -> FactorCorrMatrix: ...
-    def catalog(self, *, readiness: str | None = None) -> dict[str, object]: ...
-    def definition(self, id: str) -> dict[str, object]: ...
-    def candidate(self, id: str, *, universe: str, direction: str) -> FactorCandidate: ...
-    def plan_onboarding(
-        self,
-        ids: list[str] | None = None,
-        *,
-        chunk_size: int = 1,
-        max_allocation_bytes: int = 4_294_967_296,
-        evaluation: str = "daily_library",
-        share_exchange_catalog: str | None = None,
-    ) -> dict[str, object]: ...
-    def revise_onboarding_resources(
-        self,
-        plan_id: str,
-        *,
-        chunk_size: int,
-        max_allocation_bytes: int,
-    ) -> dict[str, object]: ...
-    def repair_onboarding_declaration(self, plan_id: str) -> dict[str, object]: ...
-    def repair_onboarding_execution(self, plan_id: str) -> dict[str, object]: ...
-    def onboard(self, plan_id: str) -> dict[str, object]: ...
-    def onboarding_status(self, plan_id: str) -> dict[str, object]: ...
-    def profile(self) -> FactorResearchProfile | FactorWarehouseConfig: ...
+    def profile(self) -> FactorWarehouseConfig: ...
     def reserve(self, candidate: FactorCandidate | Mapping[str, object]) -> FactorReservation: ...
     def test_batch(
         self,
@@ -332,7 +302,7 @@ class FactorNS:
         mask: str | None = None,
         actor: str | None = None,
         family: str | None = None,
-    ) -> FactorBatchReport | DeclarativeFactorBatchReport: ...
+    ) -> DeclarativeFactorBatchReport: ...
     def revise_policy(
         self,
         family_id: str,
@@ -345,14 +315,14 @@ class FactorNS:
         reason: str,
         max_task_allocation_bytes: int | None = None,
         min_monotonicity: float | None = None,
-    ) -> FactorBatchReport | DeclarativeFactorBatchReport: ...
-    def get(self, release_id: str) -> FactorWarehouseRecord | DeclarativeFactorRecord: ...
+    ) -> DeclarativeFactorBatchReport: ...
+    def get(self, release_id: str) -> DeclarativeFactorRecord: ...
     def history(
         self,
         release_id: str,
         after_event_id: str | None = None,
         limit: int = 100,
-    ) -> FactorHistory | DeclarativeFactorHistory: ...
+    ) -> DeclarativeFactorHistory: ...
     def aliases(
         self,
         release_id: str,
@@ -371,7 +341,7 @@ class FactorNS:
         role: Literal["alpha", "context"] | None = None,
         pillar: str | None = None,
         search: str | None = None,
-    ) -> FactorWarehousePage | DeclarativeFactorPage: ...
+    ) -> DeclarativeFactorPage: ...
     def export_catalog(
         self,
         *,
@@ -381,58 +351,8 @@ class FactorNS:
         path: str | PathLike[str] | None = None,
     ) -> str: ...
 
-class BundleNS:
-    def export(
-        self,
-        roots: Sequence[ResearchBundleRoot],
-        destination: str | PathLike[str],
-        *,
-        max_roots: int,
-        max_entries: int,
-        max_edges: int,
-        max_code_hashes: int,
-        max_depth: int,
-        max_name_bytes: int,
-        max_manifest_bytes: int,
-        max_blob_bytes: int,
-        max_archive_bytes: int,
-        max_payload_bytes: int,
-        max_task_allocation_bytes: int,
-    ) -> ResearchBundleManifest: ...
-    def import_file(
-        self,
-        source: str | PathLike[str],
-        *,
-        max_roots: int,
-        max_entries: int,
-        max_edges: int,
-        max_code_hashes: int,
-        max_depth: int,
-        max_name_bytes: int,
-        max_manifest_bytes: int,
-        max_blob_bytes: int,
-        max_archive_bytes: int,
-        max_payload_bytes: int,
-        max_task_allocation_bytes: int,
-    ) -> ResearchBundleImportReceipt: ...
-    def manifest(
-        self,
-        bundle_id: str,
-        *,
-        max_artifact_bytes: int,
-        max_task_allocation_bytes: int,
-    ) -> ResearchBundleManifest: ...
-    def reopen(
-        self,
-        manifest: ResearchBundleManifest,
-        root: ResearchBundleRoot,
-        *,
-        max_artifact_bytes: int,
-        max_task_allocation_bytes: int,
-    ) -> Strat | OptRun | BacktestRunRecord: ...
-
 class ClusterNS:
-    """Single-authority distributed discovery control surface (``lab.cluster`` / ``lab.mine.cluster``)."""
+    """Single-authority distributed discovery control surface (``lab.cluster``)."""
     def profile(self) -> FactorResearchProfile:
         """Return the frozen ``FactorResearchProfile`` bound to the distributed research coordinator."""
     def snapshot(
@@ -460,28 +380,6 @@ class ClusterNS:
         """Close worker discovery for ``wave_id`` and freeze completed candidate records."""
     def admit(self, wave_id: str) -> dict[str, Any]:
         """Admit a closed discovery wave through factor-batch evaluation and warehouse governance."""
-
-class MineNS:
-    """Local and distributed expression-mining workflow namespace (``lab.mine``)."""
-    @property
-    def cluster(self) -> ClusterNS:
-        """Return the distributed mining coordinator control surface (``lab.mine.cluster``)."""
-    def preflight(self, request: MineWorkflowRequest) -> MineWorkflowPreflight:
-        """Compute conservative memory, provider-request, and candidate preflight bounds without mutating state."""
-    def plan(self, request: MineWorkflowRequest) -> MineWorkflowStatus:
-        """Persist a new local mining workflow plan and return its initial durable status."""
-    def discover(
-        self, workflow_id: str, *, env_file: str | PathLike[str] | None = None
-    ) -> MineWorkflowStatus:
-        """Execute GP and optional external-provider discovery requests for a planned workflow."""
-    def freeze_and_evaluate(self, workflow_id: str) -> MineWorkflowStatus:
-        """Freeze discovered candidates and evaluate directed factor batches for publication."""
-    def resume(
-        self, workflow_id: str, *, env_file: str | PathLike[str] | None = None
-    ) -> MineWorkflowStatus:
-        """Resume an incomplete or checkpointed mining workflow idempotently."""
-    def status(self, workflow_id: str) -> MineWorkflowStatus:
-        """Return the latest persisted workflow status without triggering discovery or evaluation."""
 
 class AlfarsLab:
     def close(self) -> None: ...
@@ -562,13 +460,6 @@ class AlfarsLab:
         max_stale_tmp_entries: int,
         max_task_allocation_bytes: int,
     ) -> AlfarsLab: ...
-    def import_package(self, pkg: ResearchPackage) -> str: ...
-    def refresh(self, portfolio_id: str, window: tuple[int, int]) -> str: ...
-    def paper_session(self, plan_id: str, window: tuple[int, int]) -> PaperSession: ...
-    def submit(self, graph: TaskGraph) -> str: ...
-    def cancel(self, task_id: str) -> None: ...
-    def rerun(self, task_id: str) -> RunReport: ...
-    def preflight(self, batch: ResearchBatch) -> PreflightReport: ...
     def gate(self, request: GateRequest) -> GateReport: ...
     def deploy(self, plan: ReleasePlan) -> DeploymentRecord: ...
     def rollback(self, release_id: str) -> DeploymentRecord: ...
@@ -898,56 +789,25 @@ class AlfarsLab:
     @property
     def opt(self) -> OptNS: ...
     @property
-    def bundle(self) -> BundleNS: ...
-    @property
     def cluster(self) -> ClusterNS: ...
-    @property
-    def mine(self) -> MineNS: ...
     @property
     def ml(self) -> MlNS: ...
     @property
     def epoch(self) -> EpochView | None: ...
-    def result(self, task_id: str) -> object: ...
-    def results(self, graph_id: str) -> dict[str, object]: ...
-
-class GateEvidence:
-    """Governance gate evidence bundle required for factor candidate admission."""
-    def __init__(
-        self,
-        definition_doc: str,
-        inspection_report: str,
-        code_id: str,
-        dependency_data: list[int],
-        version: str,
-        author: str,
-    ) -> None: ...
-    @property
-    def definition_doc(self) -> str: ...
-    @property
-    def inspection_report(self) -> str: ...
-    @property
-    def code_id(self) -> str: ...
-    @property
-    def dependency_data(self) -> list[int]: ...
-    @property
-    def version(self) -> str: ...
-    @property
-    def author(self) -> str: ...
 
 class FactorCandidate:
-    """Declarative or governed factor expression candidate with provenance metadata."""
+    """Declarative factor expression candidate with provenance metadata."""
     def __init__(
         self,
         name: str,
         expression: str,
-        evidence: GateEvidence | None = None,
+        *,
         universe: str = "default",
         direction: str = "long",
         tags: list[str] | None = None,
         market: str = "CN",
         supersedes: str | None = None,
         revision_reason: str | None = None,
-        *,
         role: Literal["alpha", "context"] = "alpha",
         pillar: str | None = None,
         hypothesis: str | None = None,
@@ -956,8 +816,6 @@ class FactorCandidate:
     def name(self) -> str: ...
     @property
     def expression(self) -> str: ...
-    @property
-    def evidence(self) -> GateEvidence: ...
     @property
     def universe(self) -> str: ...
     @property
@@ -977,13 +835,6 @@ class FactorCandidate:
     @property
     def hypothesis(self) -> str | None: ...
 
-class FactorReserveConfig:
-    """Task configuration wrapper for reserving a FactorCandidate in the research warehouse."""
-    def __init__(self, candidate: FactorCandidate) -> None: ...
-    @property
-    def candidate(self) -> FactorCandidate: ...
-    def to_spec(self) -> TaskSpec: ...
-
 class FactorReservation:
     """Deterministic identity reservation receipt returned after reserving a FactorCandidate."""
     @property
@@ -996,256 +847,6 @@ class FactorReservation:
     def factor_id(self) -> int: ...
     @property
     def existing_definition_alias(self) -> bool: ...
-
-class FactorBatchTestConfig:
-    """Governed walk-forward factor cohort evaluation and multiple-testing task configuration."""
-    def __init__(
-        self,
-        candidates: list[FactorCandidate],
-        *,
-        family: str,
-        fdr_method: str,
-        fdr_alpha: float,
-        minimum_effect: float,
-        desired_power: float,
-        actor: str,
-        reason: str,
-        window: tuple[str, str],
-        folds: list[tuple[tuple[str, str], tuple[str, str]]],
-        final_holdout: tuple[str, str],
-        bins: int,
-        booksize: float,
-        capacity_booksize: float,
-        participation_cap: float,
-        max_task_allocation_bytes: int,
-    ) -> None: ...
-    @property
-    def candidates(self) -> list[FactorCandidate]: ...
-    @property
-    def family(self) -> str: ...
-    @property
-    def fdr_method(self) -> Literal["bh", "by"]: ...
-    @property
-    def fdr_alpha(self) -> float: ...
-    @property
-    def minimum_effect(self) -> float: ...
-    @property
-    def desired_power(self) -> float: ...
-    @property
-    def actor(self) -> str: ...
-    @property
-    def reason(self) -> str: ...
-    @property
-    def window(self) -> tuple[str, str]: ...
-    @property
-    def folds(self) -> list[tuple[tuple[str, str], tuple[str, str]]]: ...
-    @property
-    def final_holdout(self) -> tuple[str, str]: ...
-    @property
-    def bins(self) -> int: ...
-    @property
-    def booksize(self) -> float: ...
-    @property
-    def capacity_booksize(self) -> float: ...
-    @property
-    def participation_cap(self) -> float: ...
-    @property
-    def max_task_allocation_bytes(self) -> int: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class FactorBatchEntry:
-    """Per-candidate evaluation and multiple-testing admission outcome within a FactorBatchReport."""
-    @property
-    def candidate_id(self) -> str: ...
-    @property
-    def definition_id(self) -> str: ...
-    @property
-    def release_id(self) -> str: ...
-    @property
-    def factor_id(self) -> int: ...
-    @property
-    def value_id(self) -> str: ...
-    @property
-    def performance_id(self) -> str | None: ...
-    @property
-    def attempt_id(self) -> str: ...
-    @property
-    def representative_id(self) -> str: ...
-    @property
-    def disposition(
-        self,
-    ) -> Literal[
-        "registered",
-        "rejected",
-        "kept_valid",
-        "marked_due",
-        "revalidated",
-        "remains_due",
-        "exact_alias",
-    ]: ...
-    @property
-    def lifecycle(
-        self,
-    ) -> Literal["sandbox", "candidate", "registered", "rejected", "invalidated", "retired"]: ...
-    @property
-    def freshness(self) -> Literal["valid", "due", "invalid"]: ...
-    @property
-    def raw_p_value(self) -> float | None: ...
-    @property
-    def effective_p_value(self) -> float: ...
-    @property
-    def adjusted_q_value(self) -> float: ...
-    @property
-    def observed_effect(self) -> float | None: ...
-    @property
-    def minimum_effect(self) -> float: ...
-    @property
-    def meets_minimum_effect(self) -> bool: ...
-    @property
-    def power_status(self) -> Literal["adequate", "inadequate", "not_evaluated"]: ...
-    @property
-    def out_of_sample_verdict(self) -> Literal["fresh", "reused"]: ...
-
-class FactorWarehouseRecord:
-    """Persisted lifecycle and governance decision record for a warehouse factor release."""
-    @property
-    def release_id(self) -> str: ...
-    @property
-    def definition_id(self) -> str: ...
-    @property
-    def display_name(self) -> str: ...
-    @property
-    def alias_count(self) -> int: ...
-    @property
-    def tags(self) -> list[str]: ...
-    @property
-    def factor_id(self) -> int: ...
-    @property
-    def family_id(self) -> str: ...
-    @property
-    def policy_id(self) -> str: ...
-    @property
-    def cohort_id(self) -> str | None: ...
-    @property
-    def attempt_id(self) -> str | None: ...
-    @property
-    def value_id(self) -> str | None: ...
-    @property
-    def performance_id(self) -> str | None: ...
-    @property
-    def warehouse_batch_id(self) -> str: ...
-    @property
-    def decision_event_id(self) -> str: ...
-    @property
-    def decision(
-        self,
-    ) -> Literal[
-        "reserve",
-        "register",
-        "reject",
-        "mark_due",
-        "revalidate",
-        "confirm_valid",
-        "confirm_due",
-        "invalidate",
-        "retire",
-    ]: ...
-    @property
-    def admission_rejections(
-        self,
-    ) -> list[
-        Literal[
-            "multiple_testing_not_selected",
-            "holdout_not_fresh",
-            "minimum_effect_not_met",
-            "power_not_adequate",
-        ]
-    ]: ...
-    @property
-    def lifecycle(
-        self,
-    ) -> Literal["sandbox", "candidate", "registered", "rejected", "invalidated", "retired"]: ...
-    @property
-    def freshness(self) -> Literal["valid", "due", "invalid"]: ...
-    @property
-    def adjusted_q_value(self) -> float | None: ...
-    @property
-    def observed_effect(self) -> float | None: ...
-    @property
-    def power_status(self) -> Literal["adequate", "inadequate", "not_evaluated"] | None: ...
-    @property
-    def out_of_sample_verdict(self) -> Literal["fresh", "reused"] | None: ...
-    @property
-    def actor(self) -> str: ...
-    @property
-    def reason(self) -> str: ...
-    @property
-    def event_sequence(self) -> int: ...
-    @property
-    def at_micros(self) -> int: ...
-    @property
-    def is_current(self) -> bool: ...
-
-class FactorWarehousePage:
-    """Paginated query result of FactorWarehouseRecord entries."""
-    @property
-    def records(self) -> list[FactorWarehouseRecord]: ...
-    @property
-    def next_after_release_id(self) -> str | None: ...
-    def to_polars(self) -> object: ...
-    def summary_table(self, *, as_polars: bool = True) -> object: ...
-
-class FactorHistory:
-    """Chronological governance decision history for a single factor release."""
-    @property
-    def release_id(self) -> str: ...
-    @property
-    def records(self) -> list[FactorWarehouseRecord]: ...
-    @property
-    def current(self) -> FactorWarehouseRecord: ...
-    @property
-    def next_event_id(self) -> str | None: ...
-
-class FactorBatchReport:
-    """Auditable cohort evaluation or policy-revision batch report from the factor warehouse."""
-    @property
-    def family_id(self) -> str: ...
-    @property
-    def policy_id(self) -> str: ...
-    @property
-    def trigger(self) -> Literal["cohort", "policy_revision"]: ...
-    @property
-    def cohort_id(self) -> str | None: ...
-    @property
-    def warehouse_batch_id(self) -> str: ...
-    @property
-    def entries(self) -> list[FactorBatchEntry]: ...
-    @property
-    def accepted(self) -> list[FactorBatchEntry]: ...
-    @property
-    def rejected(self) -> list[FactorBatchEntry]: ...
-    @property
-    def due(self) -> list[FactorBatchEntry]: ...
-    @property
-    def aliases(self) -> list[FactorBatchEntry]: ...
-    @property
-    def lifecycle_updates(self) -> list[FactorWarehouseRecord]: ...
-    @property
-    def max_task_allocation_bytes(self) -> int: ...
-    @property
-    def planned_peak_bytes(self) -> int: ...
-    @property
-    def planned_parallel_representatives(self) -> int: ...
-    @property
-    def cpu_permits(self) -> int: ...
-    @property
-    def multiple_testing_fingerprint(self) -> str: ...
-    @property
-    def similarity_fingerprint(self) -> str | None: ...
-    @property
-    def decision_event_ids(self) -> list[str]: ...
-    @property
-    def source_batch_digest(self) -> str: ...
 
 class FactorResearchProfile:
     """Frozen research-family policy, walk-forward fold, and capacity profile for factor evaluation."""
@@ -1488,242 +1089,6 @@ class ResearchWorkerDrainReceipt:
     @property
     def at(self) -> datetime: ...
 
-class FactorResearch:
-    """Bound research-session handle for factor library onboarding, reservation, and governed batch testing."""
-    def catalog(self, *, readiness: str | None = None) -> dict[str, object]: ...
-    def definition(self, id: str) -> dict[str, object]: ...
-    def candidate(self, id: str, *, universe: str, direction: str) -> FactorCandidate: ...
-    def plan_onboarding(
-        self,
-        ids: list[str] | None = None,
-        *,
-        chunk_size: int = 1,
-        max_allocation_bytes: int = 4_294_967_296,
-        evaluation: str = "daily_library",
-        share_exchange_catalog: str | None = None,
-    ) -> dict[str, object]: ...
-    def onboard(self, plan_id: str) -> dict[str, object]: ...
-    def revise_onboarding_resources(
-        self, plan_id: str, *, chunk_size: int, max_allocation_bytes: int
-    ) -> dict[str, object]: ...
-    def repair_onboarding_declaration(self, plan_id: str) -> dict[str, object]: ...
-    def repair_onboarding_execution(self, plan_id: str) -> dict[str, object]: ...
-    def onboarding_status(self, plan_id: str) -> dict[str, object]: ...
-    def profile(self) -> FactorResearchProfile: ...
-    def reserve(self, candidate: FactorCandidate) -> FactorReservation: ...
-    def test_batch(
-        self,
-        candidates: list[FactorCandidate],
-        *,
-        fdr_alpha: float | None = None,
-        reason: str | None = None,
-    ) -> FactorBatchReport: ...
-    def revise_policy(
-        self,
-        family_id: str,
-        *,
-        fdr_method: str,
-        fdr_alpha: float,
-        minimum_effect: float,
-        desired_power: float,
-        actor: str,
-        reason: str,
-        max_task_allocation_bytes: int,
-    ) -> FactorBatchReport: ...
-    def get(self, release_id: str) -> FactorWarehouseRecord: ...
-    def history(
-        self, release_id: str, after_event_id: str | None = None, limit: int = 100
-    ) -> FactorHistory: ...
-    def aliases(
-        self, release_id: str, after_candidate_id: str | None = None, limit: int = 100
-    ) -> list[FactorCandidate]: ...
-    def list(
-        self,
-        status: str = "registered",
-        freshness: str = "valid",
-        family_id: str | None = None,
-        tags: list[str] | None = None,
-        after_release_id: str | None = None,
-        limit: int = 100,
-    ) -> FactorWarehousePage: ...
-
-class DiagConfig:
-    """Config-first strict factor test. Diag consumes the immutable CPU T2
-    artifact and never reruns execution; an optional T1 prefilter is
-    non-controlling."""
-    def __init__(
-        self,
-        factor_run: FactorRunConfig,
-        backtest: FactorBacktestConfig,
-        prefilter: FactorScreenConfig | None = None,
-        inference_lag: int = 1,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-    @property
-    def inference_lag(self) -> int: ...
-
-class FactorTestReport:
-    """Strict factor evidence and diagnostic test report emitted by a ``DiagRun`` task."""
-    @property
-    def format_version(self) -> int | None: ...
-    @property
-    def semantics(self) -> str | None: ...
-    @property
-    def completion(self) -> str | None: ...
-    @property
-    def incomplete_reasons(self) -> list[str]: ...
-    @property
-    def factor_id(self) -> str: ...
-    @property
-    def ic(self) -> float | None: ...
-    @property
-    def icir(self) -> float | None: ...
-    @property
-    def ic_series(self) -> list[tuple[str, float]]:
-        """Per-day cross-sectional Rank IC series as ``(YYYY-MM-DD, ic)`` pairs
-        (that-day members only, average-tie ranks, pairwise complete)."""
-    @property
-    def cumulative_rank_ic_series(self) -> list[tuple[str, float]]:
-        """Measured-only chronological cumulative Rank IC series as ``(YYYY-MM-DD, cum_ic)`` pairs."""
-    @property
-    def ic_positive_ratio(self) -> float | None:
-        """Share of ``IC > 0`` days (``None`` when the series has fewer than 2 measured days)."""
-    @property
-    def decay(self) -> str | None: ...
-    @property
-    def sample_size(self) -> int: ...
-    @property
-    def factor_key(self) -> str | None: ...
-    @property
-    def factor_instance(self) -> str | None: ...
-    @property
-    def expression(self) -> str | None: ...
-    @property
-    def direction(self) -> str | None: ...
-    @property
-    def market(self) -> str | None: ...
-    @property
-    def universe(self) -> str | None: ...
-    @property
-    def window(self) -> tuple[str, str] | None: ...
-    @property
-    def cutoff_fingerprint(self) -> str | None: ...
-    @property
-    def generation(self) -> int | None: ...
-    @property
-    def code_git_hash(self) -> str | None: ...
-    @property
-    def factor_input_version(self) -> dict[str, object] | None: ...
-    @property
-    def label_input_version(self) -> dict[str, object] | None: ...
-    @property
-    def backtest_fingerprint(self) -> str | None: ...
-    @property
-    def long_short_weight_fingerprint(self) -> str | None: ...
-    @property
-    def label_caliber(self) -> str | None: ...
-    @property
-    def coverage(self) -> dict[str, object] | None: ...
-    @property
-    def rank_ic(self) -> dict[str, object] | None: ...
-    @property
-    def inference(self) -> dict[str, object] | None: ...
-    @property
-    def ic_time_trend(self) -> dict[str, object] | None: ...
-    @property
-    def layers(self) -> dict[str, object] | None: ...
-    @property
-    def chronology(self) -> dict[str, object] | None: ...
-    @property
-    def sensitivity(self) -> dict[str, object] | None: ...
-    @property
-    def economic_summary(self) -> dict[str, object] | None: ...
-    @property
-    def prefilter_fingerprint(self) -> str | None: ...
-    @property
-    def cross_run_oos_reuse(self) -> dict[str, object] | None: ...
-    @property
-    def multiple_testing(self) -> dict[str, object] | None: ...
-    @property
-    def admission(self) -> dict[str, object] | None: ...
-    @property
-    def checks(self) -> list[dict[str, object]] | None: ...
-    @property
-    def deterministic_fingerprint(self) -> str | None: ...
-    @property
-    def screen(self) -> object | None:
-        """The T1 screen consumption section as a non-roster nested getter projection
-        (never in ``__all__`` / the stub class roster; ``None`` when ``screen=None``):
-        ``.layers`` -> ``list[LayerReport]``, ``.long_short`` -> ``LongShortReport``,
-        ``.long_only`` / ``.short_only`` -> projection views (``caliber == "CompoundProjection"``),
-        ``.benchmark`` -> equal-weight daily returns, ``.excess`` -> excess views,
-        ``.monotonicity`` -> ``float``, ``.freeze_events`` -> suspension-freeze tuples."""
-
-class TaskGraph:
-    """Directed acyclic workflow task graph submitted to ``AlfarsLab`` for scheduled execution."""
-    def __init__(
-        self, tasks: list[TaskSpec], edges: list[tuple[str, str]], version: str
-    ) -> None: ...
-    @property
-    def tasks(self) -> list[TaskSpec]: ...
-    @property
-    def edges(self) -> list[tuple[str, str]]: ...
-    @property
-    def version(self) -> str: ...
-
-class TaskSpec:
-    """Immutable task specification node inside a ``TaskGraph`` or ``ResearchBatch``."""
-    def __init__(
-        self,
-        id: str,
-        kind: str,
-        inputs: list[str],
-        outputs: list[str],
-        retry: RetryPolicy,
-        depends_on: list[str],
-    ) -> None: ...
-    @property
-    def id(self) -> str: ...
-    @property
-    def kind(self) -> str: ...
-    @property
-    def inputs(self) -> list[str]: ...
-    @property
-    def outputs(self) -> list[str]: ...
-    @property
-    def depends_on(self) -> list[str]: ...
-
-class RetryPolicy:
-    """Error-classification retry policy attached to a ``TaskSpec``."""
-    def __init__(self, error_class: str, max_attempts: int, backoff_micros: int) -> None: ...
-    @property
-    def error_class(self) -> str: ...
-    @property
-    def max_attempts(self) -> int: ...
-    @property
-    def backoff_micros(self) -> int: ...
-
-class ResearchBatch:
-    """Batch submission envelope grouping research ``TaskSpec`` items with scheduling policies."""
-    def __init__(
-        self,
-        batch_id: str,
-        tasks: list[TaskSpec],
-        priority: int = 0,
-        cancel_policy: str = "CancelQueued",
-        preemption: str = "NoPreempt",
-    ) -> None: ...
-    @property
-    def batch_id(self) -> str: ...
-    @property
-    def tasks(self) -> list[TaskSpec]: ...
-    @property
-    def priority(self) -> int: ...
-    @property
-    def cancel_policy(self) -> str: ...
-    @property
-    def preemption(self) -> str: ...
-
 class GateRequest:
     """Operational governance gate evaluation request specifying a gate kind and input keys."""
     def __init__(self, kind: str, inputs: list[str]) -> None: ...
@@ -1751,28 +1116,6 @@ class PreflightCheck:
     def status(self) -> str: ...
     @property
     def detail(self) -> str: ...
-
-class PreflightReport:
-    """Aggregate preflight readiness report emitted by ``AlfarsLab.preflight``."""
-    @property
-    def ok(self) -> bool: ...
-    @property
-    def checks(self) -> list[PreflightCheck]: ...
-    @property
-    def at(self) -> int: ...
-
-class RunReport:
-    """Execution status and emitted artifact handles for a submitted or rerun task."""
-    @property
-    def task_id(self) -> str: ...
-    @property
-    def state(self) -> str: ...
-    @property
-    def started_at(self) -> int: ...
-    @property
-    def finished_at(self) -> int | None: ...
-    @property
-    def artifacts(self) -> list[str]: ...
 
 class ReleasePlan:
     """Version-bound deployment plan binding release/config versions, window, steps, and rollback."""
@@ -1865,112 +1208,7 @@ class IncidentProtocol:
     @property
     def audit_id(self) -> int: ...
 
-class SynthesizeConfig:
-    def __init__(
-        self,
-        release_ids: list[str],
-        method: Literal["equal_weight", "ic_weighted", "inverse_volatility", "lgbm"],
-        fit_window: tuple[str, str],
-        inference_window: tuple[str, str],
-        mapping: dict[str, object],
-        *,
-        method_params: dict[str, object],
-        benchmark_params: dict[str, object],
-        max_task_allocation_bytes: int,
-    ) -> None: ...
-    @property
-    def release_ids(self) -> list[str]: ...
-    @property
-    def method(self) -> str: ...
-    @property
-    def fit_window(self) -> tuple[str, str]: ...
-    @property
-    def inference_window(self) -> tuple[str, str]: ...
-
-class StratPreparation:
-    @property
-    def preparation_id(self) -> str: ...
-    @property
-    def reference_batch(self) -> str | None: ...
-
-class StratBenchmarkComparison:
-    """Cryptographically fingerprinted strategy benchmark Rank IC comparison report."""
-    @property
-    def fingerprint(self) -> str: ...
-    @property
-    def subject_mean_rank_ic(self) -> float | None: ...
-    @property
-    def benchmark_mean_rank_ic(self) -> dict[str, float | None]: ...
-    @property
-    def measured_dates(self) -> dict[str, int]: ...
-
 class StratNS:
-    def research_factor_benchmarks(
-        self,
-        plan_id: str,
-        definition_ids: list[str],
-        *,
-        fit_window: tuple[date | int | str, date | int | str],
-        inference_window: tuple[date | int | str, date | int | str],
-        cadence_days: int = 25,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratFactorBenchmarks: ...
-    def backtest_factor_benchmark(
-        self,
-        benchmark: StratFactorBenchmark,
-        *,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratResearchBacktest: ...
-    def plan_catalog(
-        self,
-        universe: str,
-        *,
-        selection_window: tuple[date | int | str, date | int | str],
-        ids: list[str] | None = None,
-        max_task_allocation_bytes: int | None = None,
-        share_exchange_catalog: str | None = None,
-    ) -> dict: ...
-    def select_lgbm_catalog(
-        self,
-        plan_id: str,
-        *,
-        max_abs_spearman: float = 0.70,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratCatalogSelection: ...
-    def research_lgbm_catalog(
-        self,
-        selection: StratCatalogSelection,
-        *,
-        fit_window: tuple[date | int | str, date | int | str],
-        inference_window: tuple[date | int | str, date | int | str],
-        cadence_days: int = 25,
-        n_estimators: int = 64,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratLgbmResearch: ...
-    def backtest_lgbm(
-        self,
-        research: StratLgbmResearch,
-        *,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratResearchBacktest: ...
-    def research_lgbm_library(
-        self,
-        selection: StratLibrarySelection,
-        *,
-        fit_window: tuple[date | int | str, date | int | str],
-        inference_window: tuple[date | int | str, date | int | str],
-        cadence_days: int = 25,
-        n_estimators: int = 64,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratLgbmResearch: ...
-    def select_lgbm_factors(
-        self,
-        plan_id: str,
-        *,
-        target_count: int = 300,
-        max_abs_spearman: float = 0.70,
-        max_task_allocation_bytes: int | None = None,
-    ) -> StratLibrarySelection: ...
     def research_lgbm(
         self,
         factors: (
@@ -2134,16 +1372,12 @@ class StratNS:
         missing_policy: Literal["renormalize", "zero", "drop"] = "renormalize",
         max_task_allocation_bytes: int | None = None,
     ) -> StratPreview: ...
-    def synthesize(self, config: SynthesizeConfig) -> Strat: ...
-    def get(self, fingerprint: str) -> Strat: ...
-    def comparison(self, fingerprint: str) -> StratBenchmarkComparison: ...
 
 class OptNS:
     def backtest(
         self,
         research: (
             StratLgbmResearch
-            | StratFactorBenchmark
             | StratLinearResearch
             | OnlineExpertResult
             | StratPreview
@@ -2178,7 +1412,7 @@ class OptNS:
         cache_dir: str | PathLike[str] | None = None,
         lot_rounding: Literal["floor", "nearest", "greedy_topup"] | None = ...,
         extra_lag_sessions: int = ...,
-    ) -> StratResearchBacktest | BacktestResult: ...
+    ) -> BacktestResult: ...
     def daily_styles(
         self,
         universe: str,
@@ -2218,8 +1452,7 @@ class OptNS:
     def optimize(
         self,
         target: (
-            OptimizeConfig
-            | Factor
+            Factor
             | StratPreview
             | StratLinearResearch
             | StratLgbmResearch
@@ -2279,9 +1512,7 @@ class OptNS:
         cutoff: date | int | str | None = None,
         max_threads: int | None = None,
         max_task_allocation_bytes: int | None = None,
-    ) -> OptResult | OptRun: ...
-    def get(self, run_id: str) -> OptRun: ...
-    def comparison(self, fingerprint: str) -> OptComparison: ...
+    ) -> OptResult: ...
 
 class PureStylePortfolioReport:
     @property
@@ -2386,68 +1617,6 @@ class DailyStyleReport:
     def fingerprint(self) -> str: ...
     @property
     def estimated_allocation_bytes(self) -> int: ...
-
-class StratCatalogSelection:
-    @property
-    def summary(self) -> dict[str, object]: ...
-
-class StratLibrarySelection:
-    @property
-    def summary(self) -> dict[str, object]: ...
-
-class StratFactorBenchmarks:
-    @property
-    def equal_weight(self) -> StratFactorBenchmark: ...
-    @property
-    def ic_weighted(self) -> StratFactorBenchmark: ...
-
-class StratFactorBenchmark:
-    @property
-    def fitted_dates(self) -> list[int]: ...
-    @property
-    def fitted_values(self) -> NDArray[np.float64]: ...
-    @property
-    def fitted_missing(self) -> list[list[str | None]]: ...
-    @property
-    def fitted_summary(self) -> dict[str, object]: ...
-    @property
-    def dates(self) -> list[int]: ...
-    @property
-    def instruments(self) -> list[int]: ...
-    @property
-    def values(self) -> NDArray[np.float64]: ...
-    @property
-    def missing(self) -> list[list[str | None]]: ...
-    @property
-    def label(self) -> dict[str, object]: ...
-    @property
-    def summary(self) -> dict[str, object]: ...
-    @property
-    def estimated_allocation_bytes(self) -> int: ...
-
-class StratResearchBacktest:
-    @property
-    def dates(self) -> list[int]: ...
-    @property
-    def summary(self) -> dict: ...
-    @property
-    def net_pnl(self) -> list[float]: ...
-    @property
-    def gross_pnl(self) -> list[float]: ...
-    @property
-    def commission(self) -> list[float]: ...
-    @property
-    def slippage(self) -> list[float]: ...
-    @property
-    def turnover(self) -> list[float]: ...
-    @property
-    def nav(self) -> list[float]: ...
-    @property
-    def gross_nav(self) -> list[float]: ...
-    @property
-    def benchmark_nav(self) -> list[float]: ...
-    @property
-    def excess(self) -> list[float]: ...
 
 class StratLgbmResearch:
     @property
@@ -2578,34 +1747,6 @@ class StratPreview:
         self, *, symbols: list[str] | None = None, align: Literal["lagged", "raw"] = "lagged"
     ) -> object: ...
 
-class Strat:
-    @property
-    def fingerprint(self) -> str: ...
-    @property
-    def release_ids(self) -> list[str]: ...
-    @property
-    def method(self) -> str: ...
-    @property
-    def fit_window(self) -> tuple[str, str]: ...
-    @property
-    def inference_window(self) -> tuple[str, str]: ...
-    @property
-    def dates(self) -> list[int]: ...
-    @property
-    def instruments(self) -> list[int]: ...
-    @property
-    def signal_values(self) -> list[float | None]: ...
-    @property
-    def signal_missing(self) -> list[str | None]: ...
-    @property
-    def parameter_version_id(self) -> str | None: ...
-    @property
-    def model_version_ids(self) -> list[str]: ...
-    @property
-    def model_artifact_fingerprint(self) -> str | None: ...
-    @property
-    def benchmark_comparison_fingerprint(self) -> str: ...
-
 class ExposurePreprocessDeclaration:
     def __init__(
         self,
@@ -2617,25 +1758,6 @@ class ExposurePreprocessDeclaration:
     @property
     def standardize(self) -> bool: ...
 
-class ChinaStyleExposureDimension:
-    def __init__(
-        self,
-        name: str,
-        release_id: str,
-        preprocess: ExposurePreprocessDeclaration,
-    ) -> None: ...
-    @property
-    def name(self) -> str: ...
-    @property
-    def release_id(self) -> str: ...
-    @property
-    def preprocess(self) -> ExposurePreprocessDeclaration: ...
-
-class ChinaStyleExposureSet:
-    def __init__(self, dimensions: list[ChinaStyleExposureDimension]) -> None: ...
-    @property
-    def dimensions(self) -> list[ChinaStyleExposureDimension]: ...
-
 class LedoitWolfDeclaration:
     def __init__(self, lookback_sessions: int, minimum_observations: int) -> None: ...
     @property
@@ -2643,86 +1765,12 @@ class LedoitWolfDeclaration:
     @property
     def minimum_observations(self) -> int: ...
 
-class NeutralObjectiveDeclaration:
-    def __init__(
-        self, risk_aversion: float, turnover_l2: float, regularization_l2: float
-    ) -> None: ...
-    @property
-    def risk_aversion(self) -> float: ...
-    @property
-    def turnover_l2(self) -> float: ...
-    @property
-    def regularization_l2(self) -> float: ...
-
 class ClarabelSolverDeclaration:
     def __init__(self, tolerance: float, max_iterations: int) -> None: ...
     @property
     def tolerance(self) -> float: ...
     @property
     def max_iterations(self) -> int: ...
-
-class NeutralConstraintDeclaration:
-    def __init__(
-        self,
-        max_position: float | None = None,
-        industry_neutral: bool = True,
-        style_neutral: bool = True,
-    ) -> None: ...
-    @property
-    def max_position(self) -> float | None: ...
-    @property
-    def industry_neutral(self) -> bool: ...
-    @property
-    def style_neutral(self) -> bool: ...
-
-class OptimizeConfig:
-    def __init__(
-        self,
-        strat_fingerprint: str,
-        rebalance_at: date | datetime | int | str,
-        previous_run_id: str | None,
-        universe_name: str,
-        return_dataset_name: str,
-        style_set: ChinaStyleExposureSet,
-        covariance: LedoitWolfDeclaration,
-        objective: NeutralObjectiveDeclaration,
-        solver: ClarabelSolverDeclaration,
-        constraints: NeutralConstraintDeclaration,
-        max_task_allocation_bytes: int,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-    @property
-    def request_fingerprint(self) -> str: ...
-
-class OptComparison:
-    @property
-    def fingerprint(self) -> str: ...
-    @property
-    def status(self) -> str: ...
-    @property
-    def weight_sum_residual(self) -> float: ...
-    @property
-    def max_industry_residual(self) -> float: ...
-    @property
-    def max_style_residual(self) -> float: ...
-    @property
-    def max_bound_residual(self) -> float: ...
-    @property
-    def tolerance(self) -> float: ...
-
-class OptRun:
-    @property
-    def id(self) -> str: ...
-    @property
-    def request_fingerprint(self) -> str: ...
-    @property
-    def weights_artifact(self) -> str: ...
-    @property
-    def weights(self) -> list[float]: ...
-    @property
-    def comparison(self) -> OptComparison: ...
-    @property
-    def book(self) -> Book: ...
 
 class BookSpec:
     """Portfolio optimization specification.
@@ -2916,241 +1964,6 @@ class OptResult:
         shift: bool | None = None,
     ) -> NDArray[np.float64]: ...
 
-class Book:
-    @property
-    def fingerprint(self) -> str: ...
-    @property
-    def weights_artifact(self) -> str: ...
-    @property
-    def assets(self) -> list[int]: ...
-    @property
-    def opt_run_id(self) -> str: ...
-
-class PortfolioSleeve:
-    """Owner-backed multi-book sleeve binding for T4 portfolio runs."""
-
-    def __init__(self, name: str, books: Sequence[Book]) -> None: ...
-
-class PortfolioReconstructionSegment:
-    """Date-window order-book reconstruction mode segment for T4 tick replay."""
-
-    def __init__(
-        self,
-        window: tuple[date | datetime | int | str, date | datetime | int | str],
-        mode: Literal["depth_snapshot_10", "incremental_l2"],
-    ) -> None: ...
-
-class PortfolioMatchingConfig:
-    """Tick-LOB matching, participation, auction, and continuous-session configuration for T4 runs."""
-
-    def __init__(
-        self,
-        *,
-        participation_ratio: float,
-        deadline_policy: Literal["carry", "cancel", "expire"],
-        auction_phases: Sequence[Literal["open", "close"]],
-        continuous_sessions: Sequence[tuple[int, int]],
-    ) -> None: ...
-
-class PortfolioConfig:
-    """Owner-backed multi-sleeve T4 portfolio execution request configuration."""
-
-    def __init__(
-        self,
-        sleeves: Sequence[PortfolioSleeve],
-        *,
-        allocation: Literal["equal"] | Sequence[float],
-        window: tuple[date | datetime | int | str, date | datetime | int | str],
-        research_cutoff: date | datetime | int | str,
-        market_dataset: str,
-        tick_dataset: str,
-        rule_catalog: str,
-        reconstruction_segments: Sequence[PortfolioReconstructionSegment],
-        matching: PortfolioMatchingConfig,
-        execution_benchmark: Literal["canonical_daily_vwap", "open", "close", "vwap", "twap"],
-        sizing_policy: Literal["fixed_at_decision", "continuous_sizing"],
-        sizing_source: Literal["previous_session_close_v1", "historical_replay_benchmark_v1"],
-        benchmark_window: tuple[int, int] | None,
-        initial_cash: float,
-        commission_rate: float,
-        minimum_commission: float,
-        fixed_fee_per_order: float,
-        sell_stamp_rate: float,
-        max_sleeves: int,
-        max_input_books: int,
-        max_rebalance_dates: int,
-        max_assets: int,
-        max_target_cells: int,
-        max_reconstruction_segments: int,
-        max_market_events: int,
-        max_event_chunks: int,
-        max_events_per_chunk: int,
-        max_book_levels: int,
-        max_reconciliation_snapshots: int,
-        max_mark_sessions: int,
-        max_mark_cells: int,
-        max_release_schedule_cells: int,
-        max_orders: int,
-        max_fills: int,
-        max_dependency_edges: int,
-        max_artifact_bytes: int,
-        max_task_allocation_bytes: int,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class PortfolioOrder:
-    """Immutable child/parent order audit record emitted by a T4 portfolio run."""
-
-    @property
-    def id(self) -> str: ...
-    @property
-    def target_id(self) -> str: ...
-    @property
-    def date_binding_fingerprint(self) -> str: ...
-    @property
-    def parent_ordinal(self) -> int: ...
-    @property
-    def child_ordinal(self) -> int: ...
-    @property
-    def instrument(self) -> int: ...
-    @property
-    def side(self) -> Literal["buy", "sell"]: ...
-    @property
-    def disposition(
-        self,
-    ) -> Literal[
-        "pending",
-        "filled",
-        "partially_filled",
-        "canceled",
-        "expired",
-        "replaced",
-        "rejected",
-    ]: ...
-    @property
-    def requested_quantity(self) -> int: ...
-    @property
-    def released_quantity(self) -> int: ...
-    @property
-    def filled_quantity(self) -> int: ...
-    @property
-    def terminal_residual(self) -> int: ...
-    @property
-    def submitted_at(self) -> datetime: ...
-    @property
-    def deadline_at(self) -> datetime: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-
-class PortfolioFill:
-    """Immutable fill audit record emitted by a T4 portfolio run."""
-
-    @property
-    def id(self) -> str: ...
-    @property
-    def order_id(self) -> str: ...
-    @property
-    def event_fingerprint(self) -> str: ...
-    @property
-    def instrument(self) -> int: ...
-    @property
-    def side(self) -> Literal["buy", "sell"]: ...
-    @property
-    def quantity(self) -> int: ...
-    @property
-    def price_ticks(self) -> int: ...
-    @property
-    def fee_cny(self) -> float: ...
-    @property
-    def at(self) -> datetime: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-
-class PortfolioDailySnapshot:
-    """Immutable end-of-day account and position snapshot emitted by a T4 portfolio run."""
-
-    @property
-    def date(self) -> datetime: ...
-    @property
-    def cash_cny(self) -> float: ...
-    @property
-    def nav_cny(self) -> float: ...
-    @property
-    def positions(self) -> list[tuple[int, int]]: ...
-    @property
-    def available_positions(self) -> list[tuple[int, int]]: ...
-    @property
-    def pending_order_ids(self) -> list[str]: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-
-class Portfolio:
-    """Immutable completed T4 portfolio execution result with orders, fills, and daily snapshots."""
-
-    @property
-    def id(self) -> str: ...
-    @property
-    def target_id(self) -> str: ...
-    @property
-    def execution_id(self) -> str: ...
-    @property
-    def dates(self) -> list[datetime]: ...
-    @property
-    def assets(self) -> list[int]: ...
-    @property
-    def target_weights(self) -> list[float]: ...
-    @property
-    def orders(self) -> list[PortfolioOrder]: ...
-    @property
-    def fills(self) -> list[PortfolioFill]: ...
-    @property
-    def daily(self) -> list[PortfolioDailySnapshot]: ...
-    @property
-    def nav(self) -> list[float]: ...
-    @property
-    def report(self) -> BacktestReport: ...
-    @property
-    def resource_plan(self) -> dict[str, int]: ...
-
-class BacktestRunRecord:
-    """Completed backtest execution record exposing NAV, returns, fills, daily snapshots, and residuals."""
-    @property
-    def book_fingerprint(self) -> str: ...
-    @property
-    def nav(self) -> list[tuple[int, float]]: ...
-    @property
-    def returns(self) -> list[float]: ...
-    @property
-    def fills_count(self) -> int: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-    @property
-    def id(self) -> str: ...
-    @property
-    def request_fingerprint(self) -> str: ...
-    @property
-    def opt_run_ids(self) -> list[str]: ...
-    @property
-    def book_fingerprints(self) -> list[str]: ...
-    @property
-    def market_fingerprint(self) -> str: ...
-    @property
-    def rule_fingerprint(self) -> str: ...
-    @property
-    def fills(self) -> list[BacktestFill]: ...
-    @property
-    def daily(self) -> list[BacktestDailySnapshot]: ...
-    @property
-    def residuals(self) -> list[BacktestResidual]: ...
-    @property
-    def report(self) -> BacktestReport: ...
-    @property
-    def resource_plan(self) -> Mapping[str, object]: ...
-    @property
-    def semantic_commitment(self) -> str: ...
-    @property
-    def producer_code_hash(self) -> str: ...
-
 PositionEntry: TypeAlias = tuple[int, float]
 ValuationMarkEntry: TypeAlias = tuple[int, float, float, date, str, str]
 ResidualDisposition: TypeAlias = tuple[
@@ -3159,73 +1972,6 @@ ResidualDisposition: TypeAlias = tuple[
     str | None,
     float | None,
 ]
-
-class BacktestFill:
-    """Single executed fill record from a T3 account backtest run."""
-    @property
-    def date(self) -> date: ...
-    @property
-    def instrument(self) -> int: ...
-    @property
-    def requested_quantity(self) -> float: ...
-    @property
-    def filled_quantity(self) -> float: ...
-    @property
-    def benchmark_price(self) -> float: ...
-    @property
-    def fill_price(self) -> float: ...
-    @property
-    def participation(self) -> float: ...
-    @property
-    def commission(self) -> float: ...
-    @property
-    def stamp_tax(self) -> float: ...
-    @property
-    def fixed_fee(self) -> float: ...
-    @property
-    def impact_cost(self) -> float: ...
-    @property
-    def total_cost(self) -> float: ...
-    @property
-    def split_residual_quantity(self) -> float: ...
-
-class BacktestDailySnapshot:
-    """Daily end-of-day account cash, NAV, positions, and valuation-mark snapshot from a T3 backtest."""
-    @property
-    def date(self) -> date: ...
-    @property
-    def cash(self) -> float: ...
-    @property
-    def position_market_value(self) -> float: ...
-    @property
-    def nav(self) -> float: ...
-    @property
-    def daily_return(self) -> float: ...
-    @property
-    def positions(self) -> list[PositionEntry]: ...
-    @property
-    def available_positions(self) -> list[PositionEntry]: ...
-    @property
-    def valuation_marks(self) -> list[ValuationMarkEntry]: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-
-class BacktestResidual:
-    """Unfilled order residual event and disposition recorded during a T3 account backtest."""
-    @property
-    def date(self) -> date: ...
-    @property
-    def instrument(self) -> int: ...
-    @property
-    def requested_quantity(self) -> float: ...
-    @property
-    def filled_quantity(self) -> float: ...
-    @property
-    def residual_quantity(self) -> float: ...
-    @property
-    def reason(self) -> str: ...
-    @property
-    def disposition(self) -> ResidualDisposition: ...
 
 class DataSource:
     def __init__(
@@ -3275,114 +2021,6 @@ class DataEnv:
     @property
     def routes(self) -> dict[str, str]: ...
 
-class ExecConfig:
-    """Bar-execution runtime configuration (`capital` and `bar_form`)."""
-    def __init__(
-        self,
-        capital: float,
-        bar_form: Literal["matrix_screen", "faithful"],
-    ) -> None: ...
-    @property
-    def capital(self) -> float: ...
-    @property
-    def bar_form(self) -> Literal["matrix_screen", "faithful"]: ...
-    def to_json(self) -> str: ...
-
-class MineProviderSelection:
-    """Selector binding a TOML provider configuration file path to a named v2 provider profile."""
-    def __init__(self, config_path: str | PathLike[str], profile_name: str) -> None: ...
-    @property
-    def config_path(self) -> str: ...
-    @property
-    def profile_name(self) -> str: ...
-
-class MineWorkflowDiscoveryRequest:
-    """Single mining discovery request bundled with an optional named external LLM provider selector."""
-    def __init__(
-        self, request: MineConfig, provider: MineProviderSelection | None = None
-    ) -> None: ...
-    @property
-    def request(self) -> MineConfig: ...
-    @property
-    def provider(self) -> MineProviderSelection | None: ...
-
-class MineWorkflowRequest:
-    """Validated end-to-end local factor mining workflow request specification."""
-    def __init__(
-        self,
-        profile: FactorResearchProfile,
-        discovery_requests: Sequence[MineWorkflowDiscoveryRequest],
-        *,
-        seed: int,
-        max_cache_bytes: int,
-        max_task_allocation_bytes: int,
-        max_directed_candidates: int,
-    ) -> None: ...
-    @classmethod
-    def from_file(cls, path: str | PathLike[str]) -> MineWorkflowRequest: ...
-    @property
-    def profile(self) -> FactorResearchProfile: ...
-    @property
-    def discovery_requests(self) -> list[MineWorkflowDiscoveryRequest]: ...
-    @property
-    def seed(self) -> int: ...
-    @property
-    def max_cache_bytes(self) -> int: ...
-    @property
-    def max_task_allocation_bytes(self) -> int: ...
-    @property
-    def max_directed_candidates(self) -> int: ...
-    def to_dict(self) -> dict[str, Any]: ...
-
-class MineWorkflowStatus:
-    """Durable stage and progress snapshot for a local factor mining workflow."""
-    @property
-    def workflow_id(self) -> str: ...
-    @property
-    def stage(
-        self,
-    ) -> Literal[
-        "Planned",
-        "Discovering",
-        "Discovered",
-        "Frozen",
-        "Evaluating",
-        "Published",
-        "ReconciliationRequired",
-        "Failed",
-    ]: ...
-    @property
-    def completed_discovery_requests(self) -> int: ...
-    @property
-    def total_discovery_requests(self) -> int: ...
-    @property
-    def recommendation_count(self) -> int: ...
-    @property
-    def directed_candidate_count(self) -> int: ...
-    @property
-    def provider_requests_used(self) -> int: ...
-    @property
-    def publication_id(self) -> str | None: ...
-    @property
-    def incomplete(self) -> bool: ...
-    @property
-    def failure(self) -> str | None: ...
-    def to_dict(self) -> dict[str, Any]: ...
-
-class MineWorkflowPreflight:
-    """Conservative memory and request-count preflight summary for a local mining workflow."""
-    @property
-    def planned_peak_bytes(self) -> int: ...
-    @property
-    def max_task_allocation_bytes(self) -> int: ...
-    @property
-    def request_count(self) -> int: ...
-    @property
-    def maximum_provider_requests(self) -> int: ...
-    @property
-    def maximum_directed_candidates(self) -> int: ...
-    def to_dict(self) -> dict[str, Any]: ...
-
 class MineConfig:
     """Canonical expression-mining run request (``MineRunRequest``) for GP or external model search."""
     def __init__(
@@ -3427,57 +2065,6 @@ class MineConfig:
     def external(self) -> str | None: ...
     @property
     def deterministic_fingerprint(self) -> str: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class BacktestConfig:
-    """Owner-backed T3 daily account backtest configuration."""
-    def __init__(
-        self,
-        books: list[Book],
-        window: tuple[date | datetime | int | str, date | datetime | int | str],
-        research_cutoff: date | datetime | int | str,
-        market_dataset: str,
-        rule_catalog: str,
-        initial_cash: float,
-        commission_rate: float,
-        minimum_commission: float,
-        fixed_fee_per_execution_event: float,
-        sell_stamp_rate: float,
-        impact: Literal["flat_bps", "square_root"],
-        adverse_bps: float,
-        half_spread_bps: float,
-        kappa: float,
-        volatility_ewma_span: int,
-        minimum_rebalance_notional: float,
-        maximum_participation: float,
-        *,
-        max_task_allocation_bytes: int,
-        max_dates: int = 4096,
-        max_assets: int = 10000,
-        max_cells: int = 40_960_000,
-        max_fills: int = 40_960_000,
-        max_artifact_bytes: int = 1_073_741_824,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class ReconcileConfig:
-    """Execution reconciliation task configuration bound to a non-empty `plan_id`."""
-    def __init__(self, plan_id: str) -> None: ...
-    @property
-    def plan_id(self) -> str: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class DataSyncConfig:
-    """DataSync task config: `dataset` = a
-    registered dataset name (physical or composite; row-plane verbs are
-    symbol-bound, checked at station time — no registry contact at
-    construction); `window` None = full coverage window, else a
-    (start, end) pair of YYYY-MM-DD strings; `mode` = closed vocabulary
-    ("full" | "incremental"). Construction-time fail-closed validation:
-    empty dataset / illegal mode / malformed window date / window start >
-    end = ValueError."""
-    def __init__(self, dataset: str, window: tuple[str, str] | None, mode: str) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
 
 class Factor:
     @property
@@ -3551,262 +2138,6 @@ class Factor:
     def deterministic_fingerprint(self) -> str: ...
     """instance fingerprint (direction + normalized values)."""
 
-class FactorRunConfig:
-    """FactorRun task config: the data reference
-    is RETIRED — dataset/window/columns derive from lab state (TOML routes,
-    `set_data_range`) and the expression's field dependencies; `lab.submit`
-    injects the pool-ref JSON (fail-closed on missing state). `direction` =
-    factor value instance property: "long" (default) | "reverse" wraps the
-    expression in `neg(...)` (v9 ruling 11). `universe` = named PIT
-    universe reference: per-run injection — panel axis = the universe's
-    window member union, per-day participation mask, mask fingerprint into
-    the record; overrides the session set_universe filter for this run
-    (never intersects). None = declared-supply axis + session filter (the
-    legacy behavior). Construction-time fail-closed: empty
-    factor_id/expression/market, direction outside the vocabulary, or a
-    blank universe name = ValueError."""
-    def __init__(
-        self,
-        factor_id: str,
-        expression: str,
-        market: str,
-        direction: str = "long",
-        universe: str | None = None,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class FactorBacktestConfig:
-    """Strict CPU T2 single-factor backtest configuration."""
-    def __init__(
-        self,
-        factor_run: FactorRunConfig,
-        bins: int,
-        booksize: float,
-        capacity_booksize: float,
-        folds: list[tuple[tuple[str, str], tuple[str, str]]],
-        final_holdout: tuple[str, str],
-        max_task_allocation_bytes: int,
-        participation_cap: float = 0.05,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-    @property
-    def task_id(self) -> str: ...
-    @property
-    def requested_engine(self) -> str: ...
-    @property
-    def resolved_engine(self) -> str: ...
-    @property
-    def execution_benchmark(self) -> str: ...
-    @property
-    def sizing_policy(self) -> str: ...
-    @property
-    def rebalance_schedule(self) -> str: ...
-    @property
-    def exposure_caliber(self) -> str: ...
-    @property
-    def lag(self) -> str: ...
-    @property
-    def formation_policy(self) -> str: ...
-    @property
-    def price_coordinate(self) -> str: ...
-    @property
-    def participation_caliber(self) -> str: ...
-    @property
-    def blocking_policy(self) -> str: ...
-    @property
-    def delisting_policy(self) -> str: ...
-    @property
-    def booksize(self) -> float: ...
-    @property
-    def capacity_booksize(self) -> float: ...
-    @property
-    def max_task_allocation_bytes(self) -> int: ...
-    @property
-    def participation_cap(self) -> float: ...
-    @property
-    def return_caliber(self) -> str: ...
-    @property
-    def cost_profile(self) -> str: ...
-
-class FactorBacktestReport:
-    """Completed strict CPU T2 single-factor backtest report with audit provenance."""
-    @property
-    def format_version(self) -> int: ...
-    @property
-    def semantics_version(self) -> str: ...
-    @property
-    def factor_id(self) -> str: ...
-    @property
-    def factor_key(self) -> str: ...
-    @property
-    def factor_instance(self) -> str: ...
-    @property
-    def expression(self) -> str: ...
-    @property
-    def direction(self) -> str: ...
-    @property
-    def market(self) -> str: ...
-    @property
-    def universe(self) -> str: ...
-    @property
-    def dates(self) -> list[str]: ...
-    @property
-    def instruments(self) -> list[int]: ...
-    @property
-    def factor_version_seq(self) -> int: ...
-    @property
-    def factor_input_version(self) -> dict[str, object]: ...
-    @property
-    def mask_fingerprint(self) -> str | None: ...
-    @property
-    def cutoff_fingerprint(self) -> str: ...
-    @property
-    def generation(self) -> int: ...
-    @property
-    def code_git_hash(self) -> str: ...
-    @property
-    def config(self) -> dict[str, object]: ...
-    @property
-    def returns(self) -> list[float]: ...
-    @property
-    def normalized_wealth(self) -> list[float]: ...
-    @property
-    def executed_turnover(self) -> list[float]: ...
-    @property
-    def qcut_labels(self) -> dict[str, object]: ...
-    @property
-    def signed_weights(self) -> dict[str, object]: ...
-    @property
-    def state(self) -> dict[str, object]: ...
-    @property
-    def result(self) -> dict[str, object]: ...
-    @property
-    def evaluation(self) -> dict[str, object]: ...
-    @property
-    def resource_plan(self) -> dict[str, object]: ...
-    @property
-    def return_caliber(self) -> str: ...
-    @property
-    def booksize(self) -> float: ...
-    @property
-    def participation_cap(self) -> float: ...
-    @property
-    def cost_profile(self) -> str: ...
-    @property
-    def buy_fee(self) -> float: ...
-    @property
-    def sell_fee(self) -> float: ...
-    @property
-    def buy_slippage(self) -> float: ...
-    @property
-    def sell_slippage(self) -> float: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-    @property
-    def lag_sessions(self) -> int: ...
-    @property
-    def long_short_weight_fingerprint(self) -> str: ...
-    def to_json(self) -> str: ...
-
-class FactorScreenConfig:
-    """Declarative factor-screen backtest config for layered quantile and long-short T1 screening.
-
-    Construction validates non-empty factor axes, valid dataset provenance, ``bins >= 2``,
-    ``nav_mode`` in ``{"Compound", "Additive"}``, finite positive ``capital`` and
-    ``participation_cap``, and finite non-negative bilateral cost rates (defaulting to
-    ``buy_fee=0.0005, sell_fee=0.0015, buy_slippage=0.001, sell_slippage=0.001``).
-    Per-date cross-section bucketing checks (empty/single-layer cross-sections) run
-    during screen execution.
-    """
-    def __init__(
-        self,
-        factor: Factor,
-        bins: int,
-        nav_mode: Literal["Compound", "Additive"],
-        capital: float,
-        buy_fee: float = 0.0005,
-        sell_fee: float = 0.0015,
-        buy_slippage: float = 0.001,
-        sell_slippage: float = 0.001,
-        participation_cap: float = 0.05,
-    ) -> None: ...
-    def to_spec(self) -> TaskSpec: ...
-
-class LayerReport:
-    """per-layer screen report (bin ascending, bin 0 = lowest
-    factor-value layer)."""
-    @property
-    def bin(self) -> int: ...
-    @property
-    def nav(self) -> list[tuple[str, float]]: ...
-    @property
-    def returns(self) -> list[float]: ...
-    @property
-    def report(self) -> BacktestReport: ...
-
-class LegReport:
-    """long-short leg projection (proportional-return compounding,
-    negative NAV not clamped)."""
-    @property
-    def nav(self) -> list[tuple[str, float]]: ...
-    @property
-    def returns(self) -> list[float]: ...
-    @property
-    def report(self) -> BacktestReport: ...
-
-class LongShortReport:
-    """long-short family: composite + two legs + factor
-    direction self-description."""
-    @property
-    def nav(self) -> list[tuple[str, float]]: ...
-    @property
-    def returns(self) -> list[float]: ...
-    @property
-    def report(self) -> BacktestReport: ...
-    @property
-    def spread(self) -> float: ...
-    @property
-    def long_leg(self) -> LegReport: ...
-    @property
-    def short_leg(self) -> LegReport: ...
-    @property
-    def direction(self) -> str: ...
-
-class FactorScreenReport:
-    """Completed layered quantile and long-short T1 factor-screen report."""
-    @property
-    def long_short_weight_fingerprint(self) -> str: ...
-    @property
-    def layers(self) -> list[LayerReport]: ...
-    """Per-layer results in ascending bin order."""
-    @property
-    def long_short(self) -> LongShortReport: ...
-    """Required long-short family."""
-    @property
-    def dates(self) -> list[str]: ...
-    """readable date axis (YYYY-MM-DD)."""
-    @property
-    def instruments(self) -> list[str]: ...
-    """instrument axis as symbol codes."""
-    @property
-    def diagnostics(self) -> list[tuple[str, float]] | None: ...
-    @property
-    def deterministic_fingerprint(self) -> str: ...
-    @property
-    def nav_mode(self) -> str: ...
-    @property
-    def buy_fee(self) -> float: ...
-    @property
-    def sell_fee(self) -> float: ...
-    @property
-    def buy_slippage(self) -> float: ...
-    @property
-    def sell_slippage(self) -> float: ...
-    @property
-    def participation_cap(self) -> float: ...
-    @property
-    def at(self) -> int: ...
-
 class MineRecommendations:
     """Sealed validation-ranked expression recommendations produced by a mining run."""
     @property
@@ -3825,101 +2156,6 @@ class MineRecommendations:
     def deterministic_fingerprint(self) -> str: ...
     @property
     def valid(self) -> bool: ...
-
-class BacktestReport:
-    """Summary performance metrics for a completed backtest run."""
-    @property
-    def dates(self) -> list[date]: ...
-    @property
-    def annualized_return(self) -> float: ...
-    @property
-    def sharpe_ratio(self) -> float: ...
-    @property
-    def max_drawdown(self) -> float: ...
-    @property
-    def turnover(self) -> float: ...
-    """single-sided average daily turnover (Σ|ΔW|/2/n). Note: lab.backtest() and lab.backtest_quantiles() report two-sided turnover (Σ|ΔW|, turnover_convention='two_sided')."""
-    @property
-    def weight_turnover(self) -> float: ...
-    @property
-    def win_rate(self) -> float: ...
-    @property
-    def calmar_ratio(self) -> float: ...
-    @property
-    def periods_per_year(self) -> float: ...
-
-class ResearchPackage:
-    @property
-    def package_id(self) -> str: ...
-    @property
-    def version(self) -> str: ...
-    @property
-    def author(self) -> str: ...
-    def to_json(self) -> str: ...
-
-class ResearchBundleRoot:
-    @classmethod
-    def strat_run(cls, value: Strat) -> ResearchBundleRoot: ...
-    @classmethod
-    def opt_run(cls, value: OptRun) -> ResearchBundleRoot: ...
-    @classmethod
-    def account_backtest(cls, value: BacktestRunRecord) -> ResearchBundleRoot: ...
-    @property
-    def kind(
-        self,
-    ) -> Literal["strat_run", "opt_run", "account_backtest"]: ...
-    @property
-    def id(self) -> str: ...
-
-class ResearchBundleManifest:
-    @property
-    def bundle_id(self) -> str: ...
-    @property
-    def format(self) -> str: ...
-    @property
-    def format_version(self) -> int: ...
-    @property
-    def media_type(self) -> str: ...
-    @property
-    def composition(self) -> Literal["composed_independent_evidence"]: ...
-    @property
-    def operating_system(self) -> Literal["linux"]: ...
-    @property
-    def architecture(self) -> Literal["x86_64", "aarch64"]: ...
-    @property
-    def execution_target(self) -> Literal["cpu"]: ...
-    @property
-    def pointer_width_bits(self) -> int: ...
-    @property
-    def endianness(self) -> Literal["little", "big"]: ...
-    @property
-    def roots(self) -> list[ResearchBundleRoot]: ...
-    @property
-    def owner_count(self) -> int: ...
-    @property
-    def edge_count(self) -> int: ...
-    @property
-    def code_hash_count(self) -> int: ...
-    @property
-    def blob_count(self) -> int: ...
-    @property
-    def payload_bytes(self) -> int: ...
-
-class ResearchBundleImportReceipt:
-    @property
-    def bundle_id(self) -> str: ...
-    @property
-    def manifest_sha256(self) -> str: ...
-    @property
-    def roots(self) -> list[ResearchBundleRoot]: ...
-    @property
-    def inserted_owners(self) -> int: ...
-    @property
-    def reused_owners(self) -> int: ...
-    @property
-    def verified_blobs(self) -> int: ...
-    @property
-    def payload_bytes(self) -> int: ...
 
 class ExecutionReconcileReport:
     """Execution reconciliation summary comparing expected vs. realized fills and slippage."""
@@ -3940,22 +2176,6 @@ class ExecutionReconcileReport:
     @property
     def at(self) -> int: ...
 
-class PaperSession:
-    """Stateful paper-trading execution session handle emitting simulated fills until closed."""
-    def run(self) -> None: ...
-    @property
-    def fills(self) -> list[Fill]: ...
-    def close(self) -> PaperReport: ...
-
-class PaperReport:
-    """Immutable closeout report produced by closing a `PaperSession`."""
-    @property
-    def plan_id(self) -> str: ...
-    @property
-    def fills(self) -> list[Fill]: ...
-    @property
-    def at(self) -> int: ...
-
 class Fill:
     """Executed paper/simulation fill entry carrying instrument id, quantity, price, and fees."""
     @property
@@ -3966,21 +2186,6 @@ class Fill:
     def price(self) -> float: ...
     @property
     def fees(self) -> float: ...
-
-class UniverseDefinition:
-    """named PIT universe definition (README §1 · E0 A3): base +
-    closed-vocabulary excludes, resolved over the real Tushare lake with
-    define-time axis/ingredient fingerprints."""
-    @property
-    def name(self) -> str: ...
-    @property
-    def base(self) -> str: ...
-    @property
-    def base_alias(self) -> str: ...
-    @property
-    def excludes(self) -> list[str]: ...
-    @property
-    def axis_fingerprint(self) -> str: ...
 
 class AlfarsError(RuntimeError):
     """exception-family root."""
@@ -6270,157 +4475,86 @@ __all__ = [
     "AlfarsLab",
     "AsofJoin",
     "BacktestComparison",
-    "BacktestConfig",
-    "BacktestDailySnapshot",
-    "BacktestFill",
-    "BacktestReport",
-    "BacktestResidual",
     "BacktestResult",
-    "BacktestRunRecord",
     "BacktestSpec",
     "BlendSpec",
-    "Book",
     "BookSpec",
-    "ChinaStyleExposureDimension",
-    "ChinaStyleExposureSet",
     "ClarabelSolverDeclaration",
     "DailyStyleDeclaration",
     "DailyStyleReport",
     "DataEnv",
     "DataSource",
     "DataSpec",
-    "DataSyncConfig",
     "DateAsofJoin",
     "DeclarativeFactorBatchReport",
     "DeclarativeFactorHistory",
     "DeclarativeFactorPage",
     "DeclarativeFactorRecord",
     "DeploymentRecord",
-    "DiagConfig",
     "DistributedTaskLimits",
     "EpochView",
     "EventAggJoin",
     "EventCountJoin",
     "EventStateJoin",
     "EventTriggerJoin",
-    "ExecConfig",
     "ExecutionReconcileReport",
     "ExecutionSpec",
     "ExposurePreprocessDeclaration",
     "Factor",
-    "FactorBacktestConfig",
-    "FactorBacktestReport",
-    "FactorBatchEntry",
-    "FactorBatchReport",
-    "FactorBatchTestConfig",
     "FactorBoardServer",
     "FactorCandidate",
     "FactorCorrMatrix",
-    "FactorHistory",
     "FactorLedgerReport",
-    "FactorResearch",
     "FactorResearchProfile",
     "FactorReservation",
-    "FactorReserveConfig",
-    "FactorRunConfig",
-    "FactorScreenConfig",
-    "FactorScreenReport",
-    "FactorTestReport",
     "FactorWarehouse",
     "FactorWarehouseConfig",
-    "FactorWarehousePage",
-    "FactorWarehouseRecord",
     "Fill",
     "ForeignAsset",
     "FundamentalAsofJoin",
     "FuturesRollJoin",
-    "GateEvidence",
     "GateReport",
     "GateRequest",
     "IncidentProtocol",
     "IntervalJoin",
     "IntradayRollupJoin",
-    "LayerReport",
     "LedoitWolfDeclaration",
-    "LegReport",
     "LgbmSpec",
     "LinearSpec",
     "LivePrediction",
-    "LongShortReport",
     "LookaheadError",
     "MineConfig",
-    "MineProviderSelection",
     "MineRecommendations",
-    "MineWorkflowDiscoveryRequest",
-    "MineWorkflowPreflight",
-    "MineWorkflowRequest",
-    "MineWorkflowStatus",
     "MiningWave",
     "MiningWaveSpec",
-    "NeutralConstraintDeclaration",
-    "NeutralObjectiveDeclaration",
     "OnlineExpertResult",
     "OnlineExpertSpec",
-    "OptComparison",
     "OptResult",
-    "OptRun",
-    "OptimizeConfig",
     "OptionSurfaceJoin",
-    "PaperReport",
-    "PaperSession",
     "Pipeline",
     "PipelineComparison",
     "PipelineRun",
-    "Portfolio",
-    "PortfolioConfig",
-    "PortfolioDailySnapshot",
-    "PortfolioFill",
-    "PortfolioMatchingConfig",
-    "PortfolioOrder",
-    "PortfolioReconstructionSegment",
-    "PortfolioSleeve",
     "PreflightCheck",
-    "PreflightReport",
     "PseudoProdResult",
     "PureStylePortfolioReport",
     "QuantileReport",
     "QuantileReportCollection",
-    "ReconcileConfig",
     "ReleasePlan",
     "RemoteHttpBackend",
-    "ResearchBatch",
-    "ResearchBundleImportReceipt",
-    "ResearchBundleManifest",
-    "ResearchBundleRoot",
-    "ResearchPackage",
     "ResearchWorkerDrainReceipt",
     "ResearchWorkerSession",
-    "RetryPolicy",
-    "RunReport",
     "SessionClock",
     "StaticJoin",
-    "Strat",
-    "StratBenchmarkComparison",
-    "StratCatalogSelection",
-    "StratFactorBenchmark",
-    "StratFactorBenchmarks",
     "StratLgbmResearch",
-    "StratLibrarySelection",
     "StratLinearResearch",
-    "StratPreparation",
     "StratPreview",
-    "StratResearchBacktest",
     "StrategyLedgerReport",
-    "SynthesizeConfig",
     "TableJoin",
     "TableSource",
-    "TaskGraph",
-    "TaskSpec",
     "Tearsheet",
     "TelemetryEvent",
     "TrialLedgerConfig",
     "TruncationAuditReport",
-    "UniverseDefinition",
     "UniverseSpec",
     "WatchdogReport",
     "blend_sleeves",

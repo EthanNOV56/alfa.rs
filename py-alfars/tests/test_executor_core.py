@@ -6,9 +6,6 @@ lake reads, zero network calls, and zero optional third-party ML/solver/datafram
 
 from __future__ import annotations
 
-import json
-import math
-
 import numpy as np
 import pytest
 
@@ -411,32 +408,8 @@ def test_simulate_nav_backtest_fail_closed_validation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Repaired Python Execution Classes (Validation, `__repr__`, Docstrings)
+# 3. Clean Core Python Execution Classes (Validation, `__repr__`, Docstrings)
 # ---------------------------------------------------------------------------
-
-
-def test_repaired_exec_config_and_reconcile_config() -> None:
-    """Verify construction validation, properties, `__repr__`, and docstrings."""
-    ec = al.ExecConfig(100_000.0, "matrix_screen")
-    assert ec.capital == 100_000.0
-    assert ec.bar_form == "matrix_screen"
-    assert json.loads(ec.to_json()) == {"capital": 100_000.0, "bar_form": "MatrixScreen"}
-    assert "ExecConfig(" in repr(ec) and "matrix_screen" in repr(ec)
-    assert al.ExecConfig.__doc__
-
-    for bad_cap in (0.0, -10.0, math.nan, math.inf):
-        with pytest.raises(ValueError, match="capital"):
-            al.ExecConfig(bad_cap, "faithful")
-    with pytest.raises(ValueError, match="bar_form"):
-        al.ExecConfig(1.0, "invalid")  # type: ignore[arg-type]
-
-    rc = al.ReconcileConfig("plan-42")
-    assert rc.plan_id == "plan-42"
-    assert "ReconcileConfig(" in repr(rc) and "plan-42" in repr(rc)
-    assert al.ReconcileConfig.__doc__
-    for bad_plan in ("", "   ", "\t\n"):
-        with pytest.raises(ValueError, match="plan_id"):
-            al.ReconcileConfig(bad_plan)
 
 
 def test_repaired_execution_spec_validation_across_new_replace_and_from_dict() -> None:
@@ -494,35 +467,16 @@ def test_repaired_execution_spec_validation_across_new_replace_and_from_dict() -
             al.ExecutionSpec.from_dict(payload)
 
 
-def test_execution_classes_expose_docstrings_and_accurate_factor_screen_doc() -> None:
-    """All repaired execution classes expose non-empty docstrings and accurate FactorScreenConfig docs."""
+def test_execution_classes_expose_docstrings() -> None:
+    """All clean execution classes and standalone functions expose non-empty docstrings."""
     classes = [
-        al.ExecConfig,
-        al.ReconcileConfig,
-        al.BacktestConfig,
-        al.FactorScreenConfig,
         al.ExecutionSpec,
-        al.BacktestRunRecord,
-        al.BacktestFill,
-        al.BacktestDailySnapshot,
-        al.BacktestResidual,
+        al.BacktestSpec,
         al.ExecutionReconcileReport,
-        al.PaperSession,
-        al.PaperReport,
         al.Fill,
-        al.FactorBacktestConfig,
-        al.FactorBacktestReport,
-        al.FactorScreenReport,
-        al.BacktestReport,
-        al.LayerReport,
-        al.LegReport,
-        al.LongShortReport,
     ]
     for cls in classes:
         assert cls.__doc__, f"{cls.__name__} missing class docstring"
 
-    # FactorScreenConfig docstring no longer falsely claims construction-time empty-layer checks.
-    doc = (al.FactorScreenConfig.__doc__ or "") + (al.FactorScreenConfig.__init__.__doc__ or "")
-    assert "construction-time ValueError naming" not in doc
     assert al.evaluate_t1_nav.__doc__
     assert al.simulate_nav_backtest.__doc__
