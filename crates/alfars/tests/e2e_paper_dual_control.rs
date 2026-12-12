@@ -2,7 +2,8 @@
 //! import/deploy public API; the plan/paper core chain is covered by the in-crate
 //! lane6_e2e_dual_control (pub(crate) wiring). Missing real data = gate red (no skip, cr-047 F-2).
 use alfars::audit::{AuditEngine, SignerHandle};
-use alfars::lab::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
+use alfars::lab::AlfarsLab;
+use alfars::lab::legacy::execution_legacy::{LegacyLabExecutionExt, ResearchPackage, package};
 use alfars::persistence::PersistenceStore;
 use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
 use alfars_core::ids::StorageHandle;
@@ -82,9 +83,9 @@ fn e2e_public_exchange_chain_real_data() {
         "format_version": "v1",
     })
     .to_string();
-    let mut pkg: alfars::lab::ResearchPackage = serde_json::from_str(&package_json).unwrap();
-    pkg.metadata.dependency_closure = vec![alfars::lab::package::canonical_key("x = close; x")];
-    pkg.content_fingerprint = alfars::lab::package::content_fingerprint(&pkg);
+    let mut pkg: ResearchPackage = serde_json::from_str(&package_json).unwrap();
+    pkg.metadata.dependency_closure = vec![package::canonical_key("x = close; x")];
+    pkg.content_fingerprint = package::content_fingerprint(&pkg);
     pkg.metadata.package_fingerprint = pkg.content_fingerprint.clone();
     let id = research.publish(pkg).unwrap();
     assert_eq!(id, "e2e-pub");
@@ -105,9 +106,9 @@ fn e2e_public_exchange_chain_real_data() {
         .unwrap(),
     )
     .unwrap();
-    let mut pkg2: alfars::lab::ResearchPackage = serde_json::from_str(&package_json).unwrap();
-    pkg2.metadata.dependency_closure = vec![alfars::lab::package::canonical_key("x = close; x")];
-    pkg2.content_fingerprint = alfars::lab::package::content_fingerprint(&pkg2);
+    let mut pkg2: ResearchPackage = serde_json::from_str(&package_json).unwrap();
+    pkg2.metadata.dependency_closure = vec![package::canonical_key("x = close; x")];
+    pkg2.content_fingerprint = package::content_fingerprint(&pkg2);
     pkg2.metadata.package_fingerprint = pkg2.content_fingerprint.clone();
     let imported = prod.import_package(pkg2).unwrap();
     assert_eq!(imported, "e2e-pub");

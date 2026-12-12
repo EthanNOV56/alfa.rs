@@ -7,6 +7,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use alfars_core::time::TradingDate;
+use alfars_lab::legacy::strat_legacy::{
+    StratCatalogSelection, StratFactorBenchmark, StratFactorBenchmarks, StratLibrarySelection,
+    StratResearchBacktest,
+};
 use alfars_strat::legacy::factor_warehouse::{
     BuiltinMethod, NATIVE_LGBM_MODEL_ID, StratBenchmarkDecl, StratPreparation, StratRecord,
     StratRunRequest, SynthesisMethod, native_lightgbm_model_id,
@@ -421,7 +425,7 @@ pub struct PyStratPreview {
 
 #[pyclass(name = "StratLibrarySelection", frozen)]
 pub struct PyStratLibrarySelection {
-    pub(super) inner: alfars_lab::StratLibrarySelection,
+    pub(super) inner: StratLibrarySelection,
 }
 
 #[pymethods]
@@ -434,7 +438,7 @@ impl PyStratLibrarySelection {
 
 #[pyclass(name = "StratCatalogSelection", frozen)]
 pub struct PyStratCatalogSelection {
-    pub(super) inner: alfars_lab::StratCatalogSelection,
+    pub(super) inner: StratCatalogSelection,
 }
 
 #[pymethods]
@@ -447,7 +451,7 @@ impl PyStratCatalogSelection {
 
 #[pyclass(name = "StratResearchBacktest", frozen)]
 pub struct PyStratResearchBacktest {
-    pub(super) inner: alfars_lab::StratResearchBacktest,
+    pub(super) inner: StratResearchBacktest,
 }
 
 #[pymethods]
@@ -505,7 +509,7 @@ impl PyStratResearchBacktest {
 
 #[pyclass(name = "StratFactorBenchmarks", frozen)]
 pub struct PyStratFactorBenchmarks {
-    pub(super) inner: alfars_lab::StratFactorBenchmarks,
+    pub(super) inner: StratFactorBenchmarks,
 }
 
 #[pymethods]
@@ -526,7 +530,7 @@ impl PyStratFactorBenchmarks {
 
 #[pyclass(name = "StratFactorBenchmark", frozen)]
 pub struct PyStratFactorBenchmark {
-    pub(super) inner: Arc<alfars_lab::StratFactorBenchmark>,
+    pub(super) inner: Arc<StratFactorBenchmark>,
 }
 
 impl PyStratFactorBenchmark {
@@ -675,7 +679,7 @@ pub(crate) fn with_research_fitted_projection<R>(
 
 #[cfg(test)]
 pub(crate) fn with_benchmark_fitted_projections<R>(
-    pair: &alfars_lab::StratFactorBenchmarks,
+    pair: &StratFactorBenchmarks,
     replay: impl FnOnce() -> R,
 ) -> R {
     Python::initialize();

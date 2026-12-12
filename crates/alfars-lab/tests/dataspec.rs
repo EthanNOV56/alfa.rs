@@ -14,12 +14,12 @@ use alfars_data::panel::dataspec::{
     UniverseSpec, left_join_sidecar_table, write_table_parquet,
 };
 use alfars_lab::AlfarsLab;
+use alfars_lab::FactorValueRecord;
 use alfars_lab::dataspec::{DirectLabOptions, SidecarJoinInput};
 use alfars_lab::factor_matrix::{
     FactorMatrixCandidate, FactorMatrixRequest, eval_raw_factor_matrix, eval_universe_mask_matrix,
     run_factor_matrix,
 };
-use alfars_lab::records::FactorValueRecord;
 
 fn eval_single_factor(lab: &mut AlfarsLab, expr: &str) -> FactorValueRecord {
     let candidates = [FactorMatrixCandidate {

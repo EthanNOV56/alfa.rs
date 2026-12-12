@@ -18,7 +18,7 @@ use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, SystemClock};
 use alfars_lab::LabError;
 #[cfg(target_os = "linux")]
-use alfars_lab::load_factor_warehouse_config;
+use alfars_lab::legacy::factor_warehouse::load_factor_warehouse_config;
 
 #[cfg(target_os = "linux")]
 fn config_error(detail: impl Into<String>) -> LabError {

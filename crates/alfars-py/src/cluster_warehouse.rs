@@ -4,7 +4,12 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyTuple};
 
-use alfars_lab::{AlfarsLab, Report};
+use alfars_lab::AlfarsLab;
+use alfars_lab::legacy::factor_warehouse::{
+    FactorBatchTaskRequest, FactorPolicyRevisionRequest, FactorResearchProfile,
+    LegacyLabWarehouseExt, OnboardingEvaluation,
+};
+use alfars_lab::legacy::task_graph::{LegacyLabTaskGraphExt, Report, TaskGraph};
 
 use super::factor_warehouse::{
     PyFactorBatchReport, PyFactorCandidate, PyFactorHistory, PyFactorReservation,
@@ -27,7 +32,7 @@ pub struct PyFactorResearch {
 #[pyclass(name = "FactorResearchProfile", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorResearchProfile {
-    pub(super) inner: alfars_lab::FactorResearchProfile,
+    pub(super) inner: FactorResearchProfile,
 }
 
 #[pymethods]
@@ -657,7 +662,6 @@ impl PyFactorResearch {
         evaluation: &str,
         share_exchange_catalog: Option<String>,
     ) -> PyResult<Py<PyAny>> {
-        use alfars_lab::factor_onboarding::OnboardingEvaluation;
         let evaluation = match evaluation {
             "daily_library" => OnboardingEvaluation::DailyLibrary,
             "pre2020_lgbm" => OnboardingEvaluation::Pre2020Lgbm,
@@ -738,7 +742,7 @@ impl PyFactorResearch {
     pub(crate) fn reserve(&self, candidate: PyFactorCandidate) -> PyResult<PyFactorReservation> {
         let config = PyFactorReserveConfig::new(candidate);
         let spec = config.to_spec()?;
-        let graph = alfars_lab::TaskGraph {
+        let graph = TaskGraph {
             tasks: vec![spec.inner],
             edges: Vec::new(),
             version: "factor-reserve-direct-1".to_string(),
@@ -772,10 +776,8 @@ impl PyFactorResearch {
                 reason,
             )
             .map_err(lab_err)?;
-        let spec = factor_batch_task_spec(&alfars_lab::FactorBatchTaskRequest::TestCohort(
-            Box::new(request),
-        ))?;
-        let graph = alfars_lab::TaskGraph {
+        let spec = factor_batch_task_spec(&FactorBatchTaskRequest::TestCohort(Box::new(request)))?;
+        let graph = TaskGraph {
             tasks: vec![spec.inner],
             edges: Vec::new(),
             version: "factor-test-batch-direct-1".to_string(),
@@ -823,7 +825,7 @@ impl PyFactorResearch {
             "by" => alfars_warehouse::FalseDiscoveryRateMethod::BenjaminiYekutieli,
             _ => return Err(PyValueError::new_err("fdr_method must be \"bh\"|\"by\"")),
         };
-        let request = alfars_lab::FactorPolicyRevisionRequest {
+        let request = FactorPolicyRevisionRequest {
             family_id,
             fdr_method,
             fdr_alpha,
@@ -836,9 +838,8 @@ impl PyFactorResearch {
         request.validate().map_err(|error| {
             PyValueError::new_err(format!("invalid policy revision: {error:?}"))
         })?;
-        let spec =
-            factor_batch_task_spec(&alfars_lab::FactorBatchTaskRequest::RevisePolicy(request))?;
-        let graph = alfars_lab::TaskGraph {
+        let spec = factor_batch_task_spec(&FactorBatchTaskRequest::RevisePolicy(request))?;
+        let graph = TaskGraph {
             tasks: vec![spec.inner],
             edges: Vec::new(),
             version: "factor-policy-revision-direct-1".to_string(),

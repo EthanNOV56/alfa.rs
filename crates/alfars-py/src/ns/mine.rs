@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use alfars_lab::legacy::local_mine_legacy::{LegacyLabMineExt, MineWorkflowId};
 use pyo3::prelude::*;
 
 use crate::conversions::{expand_tilde, lab_err};
@@ -61,7 +62,7 @@ impl PyMineNS {
         workflow_id: String,
         env_file: Option<PathBuf>,
     ) -> PyResult<PyMineWorkflowStatus> {
-        let id = alfars_lab::MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
+        let id = MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
         let expanded = env_file.map(expand_tilde);
         let lab_ref = self.lab.borrow(py);
         checked_lab(&lab_ref.inner)?
@@ -76,7 +77,7 @@ impl PyMineNS {
         py: Python<'_>,
         workflow_id: String,
     ) -> PyResult<PyMineWorkflowStatus> {
-        let id = alfars_lab::MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
+        let id = MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
         checked_lab(&lab_ref.inner)?
             .mine_freeze_and_evaluate(&id)
@@ -92,7 +93,7 @@ impl PyMineNS {
         workflow_id: String,
         env_file: Option<PathBuf>,
     ) -> PyResult<PyMineWorkflowStatus> {
-        let id = alfars_lab::MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
+        let id = MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
         let expanded = env_file.map(expand_tilde);
         let lab_ref = self.lab.borrow(py);
         checked_lab(&lab_ref.inner)?
@@ -103,7 +104,7 @@ impl PyMineNS {
 
     /// Return the latest persisted workflow status without triggering discovery or evaluation.
     fn status(&self, py: Python<'_>, workflow_id: String) -> PyResult<PyMineWorkflowStatus> {
-        let id = alfars_lab::MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
+        let id = MineWorkflowId::parse(workflow_id).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
         checked_lab(&lab_ref.inner)?
             .mine_status(&id)

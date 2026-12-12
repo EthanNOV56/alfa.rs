@@ -10,7 +10,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule, PyString};
 
 use alfars_core::time::DateRange;
-use alfars_lab::LabError;
+use alfars_lab::legacy::strat_legacy::LegacyLabStratExt;
+use alfars_lab::{FactorValueRecord, LabError};
 
 use crate::conversions::{
     OptArg, extract_mask_arg, extract_strat_factor_records, lab_err, naive_date_to_temporal,
@@ -448,8 +449,7 @@ impl PyStratNS {
         let policy = alfars_strat::MissingPolicy::parse(missing_policy)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "preview_strat")?;
-        let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> =
-            owned_records.iter().collect();
+        let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
 
         let lab_ref = self.lab.borrow(py);
@@ -459,7 +459,7 @@ impl PyStratNS {
         let resolved_mask = if let Some(&first_ref) = factor_refs.first()
             && (mask_expr.is_some() || mask_factor.is_some())
         {
-            alfars_lab::strat_label::resolve_strat_mask(
+            alfars_lab::factor_postprocess::resolve_strat_mask(
                 &mut lab,
                 first_ref,
                 mask_expr.as_deref(),
@@ -471,19 +471,19 @@ impl PyStratNS {
         } else {
             None
         };
-        let preview = lab
-            .preview_strat_ext(
-                &factor_refs,
-                preview_method,
-                weight_list.as_deref(),
-                resolved_mask.as_deref(),
-                policy,
-                cap,
-            )
-            .map_err(|error| match error {
-                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                other => lab_err(other),
-            })?;
+        let preview = alfars_lab::modeling::preview_strat_ext(
+            &lab,
+            &factor_refs,
+            preview_method,
+            weight_list.as_deref(),
+            resolved_mask.as_deref(),
+            policy,
+            cap,
+        )
+        .map_err(|error| match error {
+            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+            other => lab_err(other),
+        })?;
         let symbols =
             alfars_lab::t2_weights::resolve_symbols(&lab, &preview.signal.instruments).ok();
         Ok(PyStratPreview {
@@ -807,8 +807,7 @@ impl PyStratNS {
         let (resolved_factors, feature_names) =
             resolve_features(py, &self.lab, factors, eff_mask.as_ref(), max_threads)?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "research_lgbm")?;
-        let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> =
-            owned_records.iter().collect();
+        let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
         let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
             .map_err(LabError::Strat)
@@ -871,26 +870,26 @@ impl PyStratNS {
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
         let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
-        let research = lab
-            .research_lgbm_with_options(
-                &factor_refs,
-                mask_factor.as_ref(),
-                fit,
-                inf,
-                cadence_days,
-                n_estimators,
-                options,
-                cap,
-            )
-            .map_err(|error| match error {
-                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                LabError::Strat(alfars_strat::StratError::ResourceLimit {
-                    requested,
-                    limit,
-                    stage,
-                }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
-                other => lab_err(other),
-            })?;
+        let research = alfars_lab::modeling::research_lgbm_with_options(
+            &mut lab,
+            &factor_refs,
+            mask_factor.as_ref(),
+            fit,
+            inf,
+            cadence_days,
+            n_estimators,
+            options,
+            cap,
+        )
+        .map_err(|error| match error {
+            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+            LabError::Strat(alfars_strat::StratError::ResourceLimit {
+                requested,
+                limit,
+                stage,
+            }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
+            other => lab_err(other),
+        })?;
         let symbols =
             alfars_lab::t2_weights::resolve_symbols(&lab, &research.baseline().signal.instruments)
                 .ok();
@@ -1031,29 +1030,28 @@ impl PyStratNS {
         };
         let inner = Arc::clone(&self.lab.borrow(py).inner);
         let (research, symbols) = py.detach(move || {
-            let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> =
-                owned_records.iter().collect();
+            let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
             let mut lab = checked_lab(&inner)?;
             let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
-            let research = lab
-                .research_linear(
-                    &factor_refs,
-                    mask_factor.as_ref(),
-                    fit_range,
-                    inf_range,
-                    cadence_days,
-                    options,
-                    cap,
-                )
-                .map_err(|error| match error {
-                    LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                    LabError::Strat(alfars_strat::StratError::ResourceLimit {
-                        requested,
-                        limit,
-                        stage,
-                    }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
-                    other => lab_err(other),
-                })?;
+            let research = alfars_lab::modeling::research_linear(
+                &mut lab,
+                &factor_refs,
+                mask_factor.as_ref(),
+                fit_range,
+                inf_range,
+                cadence_days,
+                options,
+                cap,
+            )
+            .map_err(|error| match error {
+                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+                LabError::Strat(alfars_strat::StratError::ResourceLimit {
+                    requested,
+                    limit,
+                    stage,
+                }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
+                other => lab_err(other),
+            })?;
             let symbols = alfars_lab::t2_weights::resolve_symbols(
                 &lab,
                 &research.baseline().signal.instruments,
@@ -1147,28 +1145,27 @@ impl PyStratNS {
         };
         let inner = Arc::clone(&self.lab.borrow(py).inner);
         let (research, symbols) = py.detach(move || {
-            let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> =
-                owned_records.iter().collect();
+            let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
             let mut lab = checked_lab(&inner)?;
             let cap = resolve_budget_bytes(&lab, max_bytes);
-            let research = lab
-                .research_online(
-                    &factor_refs,
-                    mask_factor.as_ref(),
-                    fit_range,
-                    inf_range,
-                    options,
-                    cap,
-                )
-                .map_err(|error| match error {
-                    LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                    LabError::Strat(alfars_strat::StratError::ResourceLimit {
-                        requested,
-                        limit,
-                        stage,
-                    }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
-                    other => lab_err(other),
-                })?;
+            let research = alfars_lab::modeling::research_online(
+                &mut lab,
+                &factor_refs,
+                mask_factor.as_ref(),
+                fit_range,
+                inf_range,
+                options,
+                cap,
+            )
+            .map_err(|error| match error {
+                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+                LabError::Strat(alfars_strat::StratError::ResourceLimit {
+                    requested,
+                    limit,
+                    stage,
+                }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
+                other => lab_err(other),
+            })?;
             let symbols =
                 alfars_lab::t2_weights::resolve_symbols(&lab, research.instruments()).ok();
             Ok::<_, PyErr>((research, symbols))

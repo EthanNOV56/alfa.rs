@@ -3,10 +3,13 @@ use pyo3::prelude::*;
 
 use alfars_contracts::domain_ids::audit::{ApprovalId, ArchiveId};
 use alfars_core::time::{DateRange, Duration};
+use alfars_lab::legacy::task_graph::{
+    CancelPolicy, ErrorClass, PreemptionPolicy, ResearchBatch, RetryPolicy, RunReport, TaskGraph,
+    TaskId, TaskSpec,
+};
 use alfars_lab::{
-    CancelPolicy, DeploymentRecord, ErrorDisposition, GateReport, GateRequest, IncidentProtocol,
-    PreemptionPolicy, PreflightCheck, PreflightReport, ReleasePlan, ReleaseStep, ReleaseStepKind,
-    ResearchBatch, RetryPolicy, RollbackPlan, RunReport, StepStatus, TaskGraph, TaskId, TaskSpec,
+    DeploymentRecord, ErrorDisposition, GateReport, GateRequest, IncidentProtocol, PreflightCheck,
+    PreflightReport, ReleasePlan, ReleaseStep, ReleaseStepKind, RollbackPlan, StepStatus,
     TelemetryEvent, TelemetryKind, WatchdogReport,
 };
 
@@ -212,9 +215,9 @@ impl PyRetryPolicy {
     #[new]
     fn new(error_class: String, max_attempts: usize, backoff_micros: u64) -> PyResult<Self> {
         let error_class = match error_class.as_str() {
-            "Retryable" => alfars_lab::ErrorClass::Retryable,
-            "NonRetryable" => alfars_lab::ErrorClass::NonRetryable,
-            "Escalate" => alfars_lab::ErrorClass::Escalate,
+            "Retryable" => ErrorClass::Retryable,
+            "NonRetryable" => ErrorClass::NonRetryable,
+            "Escalate" => ErrorClass::Escalate,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unknown ErrorClass '{other}'"
@@ -233,9 +236,9 @@ impl PyRetryPolicy {
     #[getter]
     fn error_class(&self) -> String {
         match self.inner.error_class {
-            alfars_lab::ErrorClass::Retryable => "Retryable".into(),
-            alfars_lab::ErrorClass::NonRetryable => "NonRetryable".into(),
-            alfars_lab::ErrorClass::Escalate => "Escalate".into(),
+            ErrorClass::Retryable => "Retryable".into(),
+            ErrorClass::NonRetryable => "NonRetryable".into(),
+            ErrorClass::Escalate => "Escalate".into(),
         }
     }
 

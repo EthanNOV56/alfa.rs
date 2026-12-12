@@ -17,7 +17,12 @@ use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange, SystemClock, Timestamp};
 use alfars_data::panel::dataspec::UniverseSpec;
-use alfars_lab::{AlfarsLab, LabError, TaskId, TaskKind};
+use alfars_lab::legacy::execution_legacy::LegacyLabExecutionExt;
+use alfars_lab::legacy::factor_warehouse::{LegacyLabWarehouseExt, load_factor_warehouse_config};
+use alfars_lab::legacy::task_graph::{
+    LegacyLabDataExt, LegacyLabTaskGraphExt, TaskId, TaskKind, scheduler,
+};
+use alfars_lab::{AlfarsLab, LabError};
 use alfars_persistence::PersistenceStore;
 
 use super::backtest_records::PyPaperSession;
@@ -533,8 +538,7 @@ impl PyLab {
             alfars_distributed::load_distributed_research_config(&expanded).map_err(lab_err)?;
         let env = alfars_data::from_config(&expanded)
             .map_err(|e| PyValueError::new_err(format!("config startup failed: {e:?}")))?;
-        let factor_warehouse =
-            alfars_lab::load_factor_warehouse_config(&expanded).map_err(lab_err)?;
+        let factor_warehouse = load_factor_warehouse_config(&expanded).map_err(lab_err)?;
         if let Some(launch) = distributed {
             let (factor_warehouse, profile) = factor_warehouse.ok_or_else(|| {
                 PyValueError::new_err(
@@ -570,7 +574,7 @@ impl PyLab {
         };
         lab.bind_data_pool(alfars_data::DataPool::new(version));
         lab.bind_profile(&env.scope, None);
-        lab.bind_data_env(env);
+        lab.bind_tushare_data_env(env);
         if let Some((config, profile)) = factor_warehouse {
             lab.bind_factor_warehouse(config, profile)
                 .map_err(lab_err)?;
@@ -982,7 +986,7 @@ impl PyLab {
     fn submit(&self, graph: PyTaskGraph) -> PyResult<String> {
         for spec in &graph.inner.tasks {
             if spec.kind == TaskKind::PortfolioRun {
-                alfars_lab::portfolio_request_from_task(spec).map_err(lab_err)?;
+                scheduler::portfolio_request_from_task(spec).map_err(lab_err)?;
             }
         }
         let mut lab = checked_lab(&self.inner)?;

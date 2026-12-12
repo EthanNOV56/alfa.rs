@@ -29,10 +29,19 @@ use alfars_persistence::{
 use alfars_persistence::{PersistenceLimits, ResearchLocalPersistenceConfig};
 use alfars_warehouse::WarehouseBatchId;
 
-use alfars_lab::{
-    AlfarsLab, DirectedMineCandidate, FactorResearchProfile, LabError, expand_directed_definitions,
+use alfars_lab::legacy::factor_warehouse::{
+    FactorBatchReport, FactorBatchTaskRequest, FactorCandidateSpec, FactorResearchProfile,
+    LegacyLabWarehouseExt,
+};
+use alfars_lab::legacy::local_mine_legacy::{
+    DirectedMineCandidate, directed_definition, expand_directed_definitions,
     insert_directed_definition,
 };
+use alfars_lab::legacy::task_graph::{
+    ErrorClass, LegacyLabDataExt, LegacyLabTaskGraphExt, Report, RetryPolicy, TaskGraph, TaskId,
+    TaskKind, TaskSpec, scheduler,
+};
+use alfars_lab::{AlfarsLab, LabError};
 
 const FORMAT_VERSION: u16 = 1;
 const MAX_AUTHORITY_WORKERS: usize = 1_024;
@@ -601,7 +610,7 @@ pub struct MiningWaveAdmissionRecord {
     pub wave_id: MiningWaveId,
     pub predecessor_sequence: u64,
     pub sequence: u64,
-    pub factor_task_id: alfars_lab::TaskId,
+    pub factor_task_id: TaskId,
     pub request_fingerprint: String,
     pub state: MiningWaveAdmissionState,
     pub warehouse_batch_id: Option<WarehouseBatchId>,
@@ -2023,7 +2032,7 @@ pub fn from_distributed_config(
     let mut lab = AlfarsLab::new(clock, persistence, audit);
     lab.bind_data_pool(alfars_data::DataPool::new(version));
     lab.bind_profile(&profile_name, None);
-    lab.bind_data_env(data_env);
+    lab.bind_tushare_data_env(data_env);
     let warehouse = alfars_warehouse::FactorWarehouseStore::open(&factor_warehouse)
         .map_err(|error| LabError::Internal(format!("factor warehouse open: {error}")))?;
     warehouse
@@ -2566,7 +2575,7 @@ impl DistributedResearchCoordinator {
             alfars_data::legacy::research::universe::UniverseLake::from_root(PathBuf::from(root));
         let selection = lake
             .resolve_selection(definition)
-            .map_err(AlfarsLab::universe_err)?;
+            .map_err(AlfarsLab::universe_err_map)?;
         let calendar = data_env.env.bound_calendar().map_err(|error| {
             distributed_error(
                 DistributedResearchErrorCode::ScopeMismatch,
@@ -2592,7 +2601,7 @@ impl DistributedResearchCoordinator {
                 selection.sorted_excludes(),
                 &dates,
             )
-            .map_err(AlfarsLab::universe_err)?;
+            .map_err(AlfarsLab::universe_err_map)?;
         let mut symbols = BTreeSet::new();
         for (_, members) in &participation {
             symbols.extend(members.iter().cloned());
@@ -2646,7 +2655,7 @@ impl DistributedResearchCoordinator {
             .try_current_version(&dataset_handle)
             .is_none()
         {
-            alfars_lab::scheduler::sync_dataset(
+            scheduler::sync_dataset(
                 data_env,
                 dataset,
                 Some(profile.window),
@@ -3320,7 +3329,7 @@ impl DistributedResearchCoordinator {
                 )
             })?;
             let (seed, _train_fingerprint, _validation_fingerprint) =
-                alfars_lab::scheduler::prepare_distributed_mine_seed(request, data_env, research)?;
+                scheduler::prepare_distributed_mine_seed(request, data_env, research)?;
             let request_bytes = request.encode_canonical().map_err(|detail| {
                 distributed_error(DistributedResearchErrorCode::InvalidRequest, detail)
             })?;
@@ -3999,7 +4008,7 @@ impl DistributedResearchCoordinator {
         &mut self,
         lab: &mut AlfarsLab,
         id: &MiningWaveId,
-    ) -> Result<alfars_lab::FactorBatchReport, LabError> {
+    ) -> Result<FactorBatchReport, LabError> {
         let (current, spec, directed, manifest, dataset, existing_admission) = {
             let coordinator = &mut *self;
             let wave = coordinator.journal.waves.get(id).cloned().ok_or_else(|| {
@@ -4072,7 +4081,7 @@ impl DistributedResearchCoordinator {
                 ));
             }
             return match lab.result(&admission.factor_task_id)? {
-                alfars_lab::Report::FactorBatch(report)
+                Report::FactorBatch(report)
                     if Some(&report.warehouse_batch_id) == current.warehouse_batch_id.as_ref()
                         && admission.report_fingerprint.as_deref()
                             == Some(
@@ -4159,7 +4168,7 @@ impl DistributedResearchCoordinator {
         })?;
         for candidate in &directed {
             let (definition_id, _) =
-                alfars_lab::directed_definition(&candidate.expression, &spec.profile.market)?;
+                directed_definition(&candidate.expression, &spec.profile.market)?;
             if definition_id != candidate.definition_id {
                 return Err(distributed_error(
                     DistributedResearchErrorCode::Integrity,
@@ -4170,7 +4179,7 @@ impl DistributedResearchCoordinator {
                 alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
                 alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
             };
-            candidates.push(alfars_lab::FactorCandidateSpec {
+            candidates.push(FactorCandidateSpec {
                 name: format!("mined-{}-{direction}", candidate.definition_id),
                 tags: vec!["distributed-mine".to_string(), "gp".to_string()],
                 expression: candidate.expression.clone(),
@@ -4194,14 +4203,14 @@ impl DistributedResearchCoordinator {
             None,
             Some(format!("Distributed mining wave {id}")),
         )?;
-        let task_request = alfars_lab::FactorBatchTaskRequest::TestCohort(Box::new(request));
+        let task_request = FactorBatchTaskRequest::TestCohort(Box::new(request));
         let request_fingerprint =
             hash_canonical(b"alfars.mining-wave-factor-batch\0", &task_request)?;
-        let factor_task_id = alfars_lab::TaskId::new(format!("distributed-factor-batch-{id}"));
-        let graph = alfars_lab::TaskGraph {
-            tasks: vec![alfars_lab::TaskSpec {
+        let factor_task_id = TaskId::new(format!("distributed-factor-batch-{id}"));
+        let graph = TaskGraph {
+            tasks: vec![TaskSpec {
                 id: factor_task_id.clone(),
-                kind: alfars_lab::TaskKind::FactorBatchRun,
+                kind: TaskKind::FactorBatchRun,
                 inputs: vec![serde_json::to_string(&task_request).map_err(|error| {
                     distributed_error(
                         DistributedResearchErrorCode::Internal,
@@ -4209,8 +4218,8 @@ impl DistributedResearchCoordinator {
                     )
                 })?],
                 outputs: vec![format!("factor-batch:{request_fingerprint}")],
-                retry: alfars_lab::RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                retry: RetryPolicy {
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },
@@ -4218,7 +4227,7 @@ impl DistributedResearchCoordinator {
             }],
             edges: Vec::new(),
             version: "distributed-factor-batch-v1".to_string(),
-            concurrency_rules: vec![alfars_lab::ConcurrencyRule {
+            concurrency_rules: vec![scheduler::ConcurrencyRule {
                 task_id: factor_task_id.clone(),
                 resource: format!("factor-warehouse:{}", spec.research_namespace),
                 exclusive: true,
@@ -4292,7 +4301,7 @@ impl DistributedResearchCoordinator {
         }
         lab.execute_enqueued(&graph_id)?;
         let report = match lab.result(&graph_id)? {
-            alfars_lab::Report::FactorBatch(report) => report,
+            Report::FactorBatch(report) => report,
             _ => {
                 return Err(distributed_error(
                     DistributedResearchErrorCode::Integrity,
@@ -5672,10 +5681,7 @@ impl DistributedLab {
         coordinator.close_mining_discovery(lab, id)
     }
 
-    pub fn admit_mining_wave(
-        &mut self,
-        id: &MiningWaveId,
-    ) -> Result<alfars_lab::FactorBatchReport, LabError> {
+    pub fn admit_mining_wave(&mut self, id: &MiningWaveId) -> Result<FactorBatchReport, LabError> {
         let Self {
             lab,
             distributed_research,
@@ -5918,7 +5924,7 @@ mod tests {
     use alfars_audit::{AuditEngine, SignerHandle};
     use alfars_core::ids::StorageHandle;
     use alfars_core::time::{Date, DateRange, FrozenClock, TradingDate};
-    use alfars_lab::records::{ChronologicalFold, FactorDateRange};
+    use alfars_lab::legacy::task_graph::records::{ChronologicalFold, FactorDateRange};
     use alfars_mine::MineRunSourceDecl;
     use alfars_persistence::{PersistenceError, PersistenceStore};
     use alfars_warehouse::FactorWarehouseConfig;
@@ -8006,7 +8012,8 @@ mod tests {
             .min()
             .expect("authentic distributed Mine must recommend one retained expression");
 
-        let mut fixture = alfars_lab::real_opt_fixture::real_opt_fixture();
+        let mut fixture =
+            alfars_lab::legacy::opt_portfolio_legacy::real_opt_fixture::real_opt_fixture();
         let warehouse = fixture
             .lab
             .factor_warehouse_store()

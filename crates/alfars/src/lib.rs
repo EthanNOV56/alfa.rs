@@ -21,15 +21,16 @@ pub use alfars_risk as risk;
 pub use alfars_strat as strat;
 pub use alfars_warehouse as warehouse;
 
-pub use lab::{
+pub use lab::ResearchBundleError;
+pub use lab::legacy::research_bundle_legacy::{
     RESEARCH_BUNDLE_FORMAT, RESEARCH_BUNDLE_FORMAT_VERSION, RESEARCH_BUNDLE_ID_PREFIX,
     RESEARCH_BUNDLE_MEDIA_TYPE, ResearchBundleArchitecture, ResearchBundleCodeHash,
     ResearchBundleCodeHashRole, ResearchBundleComposition, ResearchBundleEdge,
     ResearchBundleEdgeRole, ResearchBundleEdgeTarget, ResearchBundleEndianness,
-    ResearchBundleError, ResearchBundleExecutionTarget, ResearchBundleImportReceipt,
-    ResearchBundleLimits, ResearchBundleManifest, ResearchBundleOperatingSystem,
-    ResearchBundleOwnerCodec, ResearchBundleOwnerDescriptor, ResearchBundleOwnerKind,
-    ResearchBundleProducer, ResearchBundleRoot, ResearchBundleRootRecord,
+    ResearchBundleExecutionTarget, ResearchBundleImportReceipt, ResearchBundleLimits,
+    ResearchBundleManifest, ResearchBundleOperatingSystem, ResearchBundleOwnerCodec,
+    ResearchBundleOwnerDescriptor, ResearchBundleOwnerKind, ResearchBundleProducer,
+    ResearchBundleRoot, ResearchBundleRootRecord,
 };
 pub use persistence::{
     PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
@@ -39,7 +40,10 @@ pub use persistence::{
 mod b23_public_surface_tests {
     use std::path::Path;
 
-    use crate::lab::{AlfarsLab, LabError, OptRunRecord};
+    use crate::lab::legacy::opt_portfolio_legacy::{LegacyLabOptExt, OptRunRecord};
+    use crate::lab::legacy::research_bundle_legacy::LegacyLabBundleExt;
+    use crate::lab::legacy::strat_legacy::LegacyLabStratExt;
+    use crate::lab::{AlfarsLab, LabError};
     use crate::strat::legacy::factor_warehouse::StratRecord;
     use crate::{
         ResearchBundleImportReceipt, ResearchBundleLimits, ResearchBundleManifest,
@@ -74,7 +78,7 @@ mod b23_public_surface_tests {
             usize,
         ) -> Result<ResearchBundleRootRecord, LabError> = AlfarsLab::reopen_research_bundle_root;
 
-        let rust = include_str!("../../../crates/alfars-lab/src/research_bundle.rs");
+        let rust = include_str!("../../../crates/alfars-lab/src/legacy/research_bundle_legacy.rs");
         let pybind = concat!(
             include_str!("../../../crates/alfars-py/src/lib.rs"),
             include_str!("../../../crates/alfars-py/src/bundle.rs"),

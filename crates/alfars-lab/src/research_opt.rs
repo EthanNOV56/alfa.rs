@@ -41,12 +41,11 @@ use alfars_risk::cov::masked::{
     estimate_masked_covariance, expand_to_dense,
 };
 
-use super::AlfarsLab;
-use super::error::LabError;
-use super::factor_matrix::eval_raw_factor_matrix;
-use super::scheduler::{factor_market_role, materialize_dataset_columns_on_demand};
-use super::strat_label::reject_label_only_ops;
-use super::t2_weights::{
+use crate::dataspec::factor_record::{factor_market_role, materialize_dataset_columns_on_demand};
+use crate::error::LabError;
+use crate::factor_matrix::{eval_lagged_expr_aligned, eval_raw_factor_matrix};
+use crate::session::AlfarsLab;
+use crate::t2_weights::{
     ExplicitRebalance, ExplicitWeightsReport, ExplicitWeightsRequest, check_lookahead,
     decode_states, format_ymd, load_optional_adv_plane, load_or_build_market,
     resolve_market_dataset, select_execution_prices, summarize_backtest,
@@ -850,65 +849,6 @@ fn align_lagged_plane(
     Ok(out)
 }
 
-/// Evaluate a field or Expr DSL expression strictly lagged by 1 session (`out[t] = raw[t - 1]`).
-pub(crate) fn eval_lagged_expr_aligned(
-    lab: &mut AlfarsLab,
-    dates: &[TradingDate],
-    instruments: &[InstrumentId],
-    expr: &str,
-    max_bytes: u64,
-    max_threads: Option<usize>,
-) -> Result<Vec<f64>, LabError> {
-    let trimmed = expr.trim();
-    let raw = if let Some(chain) = lab.field_universe_chain(trimmed) {
-        for def in &chain {
-            reject_label_only_ops(&def.expr)?;
-        }
-        crate::factor_matrix::eval_universe_mask_matrix(lab, trimmed, max_bytes, max_threads)?
-    } else {
-        reject_label_only_ops(trimmed)?;
-        eval_raw_factor_matrix(
-            lab,
-            trimmed,
-            "long",
-            None,
-            None,
-            "CN",
-            max_bytes,
-            max_threads,
-        )?
-    };
-    let n_dates = dates.len();
-    let n_assets = instruments.len();
-    let raw_d: HashMap<TradingDate, usize> = raw
-        .dates
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, d)| (d, i))
-        .collect();
-    let raw_i: HashMap<InstrumentId, usize> = raw
-        .instruments
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, id)| (id, i))
-        .collect();
-    let raw_cols = raw.instruments.len();
-    let mut lagged = vec![f64::NAN; n_dates * n_assets];
-    for t in 1..n_dates {
-        let Some(&sr) = raw_d.get(&dates[t - 1]) else {
-            continue;
-        };
-        for (a, id) in instruments.iter().enumerate() {
-            if let Some(&sc) = raw_i.get(id) {
-                lagged[t * n_assets + a] = raw.values[sr * raw_cols + sc];
-            }
-        }
-    }
-    Ok(lagged)
-}
-
 /// Evaluate unlagged `close` prices aligned to `(dates, instruments)` strictly <= cutoff,
 /// then compute daily close-to-close returns (`ret[s] = close[s]/close[s-1] - 1` for `s >= 1`).
 /// When solving day `t`, only rows `s < t` (strictly `<= dates[t - 1]`) are ever accessed.
@@ -1018,7 +958,7 @@ fn preload_bare_lagged_fields(
         })
         .collect();
 
-    let Some(env) = lab.data_env.as_mut() else {
+    let Some(env) = lab.data_env_mut() else {
         return Ok((lagged_map, None));
     };
     for (instrument, symbol) in instruments.iter().zip(symbols) {

@@ -26,17 +26,17 @@ pub use alfars_warehouse::declarative::{
     has_overlapping_tested_window, transition_lifecycle,
 };
 
-use super::AlfarsLab;
-use super::error::LabError;
-use super::factor_corr::{
+use crate::dataspec::factor_record::FactorValueRecord;
+use crate::error::LabError;
+use crate::factor_corr::{
     FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix,
 };
-use super::factor_matrix::{FactorMatrixCandidate, FactorMatrixRequest, run_factor_matrix};
-use super::records::FactorValueRecord;
-use super::t2_weights::{
+use crate::factor_matrix::{FactorMatrixCandidate, FactorMatrixRequest, run_factor_matrix};
+use crate::session::AlfarsLab;
+use crate::t2_weights::{
     ExplicitExecution, ExplicitRebalance, QuantileBacktestRequest, run_quantile_backtest,
 };
-use super::trial_ledger::{FactorTrialRecord, TrialLedgerMode, TrialScopeKey, TrialSplitRole};
+use crate::trial_ledger::{FactorTrialRecord, TrialLedgerMode, TrialScopeKey, TrialSplitRole};
 
 mod diag;
 
@@ -189,8 +189,8 @@ impl<'a> LabWindowGuard<'a> {
         end_date: Date,
         fallback_start: Date,
     ) -> Result<Self, LabError> {
-        let orig_cutoff = lab.cutoff;
-        let orig_data_range = lab.data_range;
+        let orig_cutoff = lab.epoch_snapshot().map(|(ts, _)| ts);
+        let orig_data_range = lab.data_range();
         let end_ts = end_of_day_timestamp(end_date)?;
         let clamped_cutoff = match orig_cutoff {
             Some(c) if c < end_ts => Some(c),
@@ -393,7 +393,7 @@ pub fn run_declarative_test_batch(
     // 1. Require active lab.cutoff upfront (fail-closed) & strictly validate Train-only eval_window.
     // Note: AlfarsLab stores cutoff as exclusive next-day midnight ((d + 1) * 86_400_000_000),
     // so subtracting 1 microsecond recovers the exact inclusive cutoff date (matching audit_truncation).
-    let Some(cutoff_ts) = lab.cutoff else {
+    let Some(cutoff_ts) = lab.epoch_snapshot().map(|(ts, _)| ts) else {
         return Err(LabError::Internal(
             "FactorWarehouse test_batch requires an active research cutoff (set_cutoff / cutoff=...)"
                 .into(),
@@ -1428,7 +1428,7 @@ fn resolve_and_enforce_train_window(
             validate_iso_date(s, "window[0]")?,
             validate_iso_date(e, "window[1]")?,
         )
-    } else if let Some(dr) = lab.data_range {
+    } else if let Some(dr) = lab.data_range() {
         let s = NaiveDate::try_from(dr.start())
             .map_err(|e| LabError::Internal(format!("invalid data_range start: {e}")))?;
         let mut e = NaiveDate::try_from(dr.end())
@@ -1503,7 +1503,7 @@ fn snap_window_end_to_trading_session(
     raw_win_end: Date,
     cutoff_ts: Timestamp,
 ) -> Result<Date, LabError> {
-    let Some(env) = lab.data_env.as_ref() else {
+    let Some(env) = lab.data_env() else {
         return Ok(raw_win_end);
     };
     let Ok(calendar) = env.env.bound_calendar() else {

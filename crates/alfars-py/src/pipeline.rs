@@ -3055,9 +3055,7 @@ fn run_pipeline_impl(
     inference_window: Option<&Bound<'_, PyAny>>,
     max_threads: Option<usize>,
     run_backtest: bool,
-    precomputed_factors: Option<
-        &HashMap<(Option<String>, String), alfars_lab::records::FactorValueRecord>,
-    >,
+    precomputed_factors: Option<&HashMap<(Option<String>, String), alfars_lab::FactorValueRecord>>,
     strategy_name_override: Option<&str>,
     store_lab_ref: bool,
 ) -> PyResult<PyPipelineRun> {
@@ -3427,13 +3425,11 @@ pub(crate) fn run_pipelines_for_lab(
         let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
         Arc::clone(&py_lab_ref.inner)
     };
-    let shared_cache: HashMap<(Option<String>, String), alfars_lab::records::FactorValueRecord> =
-        py.detach(move || {
+    let shared_cache: HashMap<(Option<String>, String), alfars_lab::FactorValueRecord> = py
+        .detach(move || {
             let mut guard = checked_lab(&inner_arc)?;
-            let mut cache: HashMap<
-                (Option<String>, String),
-                alfars_lab::records::FactorValueRecord,
-            > = HashMap::new();
+            let mut cache: HashMap<(Option<String>, String), alfars_lab::FactorValueRecord> =
+                HashMap::new();
             for (mask_opt, expr_set) in grouped_exprs {
                 if expr_set.is_empty() {
                     continue;

@@ -3,7 +3,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyTuple};
 
 use alfars_core::time::{DateRange, Timestamp};
-use alfars_lab::RetryPolicy;
+use alfars_lab::legacy::execution_legacy::{PaperReport, PaperSession};
+use alfars_lab::legacy::task_graph::{BacktestRunRecord, ErrorClass, RetryPolicy};
 
 use super::factor::PyBacktestReport;
 use super::portfolio::{PyBook, PyBookInner};
@@ -20,12 +21,12 @@ pub struct PyBacktestRunRecord {
 
 #[derive(Clone)]
 pub(super) enum PyBacktestRunRecordInner {
-    Legacy(Box<alfars_lab::records::BacktestRunRecord>),
+    Legacy(Box<BacktestRunRecord>),
     Account(Box<alfars_executor::legacy::account_matrix::AccountBacktestRecord>),
 }
 
-impl From<alfars_lab::records::BacktestRunRecord> for PyBacktestRunRecordInner {
-    fn from(value: alfars_lab::records::BacktestRunRecord) -> Self {
+impl From<BacktestRunRecord> for PyBacktestRunRecordInner {
+    fn from(value: BacktestRunRecord) -> Self {
         Self::Legacy(Box::new(value))
     }
 }
@@ -654,7 +655,7 @@ impl PyBacktestConfig {
             vec![format!("account-backtest-result-{fingerprint}")],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: alfars_core::time::Duration::from_micros(0),
                 },
@@ -702,7 +703,7 @@ impl PyReconcileConfig {
             vec!["reconcile-output".into()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: alfars_core::time::Duration::from_micros(0),
                 },
@@ -767,7 +768,7 @@ impl PyExecutionReconcileReport {
 /// Stateful paper-trading execution session handle emitting simulated fills until closed.
 #[pyclass(name = "PaperSession")]
 pub struct PyPaperSession {
-    pub inner: Option<alfars_lab::PaperSession>,
+    pub inner: Option<PaperSession>,
 }
 
 #[pymethods]
@@ -812,7 +813,7 @@ impl PyPaperSession {
 #[pyclass(name = "PaperReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyPaperReport {
-    pub inner: alfars_lab::PaperReport,
+    pub inner: PaperReport,
 }
 
 #[pymethods]

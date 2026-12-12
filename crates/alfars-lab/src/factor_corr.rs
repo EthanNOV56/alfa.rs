@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{ResearchCutoff, TradingDate};
 
-use super::AlfarsLab;
-use super::error::LabError;
-use super::factor_postprocess::PostprocessMask;
-use super::records::FactorValueRecord;
+use crate::dataspec::factor_record::FactorValueRecord;
+use crate::error::LabError;
+use crate::factor_postprocess::PostprocessMask;
 use crate::parallel::Workers;
+use crate::session::AlfarsLab;
 
 /// Correlation estimator used per cross-sectional trade date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

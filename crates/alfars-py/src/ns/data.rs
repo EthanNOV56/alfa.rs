@@ -9,9 +9,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use alfars_core::time::{Date, DateRange, Timestamp};
-use alfars_lab::{
-    AlfarsLab, ErrorClass, LabError, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+use alfars_lab::legacy::task_graph::{
+    ErrorClass, LegacyLabTaskGraphExt, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
 };
+use alfars_lab::{AlfarsLab, LabError};
 
 use crate::conversions::{
     lab_err, naive_date_to_temporal, normalize_naive_date, parse_window_pair,

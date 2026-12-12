@@ -23,22 +23,19 @@ use crate::Sha256Hasher as Sha256;
 use serde::{Deserialize, Serialize};
 
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::time::{Date, DateRange, Frequency, TradingDate};
+use alfars_core::time::{
+    Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
+};
 use alfars_data::FieldName;
-use alfars_data::legacy::research::LegacyResearchEnvExt;
 use alfars_data::storage::sources::tushare::hive::checked_partition_file;
 use alfars_data::storage::sources::tushare::source::TushareProduct;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use alfars_persistence::compress::{CompressionLevel, compress_block, decompress_block_exact};
 
-use super::AlfarsLab;
-use super::error::LabError;
-use super::factor_postprocess::{
-    IndustrySpec, MissingIndustryPolicy, PostprocessConfig, RegressWeightSpec, SizeSpec,
-    StandardizeSpec, WinsorizeSpec,
-};
-use super::records::FactorValueRecord;
-use super::scheduler::FactorDataRefs;
+use crate::dataspec::factor_record::{FactorDataRefs, FactorValueRecord, date_to_ymd_i64};
+use crate::error::LabError;
+use crate::session::AlfarsLab;
+pub use crate::session::{IndustrySpec, SessionSourceDigestCache};
 
 const AFAC_MAGIC: &[u8; 4] = b"AFAC";
 const AFAC_VERSION: u32 = 1;
@@ -66,29 +63,145 @@ const TUSHARE_DAILY_BASIC_COLUMNS: [&str; 15] = [
     "circ_mv",
 ];
 
-/// Session-scoped memo of `(stat_signature, content_sha256)` for source trees
-/// and PIT Shenwan snapshot digests. Always cleared on `close()` and
-/// `clear_session_caches()`, and automatically re-hashed whenever any file's
-/// `(len, mtime, ctime, ino)` changes mid-session.
-#[derive(Default)]
-pub struct SessionSourceDigestCache {
-    entries: BTreeMap<String, (String, String)>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WinsorizeSpec {
+    /// Scaled MAD: clamp to `[median - k * 1.4826 * MAD, median + k * 1.4826 * MAD]`.
+    Mad(f64),
+    /// Standard deviation: clamp to `[mean - k * std, mean + k * std]`.
+    Sigma(f64),
+    /// Cross-sectional empirical quantile clipping `[q_lo, q_hi]`.
+    Quantile(f64, f64),
 }
 
-impl SessionSourceDigestCache {
-    pub fn clear(&mut self) {
-        self.entries.clear();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeSpec {
+    CircMv,
+    TotalMv,
+    CircMvNl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegressWeightSpec {
+    Ols,
+    SqrtMv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingIndustryPolicy {
+    Drop,
+    OtherBucket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandardizeSpec {
+    ZScore,
+    Rank,
+    RankGauss,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostprocessConfig {
+    pub winsorize: Option<WinsorizeSpec>,
+    pub industry: Option<IndustrySpec>,
+    pub size: Option<SizeSpec>,
+    pub weights: RegressWeightSpec,
+    pub missing_industry: MissingIndustryPolicy,
+    pub standardize: Option<StandardizeSpec>,
+}
+
+impl Default for PostprocessConfig {
+    fn default() -> Self {
+        Self {
+            winsorize: Some(WinsorizeSpec::Mad(5.0)),
+            industry: Some(IndustrySpec::SwL1),
+            size: Some(SizeSpec::CircMv),
+            weights: RegressWeightSpec::Ols,
+            missing_industry: MissingIndustryPolicy::Drop,
+            standardize: Some(StandardizeSpec::ZScore),
+        }
+    }
+}
+
+impl PostprocessConfig {
+    pub fn validate(&self) -> Result<(), LabError> {
+        if let Some(w) = self.winsorize {
+            match w {
+                WinsorizeSpec::Mad(k) | WinsorizeSpec::Sigma(k) => {
+                    if !k.is_finite() || k <= 0.0 {
+                        return Err(LabError::Internal(format!(
+                            "winsorize threshold must be finite positive (got {k})"
+                        )));
+                    }
+                }
+                WinsorizeSpec::Quantile(lo, hi) => {
+                    if !lo.is_finite()
+                        || !hi.is_finite()
+                        || !(0.0..=1.0).contains(&lo)
+                        || !(0.0..=1.0).contains(&hi)
+                        || lo >= hi
+                    {
+                        return Err(LabError::Internal(format!(
+                            "winsorize quantile bounds must satisfy 0 <= lo < hi <= 1 (got {lo}, {hi})"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn get(&self, slot: &str, stat_sig: &str) -> Option<&str> {
-        self.entries
-            .get(slot)
-            .filter(|(sig, _)| sig == stat_sig)
-            .map(|(_, digest)| digest.as_str())
+    pub fn canonical_label(&self) -> String {
+        let w = match self.winsorize {
+            None => "none".to_string(),
+            Some(WinsorizeSpec::Mad(k)) => format!("mad({k:.3})"),
+            Some(WinsorizeSpec::Sigma(k)) => format!("sigma({k:.3})"),
+            Some(WinsorizeSpec::Quantile(lo, hi)) => format!("quantile({lo:.4},{hi:.4})"),
+        };
+        let ind = match self.industry {
+            None => "none",
+            Some(IndustrySpec::SwL1) => "sw_l1",
+            Some(IndustrySpec::SwL2) => "sw_l2",
+        };
+        let sz = match self.size {
+            None => "none",
+            Some(SizeSpec::CircMv) => "log_circ_mv",
+            Some(SizeSpec::TotalMv) => "log_total_mv",
+            Some(SizeSpec::CircMvNl) => "log_circ_mv_nl",
+        };
+        let wt = match self.weights {
+            RegressWeightSpec::Ols => "ols",
+            RegressWeightSpec::SqrtMv => "sqrt_mv",
+        };
+        let miss = match self.missing_industry {
+            MissingIndustryPolicy::Drop => "drop",
+            MissingIndustryPolicy::OtherBucket => "other",
+        };
+        let std_s = match self.standardize {
+            None => "none",
+            Some(StandardizeSpec::ZScore) => "zscore",
+            Some(StandardizeSpec::Rank) => "rank",
+            Some(StandardizeSpec::RankGauss) => "rank_gauss",
+        };
+        format!("postprocess(w={w},ind={ind},size={sz},wt={wt},miss={miss},std={std_s})")
     }
 
-    fn insert(&mut self, slot: String, stat_sig: String, digest: String) {
-        self.entries.insert(slot, (stat_sig, digest));
+    pub(crate) fn mv_field(&self) -> Option<&'static str> {
+        match self.size {
+            Some(SizeSpec::CircMv | SizeSpec::CircMvNl) => Some("circ_mv"),
+            Some(SizeSpec::TotalMv) => Some("total_mv"),
+            None => match self.weights {
+                RegressWeightSpec::SqrtMv => Some("circ_mv"),
+                RegressWeightSpec::Ols => None,
+            },
+        }
+    }
+
+    pub(crate) fn size_term_count(&self) -> usize {
+        match self.size {
+            None => 0,
+            Some(SizeSpec::CircMv | SizeSpec::TotalMv) => 1,
+            Some(SizeSpec::CircMvNl) => 2,
+        }
     }
 }
 
@@ -551,7 +664,7 @@ fn hash_file_list_content(
         }
     }
     let stat_sig = hex_digest(stat_hasher.finalize());
-    if let Some(cached) = lab.source_digest_cache.get(&slot, &stat_sig) {
+    if let Some(cached) = lab.source_digest_cache().get(&slot, &stat_sig) {
         return Ok(cached.to_string());
     }
 
@@ -610,7 +723,7 @@ fn hash_file_list_content(
         }
     }
     let content_digest = hex_digest(content_hasher.finalize());
-    lab.source_digest_cache
+    lab.source_digest_cache_mut()
         .insert(slot, stat_sig, content_digest.clone());
     Ok(content_digest)
 }
@@ -722,45 +835,10 @@ fn tushare_table_digest(
     hash_file_list_content(lab, slot, &labeled_paths, max_threads)
 }
 
-fn tushare_observation_snapshot(
-    tushare_root: &str,
-    prereq_tables: &[&str],
-) -> Result<BTreeMap<String, String>, LabError> {
-    use alfars_data::legacy::research::lake_lock::{FetchState, get_str};
-
-    let state_path = Path::new(tushare_root).join("_fetch_state.json");
-    let state = FetchState::load(&state_path).map_err(|e| {
-        LabError::Internal(format!(
-            "Tushare fetch state {} is unavailable: {e:#}",
-            state_path.display()
-        ))
-    })?;
-    let mut snapshot = BTreeMap::new();
-    for &table in prereq_tables {
-        let entry = state.tables.get(table).ok_or_else(|| {
-            LabError::Internal(format!("Tushare prerequisite {table} has no fetch state"))
-        })?;
-        if entry.contains_key("pending_run") {
-            return Err(LabError::Internal(format!(
-                "Tushare prerequisite {table} has a durable pending run; reads are blocked until it completes"
-            )));
-        }
-        let observed = get_str(entry, "last_observed_at").ok_or_else(|| {
-            LabError::Internal(format!(
-                "Tushare prerequisite {table} has no last_observed_at"
-            ))
-        })?;
-        if observed.trim().is_empty() {
-            return Err(LabError::Internal(format!(
-                "Tushare prerequisite {table} has empty last_observed_at"
-            )));
-        }
-        snapshot.insert(table.to_string(), observed);
-    }
-    Ok(snapshot)
-}
-
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "content-addressed source digest mirrors cache key inputs"
+)]
 fn dataset_source_digest(
     lab: &mut AlfarsLab,
     dataset_name: &str,
@@ -770,6 +848,7 @@ fn dataset_source_digest(
     max_threads: Option<usize>,
     daily_basic_only: bool,
 ) -> Result<Option<(String, Option<String>)>, LabError> {
+    let tushare_hooks = lab.tushare_hooks();
     let (
         tushare_info,
         generic_root,
@@ -777,10 +856,10 @@ fn dataset_source_digest(
         code_change_catalog_sha,
         source_meta_digest,
     ) = {
-        let Some(data_env) = lab.data_env.as_ref() else {
+        let Some(data_env) = lab.data_env() else {
             return Ok(None);
         };
-        if data_env.onboarding_inputs.is_some() {
+        if data_env.has_onboarding_inputs() {
             return Ok(None);
         }
         let Some(source_name) = data_env.env.dataset_sources.get(dataset_name).cloned() else {
@@ -796,21 +875,15 @@ fn dataset_source_digest(
             (root.clone(), prod)
         });
         let generic = data_env.env.source_roots.get(&source_name).cloned();
-        let ch_snap = data_env
-            .env
-            .code_history_snapshot(
+        let (ccc_sha, ch_digest) = if let Some(hooks) = tushare_hooks.as_ref() {
+            hooks.tushare_code_history_tag(
+                data_env,
                 &source_name,
-                Some(alfars_core::time::Timestamp::from_micros(cutoff_micros)),
-            )
-            .map_err(|e| LabError::Internal(format!("factor cache code history: {e:?}")))?;
-        let ch_digest = match ch_snap {
-            Some(snap) => Some(hash_json(&snap)?),
-            None => None,
+                Timestamp::from_micros(cutoff_micros),
+            )?
+        } else {
+            (None, None)
         };
-        let ccc_sha = data_env
-            .env
-            .code_change_catalog(&source_name)
-            .map(|c| c.content_sha256().to_string());
         let schema_map_entries: Vec<(String, String, String, String, String)> = data_env
             .env
             .source_schema_maps
@@ -856,6 +929,12 @@ fn dataset_source_digest(
     };
 
     if let Some((root, product)) = tushare_info {
+        let hooks = tushare_hooks.as_ref().ok_or_else(|| {
+            LabError::Internal(
+                "Tushare source digest requires Tushare legacy hooks (bind via AlfarsLab.from_config)"
+                    .into(),
+            )
+        })?;
         let basic_table: Option<&str> = match product {
             TushareProduct::Stock => Some("stock_basic"),
             TushareProduct::Fund => Some("fund_basic"),
@@ -864,7 +943,9 @@ fn dataset_source_digest(
                     .join("hive")
                     .join("cb_basic.parquet")
                     .exists();
-                let has_cb_basic_state = tushare_observation_snapshot(&root, &["cb_basic"]).is_ok();
+                let has_cb_basic_state = hooks
+                    .tushare_observation_snapshot(&root, &["cb_basic"])
+                    .is_ok();
                 if has_cb_basic_file && has_cb_basic_state {
                     Some("cb_basic")
                 } else {
@@ -899,7 +980,7 @@ fn dataset_source_digest(
         }
         // F3.1: Match TushareHiveSource's pending_run & before/after observation_snapshot
         // fence so cache lookups never bypass durable writer locks or hash torn updates.
-        let obs_before = tushare_observation_snapshot(&root, &prereqs)?;
+        let obs_before = hooks.tushare_observation_snapshot(&root, &prereqs)?;
 
         let mut table_digests: BTreeMap<String, String> = BTreeMap::new();
         if let Some(bt) = basic_table {
@@ -933,7 +1014,7 @@ fn dataset_source_digest(
             );
         }
 
-        let obs_after = tushare_observation_snapshot(&root, &prereqs)?;
+        let obs_after = hooks.tushare_observation_snapshot(&root, &prereqs)?;
         if obs_after != obs_before {
             return Err(LabError::Internal(
                 "Tushare fetch state changed while computing factor cache source digest".into(),
@@ -993,10 +1074,10 @@ pub fn compute_raw_factor_cache_key(
     max_threads: Option<usize>,
 ) -> Result<Option<String>, LabError> {
     let (calendar_lineage_json, ymds, instruments, datasets_by_field_group) = {
-        let Some(data_env) = lab.data_env.as_ref() else {
+        let Some(data_env) = lab.data_env() else {
             return Ok(None);
         };
-        if data_env.onboarding_inputs.is_some() {
+        if data_env.has_onboarding_inputs() {
             return Ok(None);
         }
         let cal = data_env
@@ -1215,10 +1296,10 @@ pub fn compute_postprocess_mv_source_digest(
     max_threads: Option<usize>,
 ) -> Result<Option<String>, LabError> {
     let (dataset_name, cal_tuple, ymds) = {
-        let Some(data_env) = lab.data_env.as_ref() else {
+        let Some(data_env) = lab.data_env() else {
             return Ok(None);
         };
-        if data_env.onboarding_inputs.is_some() {
+        if data_env.has_onboarding_inputs() {
             return Ok(None);
         }
         let binding = data_env
@@ -1357,18 +1438,23 @@ pub fn compute_postprocess_cache_key(
 pub fn cached_pit_shenwan_source_digest(
     lab: &mut AlfarsLab,
     dates: &[TradingDate],
-    cutoff: alfars_core::time::Timestamp,
+    cutoff: Timestamp,
     ind_spec: IndustrySpec,
 ) -> Result<String, LabError> {
-    use alfars_core::time::{ResearchCtx, ResearchCutoff, VisibilityCtx};
-    use alfars_data::legacy::research::universe::ShenwanLevel;
-
-    let level = match ind_spec {
-        IndustrySpec::SwL1 => ShenwanLevel::L1,
-        IndustrySpec::SwL2 => ShenwanLevel::L2,
+    let hooks = lab.tushare_hooks().ok_or_else(|| {
+        LabError::Internal(format!(
+            "postprocess universe lake for industry={ind_spec:?}: Tushare legacy hooks unavailable \
+             (hint: Shenwan industry neutralization requires a configured Tushare lake; \
+             on non-equity or Parquet/DataFrame labs, pass `industry=None, size=None` \
+             and optionally custom `neutralize=[...]`)"
+        ))
+    })?;
+    let level_tag = match ind_spec {
+        IndustrySpec::SwL1 => "L1",
+        IndustrySpec::SwL2 => "L2",
     };
     let (slot, stat_sig) = {
-        let data_env = lab.data_env.as_ref().ok_or_else(|| {
+        let data_env = lab.data_env().ok_or_else(|| {
             LabError::Internal("postprocess requires AlfarsLab.from_config".into())
         })?;
         let cal_source = data_env
@@ -1390,26 +1476,18 @@ pub fn cached_pit_shenwan_source_digest(
             let civil = Date::try_from(*d).map_err(|e| {
                 LabError::Internal(format!("postprocess invalid trading date: {e}"))
             })?;
-            if super::t2_weights::date_to_ymd_i64(civil) < 20_211_213 {
+            if date_to_ymd_i64(civil) < 20_211_213 {
                 need_sw2014 = true;
             } else {
                 need_sw2021 = true;
             }
         }
-        let ccc_sha = data_env
-            .env
-            .code_change_catalog(&cal_source)
-            .map_or("none", |c| c.content_sha256());
-        let ch_snap = data_env
-            .env
-            .code_history_snapshot(&cal_source, Some(cutoff))
-            .map_err(|e| LabError::Internal(format!("postprocess code history: {e:?}")))?;
-        let ch_tag = match ch_snap {
-            Some(snap) => hash_json(&snap)?,
-            None => "none".to_string(),
-        };
+        let (ccc_sha_opt, ch_tag_opt) =
+            hooks.tushare_code_history_tag(data_env, &cal_source, cutoff)?;
+        let ccc_sha = ccc_sha_opt.as_deref().unwrap_or("none");
+        let ch_tag = ch_tag_opt.as_deref().unwrap_or("none");
         let slot = format!(
-            "pit-shenwan:{tushare_root}:{}:{level:?}:{}:{}:{ccc_sha}:{ch_tag}",
+            "pit-shenwan:{tushare_root}:{}:{level_tag}:{}:{}:{ccc_sha}:{ch_tag}",
             cutoff.micros(),
             u8::from(need_sw2014),
             u8::from(need_sw2021)
@@ -1443,23 +1521,17 @@ pub fn cached_pit_shenwan_source_digest(
         (slot, hex_digest(h.finalize()))
     };
 
-    if let Some(cached) = lab.source_digest_cache.get(&slot, &stat_sig) {
+    if let Some(cached) = lab.source_digest_cache().get(&slot, &stat_sig) {
         return Ok(cached.to_string());
     }
 
     let research_ctx = ResearchCtx::new(ResearchCutoff::at(cutoff), 0);
-    let vis = VisibilityCtx::Research(research_ctx);
-    let lake = lab
-        .data_env
-        .as_ref()
-        .ok_or_else(|| LabError::Internal("postprocess requires AlfarsLab.from_config".into()))?
-        .env
-        .universe_lake_as_of(Some(cutoff))
-        .map_err(|e| LabError::Internal(format!("postprocess universe lake: {e}")))?;
-    let digest = lake
-        .pit_shenwan_source_digest(&vis, dates, level)
-        .map_err(|e| LabError::Internal(format!("postprocess PIT Shenwan industry: {e}")))?;
-    lab.source_digest_cache
+    let data_env = lab
+        .data_env()
+        .ok_or_else(|| LabError::Internal("postprocess requires AlfarsLab.from_config".into()))?;
+    let digest =
+        hooks.pit_shenwan_source_digest(data_env, cutoff, research_ctx, dates, ind_spec)?;
+    lab.source_digest_cache_mut()
         .insert(slot, stat_sig, digest.clone());
     Ok(digest)
 }

@@ -23,209 +23,34 @@ use rayon::prelude::*;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{
-    DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate, VisibilityCtx,
+    DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
 use alfars_data::PanelPriceBasis;
-use alfars_data::legacy::research::LegacyResearchEnvExt;
-use alfars_data::legacy::research::universe::ShenwanLevel;
 use alfars_expr::kernels::cs::{
     CsStandardizeMode, CsWinsorizeMode, FwlRowBasis, standardize_row_in_place,
     winsorize_row_in_place,
 };
+use alfars_strat::StratError;
 
-use super::AlfarsLab;
-use super::error::LabError;
-use super::factor_cache;
-use super::records::FactorValueRecord;
-use super::scheduler::{LabDataEnv, factor_market_role};
-use super::t2_weights::resolve_symbols;
+use crate::dataspec::factor_record::{
+    FactorValueRecord, LabDataEnv, factor_market_role, materialize_dataset_columns_on_demand,
+};
+use crate::error::LabError;
+use crate::factor_cache;
+pub use crate::factor_cache::{
+    MissingIndustryPolicy, PostprocessConfig, RegressWeightSpec, SizeSpec, StandardizeSpec,
+    WinsorizeSpec,
+};
+use crate::factor_matrix::{
+    eval_raw_factor_matrix, eval_universe_mask_matrix, reject_label_only_ops,
+};
 use crate::parallel::{ResearchPool, Workers};
+use crate::session::{AlfarsLab, resolve_symbols};
+pub use crate::session::{CachedPostprocessContext, IndustrySpec, SessionCachedPostprocess};
 
 const POSTPROCESS_FIXED_SLACK_BYTES: u64 = 64 * 1024 * 1024;
 
 type PostprocessChunkOutput = (Vec<Option<f64>>, Vec<Option<MissingReason>>);
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum WinsorizeSpec {
-    /// Scaled MAD: clamp to `[median - k * 1.4826 * MAD, median + k * 1.4826 * MAD]`.
-    Mad(f64),
-    /// Standard deviation: clamp to `[mean - k * std, mean + k * std]`.
-    Sigma(f64),
-    /// Cross-sectional empirical quantile clipping `[q_lo, q_hi]`.
-    Quantile(f64, f64),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndustrySpec {
-    SwL1,
-    SwL2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeSpec {
-    CircMv,
-    TotalMv,
-    CircMvNl,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegressWeightSpec {
-    Ols,
-    SqrtMv,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissingIndustryPolicy {
-    Drop,
-    OtherBucket,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StandardizeSpec {
-    ZScore,
-    Rank,
-    RankGauss,
-}
-
-#[derive(Debug, Clone)]
-pub struct PostprocessConfig {
-    pub winsorize: Option<WinsorizeSpec>,
-    pub industry: Option<IndustrySpec>,
-    pub size: Option<SizeSpec>,
-    pub weights: RegressWeightSpec,
-    pub missing_industry: MissingIndustryPolicy,
-    pub standardize: Option<StandardizeSpec>,
-}
-
-impl Default for PostprocessConfig {
-    fn default() -> Self {
-        Self {
-            winsorize: Some(WinsorizeSpec::Mad(5.0)),
-            industry: Some(IndustrySpec::SwL1),
-            size: Some(SizeSpec::CircMv),
-            weights: RegressWeightSpec::Ols,
-            missing_industry: MissingIndustryPolicy::Drop,
-            standardize: Some(StandardizeSpec::ZScore),
-        }
-    }
-}
-
-impl PostprocessConfig {
-    pub fn validate(&self) -> Result<(), LabError> {
-        if let Some(w) = self.winsorize {
-            match w {
-                WinsorizeSpec::Mad(k) | WinsorizeSpec::Sigma(k) => {
-                    if !k.is_finite() || k <= 0.0 {
-                        return Err(LabError::Internal(format!(
-                            "winsorize threshold must be finite positive (got {k})"
-                        )));
-                    }
-                }
-                WinsorizeSpec::Quantile(lo, hi) => {
-                    if !lo.is_finite()
-                        || !hi.is_finite()
-                        || !(0.0..=1.0).contains(&lo)
-                        || !(0.0..=1.0).contains(&hi)
-                        || lo >= hi
-                    {
-                        return Err(LabError::Internal(format!(
-                            "winsorize quantile bounds must satisfy 0 <= lo < hi <= 1 (got {lo}, {hi})"
-                        )));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn canonical_label(&self) -> String {
-        let w = match self.winsorize {
-            None => "none".to_string(),
-            Some(WinsorizeSpec::Mad(k)) => format!("mad({k:.3})"),
-            Some(WinsorizeSpec::Sigma(k)) => format!("sigma({k:.3})"),
-            Some(WinsorizeSpec::Quantile(lo, hi)) => format!("quantile({lo:.4},{hi:.4})"),
-        };
-        let ind = match self.industry {
-            None => "none",
-            Some(IndustrySpec::SwL1) => "sw_l1",
-            Some(IndustrySpec::SwL2) => "sw_l2",
-        };
-        let sz = match self.size {
-            None => "none",
-            Some(SizeSpec::CircMv) => "log_circ_mv",
-            Some(SizeSpec::TotalMv) => "log_total_mv",
-            Some(SizeSpec::CircMvNl) => "log_circ_mv_nl",
-        };
-        let wt = match self.weights {
-            RegressWeightSpec::Ols => "ols",
-            RegressWeightSpec::SqrtMv => "sqrt_mv",
-        };
-        let miss = match self.missing_industry {
-            MissingIndustryPolicy::Drop => "drop",
-            MissingIndustryPolicy::OtherBucket => "other",
-        };
-        let std_s = match self.standardize {
-            None => "none",
-            Some(StandardizeSpec::ZScore) => "zscore",
-            Some(StandardizeSpec::Rank) => "rank",
-            Some(StandardizeSpec::RankGauss) => "rank_gauss",
-        };
-        format!("postprocess(w={w},ind={ind},size={sz},wt={wt},miss={miss},std={std_s})")
-    }
-
-    fn mv_field(&self) -> Option<&'static str> {
-        match self.size {
-            Some(SizeSpec::CircMv | SizeSpec::CircMvNl) => Some("circ_mv"),
-            Some(SizeSpec::TotalMv) => Some("total_mv"),
-            None => match self.weights {
-                RegressWeightSpec::SqrtMv => Some("circ_mv"),
-                RegressWeightSpec::Ols => None,
-            },
-        }
-    }
-
-    fn size_term_count(&self) -> usize {
-        match self.size {
-            None => 0,
-            Some(SizeSpec::CircMv | SizeSpec::TotalMv) => 1,
-            Some(SizeSpec::CircMvNl) => 2,
-        }
-    }
-}
-
-pub struct CachedPostprocessContext {
-    /// Strictly 1-session lagged market-cap values (`row t` holds `mv[t - 1]`; `row 0` is `NaN`).
-    pub lagged_mv: Option<Vec<f64>>,
-    /// Exact `StablePanelVersion` fingerprint of the materialized MV role (for cache provenance).
-    pub mv_panel_version: Option<String>,
-    /// Content-bound source digest of the MV inputs (used to detect mid-session disk mutations).
-    pub mv_source_digest: Option<String>,
-    /// Strictly 1-session lagged PIT Shenwan industry bucket id (`row t` holds `ind[t - 1]`; `-1` = missing).
-    pub lagged_industry: Option<Vec<i16>>,
-    pub n_industries: usize,
-    /// Deterministic SHA-256 over all PIT Shenwan snapshots read at the cutoff.
-    pub pit_shenwan_source_digest: Option<String>,
-}
-
-impl CachedPostprocessContext {
-    pub fn bytes(&self) -> u64 {
-        let mv_b = self
-            .lagged_mv
-            .as_ref()
-            .map_or(0, |v| (v.capacity() as u64).saturating_mul(8));
-        let ind_b = self
-            .lagged_industry
-            .as_ref()
-            .map_or(0, |v| (v.capacity() as u64).saturating_mul(2));
-        mv_b.saturating_add(ind_b)
-    }
-}
-
-pub struct SessionCachedPostprocess {
-    pub key: String,
-    pub ctx: Arc<CachedPostprocessContext>,
-    pub bytes: u64,
-}
 
 fn cache_key(
     dates: &[TradingDate],
@@ -291,7 +116,7 @@ fn load_or_cache_context(
         }));
     }
     let key = cache_key(dates, instruments, cutoff.micros(), mv_field, cfg.industry);
-    if let Some(cached) = lab.postprocess_cache.as_ref().filter(|c| {
+    if let Some(cached) = lab.postprocess_cache().filter(|c| {
         c.key == key
             && expected_mv_source_digest
                 .is_none_or(|d| c.ctx.mv_source_digest.as_deref() == Some(d))
@@ -324,16 +149,14 @@ fn load_or_cache_context(
         .saturating_mul(2)
         .saturating_add(ind_plane_bytes.saturating_mul(2));
     let mut live_before = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .map_or(0, |e| e.pool.retained_data_bytes())
         .saturating_add(lab.retained_session_cache_bytes())
         .saturating_add(POSTPROCESS_FIXED_SLACK_BYTES);
-    if live_before.saturating_add(ctx_peak_bytes) > max_bytes && lab.market_cache.is_some() {
+    if live_before.saturating_add(ctx_peak_bytes) > max_bytes && lab.market_cache().is_some() {
         lab.evict_market_cache();
         live_before = lab
-            .data_env
-            .as_ref()
+            .data_env()
             .map_or(0, |e| e.pool.retained_data_bytes())
             .saturating_add(lab.retained_session_cache_bytes())
             .saturating_add(POSTPROCESS_FIXED_SLACK_BYTES);
@@ -351,9 +174,9 @@ fn load_or_cache_context(
     let window = DateRange::new(first, last)
         .ok_or_else(|| LabError::Internal("postprocess date range invalid".into()))?;
 
+    let tushare_hooks = lab.tushare_hooks();
     let env: &mut LabDataEnv = lab
-        .data_env
-        .as_mut()
+        .data_env_mut()
         .ok_or_else(|| LabError::Internal("postprocess requires AlfarsLab.from_config".into()))?;
     for (instrument, symbol) in instruments.iter().zip(symbols) {
         env.env
@@ -378,7 +201,7 @@ fn load_or_cache_context(
             .to_string();
         let cols = vec![field_name.to_string()];
         let sync_budget = checked_budget_headroom(max_bytes, live_before, "postprocess mv sync")?;
-        super::scheduler::materialize_dataset_columns_on_demand(
+        materialize_dataset_columns_on_demand(
             env,
             &market_dataset,
             window,
@@ -438,23 +261,23 @@ fn load_or_cache_context(
     let (lagged_industry, n_industries, pit_shenwan_source_digest) = if let Some(ind_spec) =
         cfg.industry
     {
-        let level = match ind_spec {
-            IndustrySpec::SwL1 => ShenwanLevel::L1,
-            IndustrySpec::SwL2 => ShenwanLevel::L2,
-        };
-        let lake = env.env.universe_lake_as_of(Some(cutoff)).map_err(|e| {
+        let hooks = tushare_hooks.as_ref().ok_or_else(|| {
             LabError::Internal(format!(
-                "postprocess universe lake for industry={ind_spec:?}: {e} \
-                     (hint: Shenwan industry neutralization requires a configured Tushare lake; \
-                     on non-equity or Parquet/DataFrame labs, pass `industry=None, size=None` \
-                     and optionally custom `neutralize=[...]`)"
+                "postprocess universe lake for industry={ind_spec:?}: Tushare legacy hooks unavailable \
+                 (hint: Shenwan industry neutralization requires a configured Tushare lake; \
+                 on non-equity or Parquet/DataFrame labs, pass `industry=None, size=None` \
+                 and optionally custom `neutralize=[...]`)"
             ))
         })?;
-        let vis = VisibilityCtx::Research(research_ctx);
         // Query PIT industry on `dates[0..n_dates - 1]` so row `t >= 1` strictly uses `dates[t - 1]`.
-        let panel = lake
-            .pit_shenwan_industry_panel(&vis, &dates[..n_dates - 1], symbols, level)
-            .map_err(|e| LabError::Internal(format!("postprocess PIT Shenwan industry: {e}")))?;
+        let panel = hooks.pit_shenwan_industry_panel(
+            env,
+            cutoff,
+            research_ctx,
+            &dates[..n_dates - 1],
+            symbols,
+            ind_spec,
+        )?;
         let mut lagged = vec![-1_i16; cells];
         for t in 1..n_dates {
             let src_off = (t - 1) * n_assets;
@@ -462,7 +285,7 @@ fn load_or_cache_context(
             lagged[dst_off..dst_off + n_assets]
                 .copy_from_slice(&panel.codes[src_off..src_off + n_assets]);
         }
-        (Some(lagged), panel.labels.len(), Some(panel.source_digest))
+        (Some(lagged), panel.n_labels, Some(panel.source_digest))
     } else {
         (None, 0, None)
     };
@@ -476,11 +299,11 @@ fn load_or_cache_context(
         pit_shenwan_source_digest,
     });
     let bytes = ctx.bytes();
-    lab.postprocess_cache = Some(SessionCachedPostprocess {
+    lab.set_postprocess_cache(Some(SessionCachedPostprocess {
         key,
         ctx: Arc::clone(&ctx),
         bytes,
-    });
+    }));
     Ok(ctx)
 }
 
@@ -911,9 +734,9 @@ pub fn eval_lagged_plane_for_factor(
 ) -> Result<Vec<f64>, LabError> {
     let trimmed = expression.trim();
     let raw = if lab.field_universe_def(trimmed).is_some() {
-        super::factor_matrix::eval_universe_mask_matrix(lab, trimmed, max_bytes, max_threads)?
+        eval_universe_mask_matrix(lab, trimmed, max_bytes, max_threads)?
     } else {
-        super::factor_matrix::eval_raw_factor_matrix(
+        eval_raw_factor_matrix(
             lab,
             expression,
             "long",
@@ -1176,15 +999,13 @@ pub fn postprocess_factor_with_extras(
         let pp_path = factor_cache::cache_file_path(dir, "pp", &pp_key);
         if pp_path.exists() {
             let mut live = lab
-                .data_env
-                .as_ref()
+                .data_env()
                 .map_or(0, |e| e.pool.retained_data_bytes())
                 .saturating_add(lab.retained_session_cache_bytes());
-            if live >= max_bytes && lab.market_cache.is_some() {
+            if live >= max_bytes && lab.market_cache().is_some() {
                 lab.evict_market_cache();
                 live = lab
-                    .data_env
-                    .as_ref()
+                    .data_env()
                     .map_or(0, |e| e.pool.retained_data_bytes())
                     .saturating_add(lab.retained_session_cache_bytes());
             }
@@ -1215,18 +1036,16 @@ pub fn postprocess_factor_with_extras(
     // before allocating `out_values` / `out_missing`, covering both single-worker and
     // multi-worker execution paths.
     let mut retained = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .map_or(0, |e| e.pool.retained_data_bytes())
         .saturating_add(lab.retained_session_cache_bytes());
     let mut shared_bytes = retained
         .saturating_add(output_bytes)
         .saturating_add(POSTPROCESS_FIXED_SLACK_BYTES);
-    if shared_bytes.saturating_add(per_chunk_scratch) > max_bytes && lab.market_cache.is_some() {
+    if shared_bytes.saturating_add(per_chunk_scratch) > max_bytes && lab.market_cache().is_some() {
         lab.evict_market_cache();
         retained = lab
-            .data_env
-            .as_ref()
+            .data_env()
             .map_or(0, |e| e.pool.retained_data_bytes())
             .saturating_add(lab.retained_session_cache_bytes());
         shared_bytes = retained
@@ -1610,15 +1429,13 @@ pub fn postprocess_factors_many_with_extras(
             let pp_path = factor_cache::cache_file_path(dir, "pp", &pp_key);
             if pp_path.exists() {
                 let mut live = lab
-                    .data_env
-                    .as_ref()
+                    .data_env()
                     .map_or(0, |e| e.pool.retained_data_bytes())
                     .saturating_add(lab.retained_session_cache_bytes());
-                if live >= max_bytes && lab.market_cache.is_some() {
+                if live >= max_bytes && lab.market_cache().is_some() {
                     lab.evict_market_cache();
                     live = lab
-                        .data_env
-                        .as_ref()
+                        .data_env()
                         .map_or(0, |e| e.pool.retained_data_bytes())
                         .saturating_add(lab.retained_session_cache_bytes());
                 }
@@ -1681,19 +1498,17 @@ pub fn postprocess_factors_many_with_extras(
         })?;
     let per_row_scratch = (n_assets as u64).saturating_mul(128).max(1);
     let mut retained = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .map_or(0, |e| e.pool.retained_data_bytes())
         .saturating_add(lab.retained_session_cache_bytes());
     let mut needed_bytes = retained
         .saturating_add(total_output_bytes)
         .saturating_add(per_row_scratch)
         .saturating_add(POSTPROCESS_FIXED_SLACK_BYTES);
-    if needed_bytes > max_bytes && lab.market_cache.is_some() {
+    if needed_bytes > max_bytes && lab.market_cache().is_some() {
         lab.evict_market_cache();
         retained = lab
-            .data_env
-            .as_ref()
+            .data_env()
             .map_or(0, |e| e.pool.retained_data_bytes())
             .saturating_add(lab.retained_session_cache_bytes());
         needed_bytes = retained
@@ -1850,6 +1665,64 @@ pub fn postprocess_factors_many_with_extras(
         out.push((name.clone(), rec));
     }
     Ok(out)
+}
+
+/// Evaluate a dynamic PIT mask (field/Expr DSL string or lagged Factor) aligned
+/// to `(dates, instruments)` with strict `t - 1` causality (`row t` = `mask[t - 1]`).
+pub fn resolve_strat_mask(
+    lab: &mut AlfarsLab,
+    reference: &FactorValueRecord,
+    mask_expr: Option<&str>,
+    mask_factor: Option<&FactorValueRecord>,
+    max_bytes: u64,
+    max_threads: Option<usize>,
+) -> Result<Option<Vec<bool>>, LabError> {
+    let invalid = |detail: &str| {
+        LabError::Strat(StratError::InvalidRequest {
+            detail: detail.to_string(),
+        })
+    };
+    if mask_expr.is_some() && mask_factor.is_some() {
+        return Err(invalid(
+            "pass at most one of mask expression or mask Factor",
+        ));
+    }
+    if let Some(mf) = mask_factor {
+        let plane = extract_factor_plane_for_target(reference, mf, "mask")?;
+        return Ok(Some(
+            plane
+                .into_iter()
+                .map(|v| v.is_finite() && v > 0.0)
+                .collect(),
+        ));
+    }
+    let Some(expr) = mask_expr else {
+        return Ok(None);
+    };
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("mask expression must not be empty"));
+    }
+    if let Some(chain) = lab.field_universe_chain(trimmed) {
+        for def in &chain {
+            reject_label_only_ops(&def.expr)?;
+        }
+        let lagged = eval_lagged_plane_for_factor(lab, reference, trimmed, max_bytes, max_threads)?;
+        return Ok(Some(
+            lagged
+                .into_iter()
+                .map(|v| v.is_finite() && v != 0.0)
+                .collect(),
+        ));
+    }
+    reject_label_only_ops(trimmed)?;
+    let lagged = eval_lagged_plane_for_factor(lab, reference, trimmed, max_bytes, max_threads)?;
+    Ok(Some(
+        lagged
+            .into_iter()
+            .map(|v| v.is_finite() && v != 0.0)
+            .collect(),
+    ))
 }
 
 #[cfg(test)]

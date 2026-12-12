@@ -5,7 +5,10 @@
 use std::io::Write as _;
 
 use alfars::audit::{AuditEngine, SignerHandle};
-use alfars::lab::{AlfarsLab, ErrorClass, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec};
+use alfars::lab::AlfarsLab;
+use alfars::lab::legacy::task_graph::{
+    ErrorClass, LegacyLabTaskGraphExt, Report, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+};
 use alfars::persistence::PersistenceStore;
 use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
 use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec};
@@ -130,7 +133,7 @@ fn e2e_full_flow_real_data() {
         .submit(&graph("reg", TaskKind::FactorReserve, vec![candidate]))
         .unwrap();
     let fid = match lab.result(&rid).unwrap() {
-        alfars::lab::Report::Reservation(r) => r.local_factor_id.as_u64().to_string(),
+        Report::Reservation(r) => r.local_factor_id.as_u64().to_string(),
         other => panic!("expected Reservation, got {other:?}"),
     };
 
@@ -144,7 +147,7 @@ fn e2e_full_flow_real_data() {
         ))
         .unwrap();
     let factor_record = match lab.result(&fr_id).unwrap() {
-        alfars::lab::Report::FactorRun(r) => r,
+        Report::FactorRun(r) => r,
         other => panic!("expected FactorRun, got {other:?}"),
     };
     assert_eq!(factor_record.id(), fid.parse::<u64>().unwrap());
@@ -187,7 +190,7 @@ fn e2e_full_flow_real_data() {
         ))
         .unwrap();
     let book = match lab.result(&book_id).unwrap() {
-        alfars::lab::Report::Book(b) => b,
+        Report::Book(b) => b,
         other => panic!("expected Book, got {other:?}"),
     };
     assert!(!book.fingerprint.is_empty());
@@ -236,7 +239,7 @@ fn e2e_full_flow_real_data() {
         );
         let tid = lab.submit(&graph).unwrap();
         match lab.result(&tid).unwrap() {
-            alfars::lab::Report::Backtest(r) => r,
+            Report::Backtest(r) => r,
             other => panic!("expected Backtest, got {other:?}"),
         }
     };
@@ -261,7 +264,7 @@ fn e2e_full_flow_real_data() {
         ))
         .unwrap();
     let factor_record2 = match lab.result(&fr2_id).unwrap() {
-        alfars::lab::Report::FactorRun(r) => r,
+        Report::FactorRun(r) => r,
         other => panic!("expected FactorRun, got {other:?}"),
     };
     assert_eq!(factor_record, factor_record2);

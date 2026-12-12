@@ -36,9 +36,11 @@ use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::StorageHandle;
 #[cfg(target_os = "linux")]
 use alfars_core::time::{Clock, SystemClock, Timestamp};
-use alfars_lab::FactorResearchProfile;
 #[cfg(target_os = "linux")]
-use alfars_lab::{AlfarsLab, load_factor_warehouse_config};
+use alfars_lab::AlfarsLab;
+use alfars_lab::legacy::factor_warehouse::FactorResearchProfile;
+#[cfg(target_os = "linux")]
+use alfars_lab::legacy::factor_warehouse::{LegacyLabWarehouseExt, load_factor_warehouse_config};
 use alfars_persistence::legacy::research_transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
 };
@@ -3541,8 +3543,9 @@ fn capture_distributed_mining_golden4_authority() {
     let (snapshot_id, scope_id, instrument_ids) = lab
         .create_mining_snapshot(&dataset, &profile, &limits)
         .expect("Golden-4 normal authentic mining snapshot is committed");
-    let request = alfars_lab::scheduler::retained_real_gp_mine_request(instrument_ids)
-        .expect("Golden-4 reuses the retained B16 Mine request builder");
+    let request =
+        alfars_lab::legacy::task_graph::scheduler::retained_real_gp_mine_request(instrument_ids)
+            .expect("Golden-4 reuses the retained B16 Mine request builder");
     assert_eq!(request.train.start, fold.train.start.date());
     assert_eq!(request.train.end, fold.train.end.date());
     assert_eq!(request.validation.start, fold.validation.start.date());
@@ -3557,10 +3560,12 @@ fn capture_distributed_mining_golden4_authority() {
         .expect("Golden-4 Mine request canonical owner");
     assert_eq!(
         request_bytes,
-        alfars_lab::scheduler::retained_real_gp_mine_request(request.universe.clone())
-            .expect("Golden-4 retained request owner replay")
-            .encode_canonical()
-            .unwrap()
+        alfars_lab::legacy::task_graph::scheduler::retained_real_gp_mine_request(
+            request.universe.clone(),
+        )
+        .expect("Golden-4 retained request owner replay")
+        .encode_canonical()
+        .unwrap()
     );
     let request_fingerprint = request
         .deterministic_fingerprint()

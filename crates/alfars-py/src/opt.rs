@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use alfars_core::time::MarketTz;
+use alfars_lab::legacy::opt_portfolio_legacy::OptRunRecord;
+use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec};
 use ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -632,15 +634,15 @@ impl PyOptimizeConfig {
             .deterministic_fingerprint()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(PyTaskSpec {
-            inner: alfars_lab::TaskSpec {
-                id: alfars_lab::TaskId::new(format!("opt-{digest}")),
-                kind: alfars_lab::TaskKind::BookRun,
+            inner: TaskSpec {
+                id: TaskId::new(format!("opt-{digest}")),
+                kind: TaskKind::BookRun,
                 inputs: vec![serde_json::to_string(&self.inner).map_err(|error| {
                     PyValueError::new_err(format!("Opt request encoding failed: {error}"))
                 })?],
                 outputs: vec![format!("opt-{digest}")],
-                retry: alfars_lab::RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                retry: RetryPolicy {
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: alfars_core::time::Duration::from_micros(0),
                 },
@@ -1087,7 +1089,7 @@ impl PyOptComparison {
 #[pyclass(name = "OptRun", from_py_object)]
 #[derive(Clone)]
 pub struct PyOptRun {
-    pub(super) inner: alfars_lab::OptRunRecord,
+    pub(super) inner: OptRunRecord,
 }
 
 #[pymethods]

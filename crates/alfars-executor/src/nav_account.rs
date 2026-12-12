@@ -17,7 +17,15 @@ use crate::tradability::{
     tradable_state_can_sell,
 };
 
+pub(crate) mod t2_slice;
+
 pub use alfars_portfolio::LotRoundingPolicy;
+pub use t2_slice::{
+    FixedBooksizeAdditive, NoExecutionReason, SerialMatrixGrossNetOutput, SerialMatrixOutput,
+    SignedFactorKernelOutput, T2SizingMode, WeightRowState,
+    serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
+    serial_matrix_signed_general_writeoff, serial_matrix_t2_slice, serial_matrix_t2_slice_gross,
+};
 
 /// Weight-matrix reading schedule shared by compounding NAV and date-serial kernels:
 /// - `Daily` (default): every row is a rebalance day, including day 0.

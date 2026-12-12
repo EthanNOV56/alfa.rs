@@ -2,6 +2,13 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 
+use alfars_lab::legacy::execution_legacy::ResearchPackage;
+use alfars_lab::legacy::research_bundle_legacy::{
+    ResearchBundleArchitecture, ResearchBundleComposition, ResearchBundleEndianness,
+    ResearchBundleExecutionTarget, ResearchBundleImportReceipt, ResearchBundleManifest,
+    ResearchBundleOperatingSystem, ResearchBundleRoot,
+};
+
 use super::backtest_records::{PyBacktestRunRecord, PyBacktestRunRecordInner};
 use super::opt::PyOptRun;
 use super::strat::PyStrat;
@@ -9,7 +16,7 @@ use super::strat::PyStrat;
 #[pyclass(name = "ResearchPackage", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchPackage {
-    pub inner: alfars_lab::package::ResearchPackage,
+    pub inner: ResearchPackage,
 }
 
 #[pymethods]
@@ -34,7 +41,7 @@ impl PyResearchPackage {
 #[pyclass(name = "ResearchBundleRoot", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchBundleRoot {
-    pub(super) inner: alfars_lab::ResearchBundleRoot,
+    pub(super) inner: ResearchBundleRoot,
 }
 
 #[pymethods]
@@ -42,14 +49,14 @@ impl PyResearchBundleRoot {
     #[classmethod]
     fn strat_run(_cls: &Bound<'_, PyType>, value: PyStrat) -> Self {
         Self {
-            inner: alfars_lab::ResearchBundleRoot::from_strat(&value.inner),
+            inner: ResearchBundleRoot::from_strat(&value.inner),
         }
     }
 
     #[classmethod]
     fn opt_run(_cls: &Bound<'_, PyType>, value: PyOptRun) -> Self {
         Self {
-            inner: alfars_lab::ResearchBundleRoot::from_opt(&value.inner),
+            inner: ResearchBundleRoot::from_opt(&value.inner),
         }
     }
 
@@ -57,7 +64,7 @@ impl PyResearchBundleRoot {
     fn account_backtest(_cls: &Bound<'_, PyType>, value: PyBacktestRunRecord) -> PyResult<Self> {
         match value.inner {
             PyBacktestRunRecordInner::Account(value) => Ok(Self {
-                inner: alfars_lab::ResearchBundleRoot::from_account_backtest(&value),
+                inner: ResearchBundleRoot::from_account_backtest(&value),
             }),
             PyBacktestRunRecordInner::Legacy(_) => Err(PyValueError::new_err(
                 "ResearchBundleRoot.account_backtest requires an account-kind T3 result",
@@ -68,18 +75,18 @@ impl PyResearchBundleRoot {
     #[getter]
     fn kind(&self) -> &'static str {
         match &self.inner {
-            alfars_lab::ResearchBundleRoot::StratRun { .. } => "strat_run",
-            alfars_lab::ResearchBundleRoot::OptRun { .. } => "opt_run",
-            alfars_lab::ResearchBundleRoot::AccountBacktest { .. } => "account_backtest",
+            ResearchBundleRoot::StratRun { .. } => "strat_run",
+            ResearchBundleRoot::OptRun { .. } => "opt_run",
+            ResearchBundleRoot::AccountBacktest { .. } => "account_backtest",
         }
     }
 
     #[getter]
     fn id(&self) -> String {
         match &self.inner {
-            alfars_lab::ResearchBundleRoot::StratRun { fingerprint } => fingerprint.clone(),
-            alfars_lab::ResearchBundleRoot::OptRun { id } => id.as_str().to_string(),
-            alfars_lab::ResearchBundleRoot::AccountBacktest { id } => id.as_str().to_string(),
+            ResearchBundleRoot::StratRun { fingerprint } => fingerprint.clone(),
+            ResearchBundleRoot::OptRun { id } => id.as_str().to_string(),
+            ResearchBundleRoot::AccountBacktest { id } => id.as_str().to_string(),
         }
     }
 }
@@ -87,7 +94,7 @@ impl PyResearchBundleRoot {
 #[pyclass(name = "ResearchBundleManifest", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchBundleManifest {
-    pub(super) inner: alfars_lab::ResearchBundleManifest,
+    pub(super) inner: ResearchBundleManifest,
 }
 
 #[pymethods]
@@ -115,7 +122,7 @@ impl PyResearchBundleManifest {
     #[getter]
     fn composition(&self) -> &'static str {
         match self.inner.composition {
-            alfars_lab::ResearchBundleComposition::ComposedIndependentEvidence => {
+            ResearchBundleComposition::ComposedIndependentEvidence => {
                 "composed_independent_evidence"
             }
         }
@@ -124,22 +131,22 @@ impl PyResearchBundleManifest {
     #[getter]
     fn operating_system(&self) -> &'static str {
         match self.inner.producer.operating_system {
-            alfars_lab::ResearchBundleOperatingSystem::Linux => "linux",
+            ResearchBundleOperatingSystem::Linux => "linux",
         }
     }
 
     #[getter]
     fn architecture(&self) -> &'static str {
         match self.inner.producer.architecture {
-            alfars_lab::ResearchBundleArchitecture::X86_64 => "x86_64",
-            alfars_lab::ResearchBundleArchitecture::Aarch64 => "aarch64",
+            ResearchBundleArchitecture::X86_64 => "x86_64",
+            ResearchBundleArchitecture::Aarch64 => "aarch64",
         }
     }
 
     #[getter]
     fn execution_target(&self) -> &'static str {
         match self.inner.producer.execution_target {
-            alfars_lab::ResearchBundleExecutionTarget::Cpu => "cpu",
+            ResearchBundleExecutionTarget::Cpu => "cpu",
         }
     }
 
@@ -151,8 +158,8 @@ impl PyResearchBundleManifest {
     #[getter]
     fn endianness(&self) -> &'static str {
         match self.inner.producer.endianness {
-            alfars_lab::ResearchBundleEndianness::Little => "little",
-            alfars_lab::ResearchBundleEndianness::Big => "big",
+            ResearchBundleEndianness::Little => "little",
+            ResearchBundleEndianness::Big => "big",
         }
     }
 
@@ -195,7 +202,7 @@ impl PyResearchBundleManifest {
 #[pyclass(name = "ResearchBundleImportReceipt", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchBundleImportReceipt {
-    pub(super) inner: alfars_lab::ResearchBundleImportReceipt,
+    pub(super) inner: ResearchBundleImportReceipt,
 }
 
 #[pymethods]

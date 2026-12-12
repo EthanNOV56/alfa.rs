@@ -53,16 +53,24 @@ use alfars_strat::{
     parse_monotone_from_json_value, score_linear_live_row,
 };
 
-use crate::AlfarsLab;
+use crate::dataspec::factor_record::{FactorValueRecord, parse_date};
 use crate::dataspec::{DirectLabOptions, cutoff_date_to_timestamp};
 use crate::error::LabError;
 use crate::factor_matrix::{
     FactorMatrixCandidate, FactorMatrixRequest, eval_raw_factor_matrix_many,
-    eval_universe_mask_matrix, eval_universe_masks_matrix, plan_field_chunks, run_factor_matrix,
+    eval_universe_mask_matrix, eval_universe_masks_matrix, plan_field_chunks,
+    reject_label_only_ops, run_factor_matrix,
 };
+use crate::factor_postprocess::resolve_strat_mask;
 use crate::live_predict::{
     LiveOptExtras, LivePredictionResult, UnknownInitialPolicy, canonicalize_live_prediction,
     compute_live_max_weight_caps, resolve_live_as_of_index, solve_live_opt_step_with_extras,
+};
+use crate::modeling::{
+    OnlineExpertResearchOptions, OnlineExpertResearchResult, ResearchLgbmOptions,
+    ResearchLinearOptions, StratLgbmResearch, StratLinearResearch, StratPreview, preview_strat_ext,
+    research_lgbm_live_row, research_lgbm_with_options, research_linear, research_linear_live_row,
+    research_online, research_online_live_row,
 };
 use crate::pipeline::{
     BlendSpec, BlendWeights, LgbmSpec, ModelSpec, OnlineExpertPipelineSpec, PipelineSpec,
@@ -74,18 +82,13 @@ use crate::pseudo_prod_intraday::{
     IntradayMatchMode, IntradayStepOptions, execute_intraday_rebalance_step_with_options,
     load_intraday_match_index, merge_attribution,
 };
-use crate::records::FactorValueRecord;
 use crate::reports::{ContractMultiplierSpec, ExecutionSpec, resolve_contract_multipliers};
 use crate::research_opt::{
     LaggedPlaneInput, ResearchCovModel, ResearchOptExtras, ResearchOptResult, ResearchOptSolver,
     ResearchOptSpec, ResearchSignalInput, RiskBudgetsSpec, run_closed_loop_opt_backtest,
     run_research_opt,
 };
-use crate::strat_label::{reject_label_only_ops, resolve_strat_mask};
-use crate::strat_lgbm_research::{ResearchLgbmOptions, StratLgbmResearch};
-use crate::strat_linear_research::{ResearchLinearOptions, StratLinearResearch};
-use crate::strat_online_research::{OnlineExpertResearchOptions, OnlineExpertResearchResult};
-use crate::strat_preview::StratPreview;
+use crate::session::AlfarsLab;
 use crate::t2_weights::{
     ExplicitExecution, ExplicitMode, ExplicitRebalance, ExplicitSizing, ExplicitTier,
     ExplicitWeightsReport, ExplicitWeightsRequest, MarketPanelRequest, format_ymd,
@@ -786,8 +789,8 @@ pub fn factor_record_from_matrix(
     }
     let mut raw_dates = Vec::with_capacity(n_dates);
     for d in date_strs {
-        let parsed = crate::scheduler::parse_date(d)
-            .map_err(|e| invalid_arg(format!("invalid date {d:?}: {e:?}")))?;
+        let parsed =
+            parse_date(d).map_err(|e| invalid_arg(format!("invalid date {d:?}: {e:?}")))?;
         raw_dates.push(TradingDate::from_days(u64::from(parsed.days())));
     }
     let raw_instruments: Vec<InstrumentId> = codes
@@ -2415,7 +2418,8 @@ pub fn evaluate_live_step_from_hoisted(
                             .budget_max_bytes()
                             .map(|b| b as usize)
                             .unwrap_or(4 << 30);
-                        lab.research_linear_live_row(
+                        research_linear_live_row(
+                            lab,
                             &factor_refs,
                             None,
                             &raw_feats,
@@ -2487,7 +2491,8 @@ pub fn evaluate_live_step_from_hoisted(
                         .budget_max_bytes()
                         .map(|b| b as usize)
                         .unwrap_or(4 << 30);
-                    lab.research_lgbm_live_row(
+                    research_lgbm_live_row(
+                        lab,
                         &factor_refs,
                         None,
                         &raw_feats,
@@ -2551,7 +2556,8 @@ pub fn evaluate_live_step_from_hoisted(
                         .budget_max_bytes()
                         .map(|b| b as usize)
                         .unwrap_or(4 << 30);
-                    let (live_scores, _w, _neff, _nupd) = lab.research_online_live_row(
+                    let (live_scores, _w, _neff, _nupd) = research_online_live_row(
+                        lab,
                         &factor_refs,
                         None,
                         &raw_feats,
@@ -5480,8 +5486,8 @@ impl PipelineRunner {
                             min_feature_weight: ls.min_feature_weight,
                             max_feature_weight: ls.max_feature_weight,
                         };
-                        let res = lab.research_linear(
-                            &feat_refs, None, fit_dr, inf_dr, cadence, lin_opts, cap_usize,
+                        let res = research_linear(
+                            lab, &feat_refs, None, fit_dr, inf_dr, cadence, lin_opts, cap_usize,
                         )?;
                         PipelineModelOutput::Linear(Box::new(res))
                     }
@@ -5523,8 +5529,9 @@ impl PipelineRunner {
                             feature_names: Some(feat_names),
                             monotone_constraints,
                         };
-                        let res = lab.research_lgbm_with_options(
-                            &feat_refs, None, fit_dr, inf_dr, cadence, n_est, lg_opts, cap_usize,
+                        let res = research_lgbm_with_options(
+                            lab, &feat_refs, None, fit_dr, inf_dr, cadence, n_est, lg_opts,
+                            cap_usize,
                         )?;
                         PipelineModelOutput::Lgbm(Box::new(res))
                     }
@@ -5559,7 +5566,8 @@ impl PipelineRunner {
                             max_threads: eff_threads,
                             feature_names: Some(feat_names),
                         };
-                        let res = lab.research_online(
+                        let res = research_online(
+                            lab,
                             &feat_refs,
                             None,
                             fit_dr,
@@ -5630,7 +5638,8 @@ impl PipelineRunner {
                 } else {
                     None
                 };
-                let preview = lab.preview_strat_ext(
+                let preview = preview_strat_ext(
+                    lab,
                     &m_refs,
                     method,
                     weights.as_deref(),
@@ -5691,7 +5700,8 @@ impl PipelineRunner {
             } else {
                 None
             };
-            let preview = lab.preview_strat_ext(
+            let preview = preview_strat_ext(
+                lab,
                 &f_refs,
                 method,
                 weights.as_deref(),
@@ -6331,7 +6341,7 @@ impl PipelineRunner {
             .physical_date_col
             .clone()
             .unwrap_or_else(|| full_built.meta.physical_date_col.clone());
-        let data_range = full_built.lab.data_range.ok_or_else(|| {
+        let data_range = full_built.lab.data_range().ok_or_else(|| {
             invalid_arg("audit_truncation_table requires non-empty data_range on table")
         })?;
         let orig_start = NaiveDate::try_from(data_range.start())

@@ -3,7 +3,12 @@ use pyo3::prelude::*;
 use sha2::Digest;
 
 use alfars_core::time::{Date, DateRange, Duration, TradingDate};
-use alfars_lab::RetryPolicy;
+use alfars_lab::legacy::factor_warehouse::{
+    CandidateDisposition, FactorBatchEntry, FactorBatchReport, FactorBatchTaskRequest,
+    FactorBatchTestRequest, FactorCandidateSpec, FactorHistory, FactorWarehousePage,
+    FactorWarehouseRecord,
+};
+use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy, records};
 
 use super::tasks::{PyRetryPolicy, PyTaskSpec};
 
@@ -112,7 +117,7 @@ fn normalize_opt_metadata(raw: Option<String>) -> Option<String> {
 #[pyclass(name = "FactorCandidate", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorCandidate {
-    pub(crate) inner: alfars_lab::FactorCandidateSpec,
+    pub(crate) inner: FactorCandidateSpec,
     pub(crate) role: alfars_lab::FactorRole,
     pub(crate) pillar: Option<String>,
     pub(crate) hypothesis: Option<String>,
@@ -206,7 +211,7 @@ impl PyFactorCandidate {
             },
         };
         Ok(Self {
-            inner: alfars_lab::FactorCandidateSpec {
+            inner: FactorCandidateSpec {
                 name,
                 tags,
                 expression,
@@ -324,7 +329,7 @@ impl PyFactorReserveConfig {
             vec!["factor-reservation".to_string()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: alfars_core::time::Duration::from_micros(0),
                 },
@@ -413,9 +418,7 @@ pub(super) fn format_factor_research_range(value: DateRange) -> (String, String)
     )
 }
 
-pub(super) fn factor_batch_task_spec(
-    request: &alfars_lab::FactorBatchTaskRequest,
-) -> PyResult<PyTaskSpec> {
+pub(super) fn factor_batch_task_spec(request: &FactorBatchTaskRequest) -> PyResult<PyTaskSpec> {
     let input = serde_json::to_string(request)
         .map_err(|error| PyValueError::new_err(format!("batch config encode failed: {error}")))?;
     let digest = format!("{:x}", sha2::Sha256::digest(input.as_bytes()));
@@ -426,7 +429,7 @@ pub(super) fn factor_batch_task_spec(
         vec!["factor-batch-report".to_string()],
         PyRetryPolicy {
             inner: RetryPolicy {
-                error_class: alfars_lab::ErrorClass::NonRetryable,
+                error_class: ErrorClass::NonRetryable,
                 max_attempts: 0,
                 backoff: Duration::from_micros(0),
             },
@@ -439,7 +442,7 @@ pub(super) fn factor_batch_task_spec(
 #[pyclass(name = "FactorBatchTestConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBatchTestConfig {
-    pub(super) inner: alfars_lab::FactorBatchTestRequest,
+    pub(super) inner: FactorBatchTestRequest,
 }
 
 #[pymethods]
@@ -496,19 +499,19 @@ impl PyFactorBatchTestConfig {
             .map(|(train, validation)| {
                 let train = parse_factor_research_range(train)?;
                 let validation = parse_factor_research_range(validation)?;
-                Ok(alfars_lab::records::ChronologicalFold {
-                    train: alfars_lab::records::FactorDateRange {
+                Ok(records::ChronologicalFold {
+                    train: records::FactorDateRange {
                         start: TradingDate::from(train.start()),
                         end: TradingDate::from(train.end()),
                     },
-                    validation: alfars_lab::records::FactorDateRange {
+                    validation: records::FactorDateRange {
                         start: TradingDate::from(validation.start()),
                         end: TradingDate::from(validation.end()),
                     },
                 })
             })
             .collect::<PyResult<Vec<_>>>()?;
-        let inner = alfars_lab::FactorBatchTestRequest {
+        let inner = FactorBatchTestRequest {
             share_exchange: None,
             candidates: candidates.into_iter().map(|value| value.inner).collect(),
             family,
@@ -534,7 +537,7 @@ impl PyFactorBatchTestConfig {
     }
 
     fn to_spec(&self) -> PyResult<PyTaskSpec> {
-        factor_batch_task_spec(&alfars_lab::FactorBatchTaskRequest::TestCohort(Box::new(
+        factor_batch_task_spec(&FactorBatchTaskRequest::TestCohort(Box::new(
             self.inner.clone(),
         )))
     }
@@ -594,7 +597,7 @@ impl PyFactorBatchTestConfig {
             .folds
             .iter()
             .map(|fold| {
-                let range = |value: &alfars_lab::records::FactorDateRange| {
+                let range = |value: &records::FactorDateRange| {
                     (fmt_trading_day(&value.start), fmt_trading_day(&value.end))
                 };
                 (range(&fold.train), range(&fold.validation))
@@ -690,15 +693,15 @@ pub(super) fn oos_token(value: alfars_warehouse::OutOfSampleVerdict) -> &'static
     }
 }
 
-pub(super) fn disposition_token(value: &alfars_lab::CandidateDisposition) -> &'static str {
+pub(super) fn disposition_token(value: &CandidateDisposition) -> &'static str {
     match value {
-        alfars_lab::CandidateDisposition::Registered => "registered",
-        alfars_lab::CandidateDisposition::Rejected { .. } => "rejected",
-        alfars_lab::CandidateDisposition::KeptValid => "kept_valid",
-        alfars_lab::CandidateDisposition::MarkedDue { .. } => "marked_due",
-        alfars_lab::CandidateDisposition::Revalidated => "revalidated",
-        alfars_lab::CandidateDisposition::RemainsDue => "remains_due",
-        alfars_lab::CandidateDisposition::ExactAlias { .. } => "exact_alias",
+        CandidateDisposition::Registered => "registered",
+        CandidateDisposition::Rejected { .. } => "rejected",
+        CandidateDisposition::KeptValid => "kept_valid",
+        CandidateDisposition::MarkedDue { .. } => "marked_due",
+        CandidateDisposition::Revalidated => "revalidated",
+        CandidateDisposition::RemainsDue => "remains_due",
+        CandidateDisposition::ExactAlias { .. } => "exact_alias",
     }
 }
 
@@ -719,7 +722,7 @@ pub(super) fn admission_rejection_token(
 #[pyclass(name = "FactorBatchEntry", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBatchEntry {
-    pub(super) inner: alfars_lab::FactorBatchEntry,
+    pub(super) inner: FactorBatchEntry,
 }
 
 #[pymethods]
@@ -822,7 +825,7 @@ impl PyFactorBatchEntry {
 #[pyclass(name = "FactorWarehouseRecord", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorWarehouseRecord {
-    pub(super) inner: alfars_lab::FactorWarehouseRecord,
+    pub(super) inner: FactorWarehouseRecord,
 }
 
 #[pymethods]
@@ -970,7 +973,7 @@ impl PyFactorWarehouseRecord {
 #[pyclass(name = "FactorWarehousePage", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorWarehousePage {
-    pub(super) inner: alfars_lab::FactorWarehousePage,
+    pub(super) inner: FactorWarehousePage,
 }
 
 #[pymethods]
@@ -1024,7 +1027,7 @@ impl PyFactorWarehousePage {
 #[pyclass(name = "FactorHistory", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorHistory {
-    pub(super) inner: alfars_lab::FactorHistory,
+    pub(super) inner: FactorHistory,
 }
 
 #[pymethods]
@@ -1070,7 +1073,7 @@ impl PyFactorHistory {
 #[pyclass(name = "FactorBatchReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBatchReport {
-    pub(super) inner: alfars_lab::FactorBatchReport,
+    pub(super) inner: FactorBatchReport,
 }
 
 #[pymethods]
@@ -1118,9 +1121,9 @@ impl PyFactorBatchReport {
             .filter(|entry| {
                 matches!(
                     entry.disposition,
-                    alfars_lab::CandidateDisposition::Registered
-                        | alfars_lab::CandidateDisposition::KeptValid
-                        | alfars_lab::CandidateDisposition::Revalidated
+                    CandidateDisposition::Registered
+                        | CandidateDisposition::KeptValid
+                        | CandidateDisposition::Revalidated
                 )
             })
             .cloned()
@@ -1132,12 +1135,7 @@ impl PyFactorBatchReport {
         self.inner
             .entries
             .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.disposition,
-                    alfars_lab::CandidateDisposition::Rejected { .. }
-                )
-            })
+            .filter(|entry| matches!(entry.disposition, CandidateDisposition::Rejected { .. }))
             .cloned()
             .map(|inner| PyFactorBatchEntry { inner })
             .collect()
@@ -1150,8 +1148,7 @@ impl PyFactorBatchReport {
             .filter(|entry| {
                 matches!(
                     entry.disposition,
-                    alfars_lab::CandidateDisposition::MarkedDue { .. }
-                        | alfars_lab::CandidateDisposition::RemainsDue
+                    CandidateDisposition::MarkedDue { .. } | CandidateDisposition::RemainsDue
                 )
             })
             .cloned()
@@ -1163,12 +1160,7 @@ impl PyFactorBatchReport {
         self.inner
             .entries
             .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.disposition,
-                    alfars_lab::CandidateDisposition::ExactAlias { .. }
-                )
-            })
+            .filter(|entry| matches!(entry.disposition, CandidateDisposition::ExactAlias { .. }))
             .cloned()
             .map(|inner| PyFactorBatchEntry { inner })
             .collect()

@@ -28,6 +28,7 @@ use alfars_lab::declarative_warehouse::{
     corr_matrix_report, render_catalog_html, render_catalog_markdown,
 };
 use alfars_lab::factor_board::{FactorBoardConfig, FactorBoardServer};
+use alfars_lab::legacy::factor_warehouse::{FactorCandidateSpec, FactorWarehouseRecord};
 use alfars_warehouse::declarative::{
     DeclarativeAliasRecord, DeclarativeCandidateInput, DeclarativeDisposition,
     DeclarativeFactorBatchReport, DeclarativeFactorHistory, DeclarativeFactorPage,
@@ -105,7 +106,7 @@ pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFacto
         .supersedes
         .and_then(|s| alfars_contracts::domain_ids::expr::FactorReleaseId::parse(s).ok());
     PyFactorCandidate {
-        inner: alfars_lab::FactorCandidateSpec {
+        inner: FactorCandidateSpec {
             name: a.name,
             tags: a.tags,
             expression: a.expression,
@@ -1085,7 +1086,7 @@ pub(crate) fn declarative_records_to_record_batch(
 }
 
 pub(crate) fn legacy_records_to_record_batch(
-    records: &[alfars_lab::FactorWarehouseRecord],
+    records: &[FactorWarehouseRecord],
 ) -> PyResult<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("display_name", DataType::Utf8, false),

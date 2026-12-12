@@ -9,7 +9,11 @@ use alfars_core::ids::{DataVersion, DatasetHandle, FieldName, InstrumentId, Sche
 use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
 use alfars_data::{ColumnSlice, Panel, PanelCore, PanelPriceBasis};
 use alfars_expr::{OperatorRegistry, ast::split_field, parse_checked_expression};
-use alfars_lab::RetryPolicy;
+use alfars_lab::legacy::local_mine_legacy::{
+    MineProviderSelection, MineWorkflowDiscoveryRequest, MineWorkflowPreflight,
+    MineWorkflowRequest, MineWorkflowStatus,
+};
+use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy};
 
 use super::AlfarsError;
 use super::cluster_warehouse::PyFactorResearchProfile;
@@ -327,7 +331,7 @@ fn map_mine_error(err: alfars_mine::MineError) -> PyErr {
 #[pyclass(name = "MineProviderSelection", from_py_object)]
 #[derive(Clone)]
 pub struct PyMineProviderSelection {
-    pub(super) inner: alfars_lab::MineProviderSelection,
+    pub(super) inner: MineProviderSelection,
 }
 
 #[pymethods]
@@ -350,7 +354,7 @@ impl PyMineProviderSelection {
             ));
         }
         Ok(Self {
-            inner: alfars_lab::MineProviderSelection {
+            inner: MineProviderSelection {
                 config_path,
                 profile_name,
             },
@@ -379,7 +383,7 @@ impl PyMineProviderSelection {
 #[pyclass(name = "MineWorkflowDiscoveryRequest", from_py_object)]
 #[derive(Clone)]
 pub struct PyMineWorkflowDiscoveryRequest {
-    pub(super) inner: alfars_lab::MineWorkflowDiscoveryRequest,
+    pub(super) inner: MineWorkflowDiscoveryRequest,
 }
 
 #[pymethods]
@@ -388,7 +392,7 @@ impl PyMineWorkflowDiscoveryRequest {
     #[pyo3(signature = (request, provider=None))]
     fn new(request: PyMineConfig, provider: Option<PyMineProviderSelection>) -> Self {
         Self {
-            inner: alfars_lab::MineWorkflowDiscoveryRequest {
+            inner: MineWorkflowDiscoveryRequest {
                 request: request.inner,
                 provider: provider.map(|value| value.inner),
             },
@@ -431,7 +435,7 @@ impl PyMineWorkflowDiscoveryRequest {
 #[pyclass(name = "MineWorkflowRequest", from_py_object)]
 #[derive(Clone)]
 pub struct PyMineWorkflowRequest {
-    pub(super) inner: alfars_lab::MineWorkflowRequest,
+    pub(super) inner: MineWorkflowRequest,
 }
 
 #[pymethods]
@@ -446,7 +450,7 @@ impl PyMineWorkflowRequest {
         max_task_allocation_bytes: &Bound<'_, PyAny>,
         max_directed_candidates: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let inner = alfars_lab::MineWorkflowRequest {
+        let inner = MineWorkflowRequest {
             profile: profile.inner,
             discovery_requests: discovery_requests
                 .into_iter()
@@ -470,7 +474,7 @@ impl PyMineWorkflowRequest {
     #[classmethod]
     fn from_file(_cls: &Bound<'_, PyType>, path: std::path::PathBuf) -> PyResult<Self> {
         let expanded = expand_tilde(path);
-        alfars_lab::MineWorkflowRequest::from_path(&expanded)
+        MineWorkflowRequest::from_path(&expanded)
             .map(|inner| Self { inner })
             .map_err(local_mine_err)
     }
@@ -532,7 +536,7 @@ impl PyMineWorkflowRequest {
 #[pyclass(name = "MineWorkflowStatus", from_py_object)]
 #[derive(Clone)]
 pub struct PyMineWorkflowStatus {
-    pub(super) inner: alfars_lab::MineWorkflowStatus,
+    pub(super) inner: MineWorkflowStatus,
 }
 
 #[pymethods]
@@ -608,7 +612,7 @@ impl PyMineWorkflowStatus {
 #[pyclass(name = "MineWorkflowPreflight", from_py_object)]
 #[derive(Clone)]
 pub struct PyMineWorkflowPreflight {
-    pub(super) inner: alfars_lab::MineWorkflowPreflight,
+    pub(super) inner: MineWorkflowPreflight,
 }
 
 #[pymethods]
@@ -815,7 +819,7 @@ impl PyMineConfig {
             vec![request_fingerprint],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: alfars_core::time::Duration::from_micros(0),
                 },

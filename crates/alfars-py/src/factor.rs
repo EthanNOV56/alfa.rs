@@ -5,7 +5,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDict};
 
 use alfars_core::time::{Duration, TradingDate};
-use alfars_lab::RetryPolicy;
+use alfars_lab::FactorValueRecord;
+use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy, records};
 
 use super::data_env::sync_window_date;
 use super::tasks::{PyRetryPolicy, PyTaskSpec};
@@ -113,7 +114,7 @@ impl PyFactorRunConfig {
             vec!["factor-value".into()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },
@@ -127,12 +128,12 @@ impl PyFactorRunConfig {
 #[pyclass(name = "FactorBacktestConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBacktestConfig {
-    pub(super) spec: alfars_lab::records::FactorBacktestSpec,
+    pub(super) spec: records::FactorBacktestSpec,
 }
 
 pub(super) fn factor_range_from_strings(
     value: &(String, String),
-) -> PyResult<alfars_lab::records::FactorDateRange> {
+) -> PyResult<records::FactorDateRange> {
     let start = sync_window_date(&value.0)?;
     let end = sync_window_date(&value.1)?;
     if start > end {
@@ -140,7 +141,7 @@ pub(super) fn factor_range_from_strings(
             "factor evaluation range start must be <= end",
         ));
     }
-    Ok(alfars_lab::records::FactorDateRange {
+    Ok(records::FactorDateRange {
         start: TradingDate::from_days(start.days() as u64),
         end: TradingDate::from_days(end.days() as u64),
     })
@@ -187,11 +188,11 @@ impl PyFactorBacktestConfig {
                 "strict factor backtest requires bins>=2, positive finite booksize/capacity/participation cap, positive max bytes, and at least one fold",
             ));
         }
-        let evaluation_plan = alfars_lab::records::ChronologicalEvaluationPlan {
+        let evaluation_plan = records::ChronologicalEvaluationPlan {
             folds: folds
                 .iter()
                 .map(|(train, validation)| {
-                    Ok(alfars_lab::records::ChronologicalFold {
+                    Ok(records::ChronologicalFold {
                         train: factor_range_from_strings(train)?,
                         validation: factor_range_from_strings(validation)?,
                     })
@@ -210,7 +211,7 @@ impl PyFactorBacktestConfig {
                 .map_err(|error| {
                     PyValueError::new_err(format!("factor expression is invalid: {error:?}"))
                 })?;
-        let spec = alfars_lab::records::FactorBacktestSpec {
+        let spec = records::FactorBacktestSpec {
             schema_version: "factor-backtest-spec.v1".into(),
             share_exchange: None,
             expected_factor_id: factor_run.factor_id.clone(),
@@ -218,7 +219,7 @@ impl PyFactorBacktestConfig {
             expected_market: factor_run.market.clone(),
             expected_direction: direction,
             bins,
-            engine: alfars_lab::records::FactorBacktestEngine::CpuSerialT2,
+            engine: records::FactorBacktestEngine::CpuSerialT2,
             exposure: alfars_executor::legacy::serial_matrix::SerialExposureDecl::SignedFactor {
                 caliber: alfars_executor::legacy::serial_matrix::FixedBooksizeAdditive { booksize },
                 participation_caliber:
@@ -234,7 +235,7 @@ impl PyFactorBacktestConfig {
             formation_policy:
                 alfars_expr::legacy::qcut::FactorFormationPolicy::LeadingUnavailablePrefixThenFail,
             price_coordinate:
-                alfars_lab::records::FactorResearchPriceCoordinate::BackwardAdjustedFirstValid,
+                records::FactorResearchPriceCoordinate::BackwardAdjustedFirstValid,
             cost_profile: alfars_executor::FactorCostProfile::AlphaBaseline,
             capacity_booksize,
             participation_cap,
@@ -258,7 +259,7 @@ impl PyFactorBacktestConfig {
             vec!["factor-backtest-report".into()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },
@@ -365,7 +366,7 @@ impl PyFactorBacktestConfig {
 #[pyclass(name = "FactorScreenConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorScreenConfig {
-    pub(super) factor: alfars_lab::records::FactorValueRecord,
+    pub(super) factor: FactorValueRecord,
     pub(super) bins: usize,
     pub(super) nav_mode: String,
     pub(super) capital: f64,
@@ -492,7 +493,7 @@ impl PyFactorScreenConfig {
             vec!["matrix-screen-report".into()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },
@@ -513,14 +514,14 @@ impl PyFactorScreenConfig {
 #[pyclass(name = "FactorScreenReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorScreenReport {
-    pub inner: alfars_lab::records::MatrixScreenRecord,
+    pub inner: records::MatrixScreenRecord,
 }
 
 /// Completed strict CPU T2 single-factor backtest report with audit provenance.
 #[pyclass(name = "FactorBacktestReport", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorBacktestReport {
-    pub inner: alfars_lab::records::FactorBacktestRecord,
+    pub inner: records::FactorBacktestRecord,
 }
 
 #[pymethods]
@@ -940,7 +941,7 @@ impl PyFactorScreenReport {
 #[pyclass(name = "Factor", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactor {
-    pub inner: alfars_lab::records::FactorValueRecord,
+    pub inner: FactorValueRecord,
     pub symbols: Option<Vec<String>>,
 }
 

@@ -28,7 +28,7 @@ pub(crate) fn eval_factor_inner(
     max_threads: Option<usize>,
     cache_dir: Option<PathBuf>,
 ) -> PyResult<PyFactor> {
-    alfars_lab::strat_label::reject_label_only_ops(&expression).map_err(lab_err)?;
+    alfars_lab::factor_matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
     let mut lab = checked_lab(&lab_ref.inner)?;
     let eff_bytes = max_bytes
         .or_else(|| lab.budget_max_bytes())
@@ -160,7 +160,7 @@ pub(crate) fn eval_factors_inner(
         return Ok(out.into_any().unbind());
     }
     for (_, expr) in &items {
-        alfars_lab::strat_label::reject_label_only_ops(expr).map_err(lab_err)?;
+        alfars_lab::factor_matrix::reject_label_only_ops(expr).map_err(lab_err)?;
     }
     let (eff_bytes, eff_threads, est_dims) = {
         let lab = checked_lab(&inner_arc)?;
@@ -221,7 +221,7 @@ pub(crate) fn eval_factors_inner(
         let m_ref = mask.as_deref();
         let c_ref = cache_dir.as_deref();
         type FactorChunkPair = (
-            Vec<(String, alfars_lab::records::FactorValueRecord)>,
+            Vec<(String, alfars_lab::FactorValueRecord)>,
             Vec<(String, String)>,
         );
         let chunk_outcome: Result<FactorChunkPair, LabError> =
@@ -296,7 +296,7 @@ pub(crate) fn eval_factors_inner(
                             Ok(outcome) => {
                                 let resolved: Vec<(
                                     String,
-                                    alfars_lab::records::FactorValueRecord,
+                                    alfars_lab::FactorValueRecord,
                                     Option<Vec<String>>,
                                 )> = out
                                     .into_iter()
@@ -456,7 +456,7 @@ pub(crate) fn factor_from_matrix_raw(
     let raw_dates: Vec<alfars_core::time::TradingDate> = date_strs
         .iter()
         .map(|d| {
-            alfars_lab::scheduler::parse_date(d)
+            alfars_lab::dataspec::parse_date(d)
                 .map(|date| alfars_core::time::TradingDate::from_days(u64::from(date.days())))
                 .map_err(|e| PyValueError::new_err(format!("invalid date {d:?}: {e:?}")))
         })
@@ -537,7 +537,7 @@ pub(crate) fn factor_from_matrix_raw(
                 rule_schema: "custom-matrix-v1".to_string(),
                 content_fingerprint: "custom".to_string(),
             });
-    let record = alfars_lab::records::FactorValueRecord::from_custom_matrix(
+    let record = alfars_lab::FactorValueRecord::from_custom_matrix(
         trading_dates,
         instruments,
         &flat,

@@ -9,7 +9,9 @@ use pyo3::types::{
 };
 
 use alfars_core::time::{Date, MarketTz, Timestamp, TradingDate};
-use alfars_lab::{ErrorDisposition, GateKind, GateVerdict, LabError, Report, TaskKind};
+use alfars_lab::legacy::research_bundle_legacy::ResearchBundleLimits;
+use alfars_lab::legacy::task_graph::{Report, TaskKind, TaskState};
+use alfars_lab::{ErrorDisposition, FactorValueRecord, GateKind, GateVerdict, LabError};
 
 use super::{AlfarsError, LookaheadError};
 
@@ -304,8 +306,8 @@ pub(super) fn research_bundle_limits_from_py(
     max_archive_bytes: &Bound<'_, PyAny>,
     max_payload_bytes: &Bound<'_, PyAny>,
     max_task_allocation_bytes: &Bound<'_, PyAny>,
-) -> PyResult<alfars_lab::ResearchBundleLimits> {
-    Ok(alfars_lab::ResearchBundleLimits {
+) -> PyResult<ResearchBundleLimits> {
+    Ok(ResearchBundleLimits {
         max_roots: positive_usize_arg("max_roots", max_roots)?,
         max_entries: positive_usize_arg("max_entries", max_entries)?,
         max_edges: positive_usize_arg("max_edges", max_edges)?,
@@ -430,7 +432,7 @@ pub(super) fn ts_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Timestamp> {
         ));
     }
     if let Ok(s) = obj.extract::<String>() {
-        let d = alfars_lab::scheduler::parse_date(&s)
+        let d = alfars_lab::dataspec::parse_date(&s)
             .map_err(|e| PyValueError::new_err(format!("invalid date {s:?}: {e:?}")))?;
         let micros = u64::from(d.days())
             .checked_mul(86_400_000_000)
@@ -481,7 +483,7 @@ pub(super) fn date_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Date> {
         return Err(PyTypeError::new_err("bool is not a valid date"));
     }
     if let Ok(s) = obj.extract::<String>() {
-        return alfars_lab::scheduler::parse_date(&s)
+        return alfars_lab::dataspec::parse_date(&s)
             .map_err(|e| PyValueError::new_err(format!("invalid date {s:?}: {e:?}")));
     }
     if let Ok(val) = obj.extract::<u64>() {
@@ -597,15 +599,15 @@ pub(super) fn normalize_date_iso(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
         .to_string())
 }
 
-pub(super) fn state_name(state: &alfars_lab::TaskState) -> &'static str {
+pub(super) fn state_name(state: &TaskState) -> &'static str {
     match state {
-        alfars_lab::TaskState::Queued => "Queued",
-        alfars_lab::TaskState::Running => "Running",
-        alfars_lab::TaskState::Succeeded => "Succeeded",
-        alfars_lab::TaskState::Failed => "Failed",
-        alfars_lab::TaskState::Cancelled => "Cancelled",
-        alfars_lab::TaskState::Retrying => "Retrying",
-        alfars_lab::TaskState::Blocked => "Blocked",
+        TaskState::Queued => "Queued",
+        TaskState::Running => "Running",
+        TaskState::Succeeded => "Succeeded",
+        TaskState::Failed => "Failed",
+        TaskState::Cancelled => "Cancelled",
+        TaskState::Retrying => "Retrying",
+        TaskState::Blocked => "Blocked",
     }
 }
 
@@ -930,7 +932,7 @@ pub(super) fn parse_role_thresholds(
 pub(super) fn extract_strat_factor_records(
     items: &[Bound<'_, PyAny>],
     fn_name: &str,
-) -> PyResult<Vec<alfars_lab::records::FactorValueRecord>> {
+) -> PyResult<Vec<FactorValueRecord>> {
     let mut records = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         if let Ok(factor) = item.extract::<PyRef<'_, PyFactor>>() {
@@ -977,10 +979,7 @@ pub(super) fn extract_strat_factor_records(
 
 pub(super) fn extract_mask_arg(
     mask: Option<&Bound<'_, PyAny>>,
-) -> PyResult<(
-    Option<String>,
-    Option<alfars_lab::records::FactorValueRecord>,
-)> {
+) -> PyResult<(Option<String>, Option<FactorValueRecord>)> {
     let Some(obj) = mask else {
         return Ok((None, None));
     };
@@ -1614,9 +1613,9 @@ pub(super) fn resolve_backtest_window(
     let Some((start_s, end_s)) = window else {
         return Ok(None);
     };
-    let start_d = alfars_lab::scheduler::parse_date(start_s)
+    let start_d = alfars_lab::dataspec::parse_date(start_s)
         .map_err(|e| PyValueError::new_err(format!("window[0]: {e:?}")))?;
-    let end_d = alfars_lab::scheduler::parse_date(end_s)
+    let end_d = alfars_lab::dataspec::parse_date(end_s)
         .map_err(|e| PyValueError::new_err(format!("window[1]: {e:?}")))?;
     if start_d > end_d {
         return Err(PyValueError::new_err(format!(
@@ -1717,7 +1716,7 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
     }
     if obj.is_instance(&date_cls)? {
         let iso: String = obj.call_method0("isoformat")?.extract()?;
-        return alfars_lab::scheduler::parse_date(&iso)
+        return alfars_lab::dataspec::parse_date(&iso)
             .map_err(|e| PyValueError::new_err(format!("{arg}: {e:?}")));
     }
     if obj.is_instance_of::<pyo3::types::PyBool>() {
@@ -1730,7 +1729,7 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
             )));
         }
         let s = format!("{:04}-{:02}-{:02}", iv / 10_000, (iv / 100) % 100, iv % 100);
-        return alfars_lab::scheduler::parse_date(&s)
+        return alfars_lab::dataspec::parse_date(&s)
             .map_err(|e| PyValueError::new_err(format!("{arg}: {e:?}")));
     }
     if let Ok(s) = obj.extract::<String>() {
@@ -1745,7 +1744,7 @@ pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<
         } else {
             trimmed.to_string()
         };
-        return alfars_lab::scheduler::parse_date(&norm)
+        return alfars_lab::dataspec::parse_date(&norm)
             .map_err(|e| PyValueError::new_err(format!("{arg}: {e:?}")));
     }
     Err(PyTypeError::new_err(format!(

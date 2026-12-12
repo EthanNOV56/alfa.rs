@@ -13,6 +13,7 @@ use pyo3::types::{PyBool, PyDict, PyModule, PyTuple};
 
 use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
+use alfars_lab::legacy::task_graph::LegacyLabTaskGraphExt;
 use alfars_lab::reports::ExecutionSpec;
 use alfars_lab::trial_ledger::{StrategyTrialRecord, TrialLedgerMode, TrialSplitRole};
 
@@ -258,9 +259,9 @@ fn run_closed_loop_opt_dict(
     let slippage_val = parse_slippage_model(slippage_model, impact_bps, adv_floor)?;
     let win_range = match window {
         Some((s, e)) => {
-            let sd = alfars_lab::scheduler::parse_date(&s)
+            let sd = alfars_lab::dataspec::parse_date(&s)
                 .map_err(|err| PyValueError::new_err(format!("{err:?}")))?;
-            let ed = alfars_lab::scheduler::parse_date(&e)
+            let ed = alfars_lab::dataspec::parse_date(&e)
                 .map_err(|err| PyValueError::new_err(format!("{err:?}")))?;
             Some(
                 DateRange::new(sd, ed)
@@ -591,7 +592,7 @@ fn run_explicit_weights_dict(
     }
     let mut parsed_dates = Vec::with_capacity(dates.len());
     for date in &dates {
-        let parsed = alfars_lab::scheduler::parse_date(date)
+        let parsed = alfars_lab::dataspec::parse_date(date)
             .map_err(|error| PyValueError::new_err(format!("{error:?}")))?;
         parsed_dates.push(alfars_core::time::TradingDate::from_days(u64::from(
             parsed.days(),

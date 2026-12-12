@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
 use alfars_data::panel::dataspec::UniverseSpec;
+use alfars_lab::legacy::task_graph::LegacyLabTaskGraphExt;
 
 use crate::conversions::{
     lab_err, naive_date_to_temporal, normalize_naive_date, parse_window_pair,
@@ -48,7 +49,7 @@ impl PyUniverseHandle {
         let d = naive_date_to_temporal(normalize_naive_date(day, "day")?)?;
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
-        lab.universe_members_dynamic(&self.def.name, d)
+        alfars_lab::factor_matrix::universe_members_dynamic(&mut lab, &self.def.name, d)
             .map_err(lab_err)
     }
 
@@ -306,7 +307,7 @@ impl PyUniverseNS {
         let d = naive_date_to_temporal(normalize_naive_date(day, "day")?)?;
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
-        lab.universe_members_dynamic(&name, d).map_err(lab_err)
+        alfars_lab::factor_matrix::universe_members_dynamic(&mut lab, &name, d).map_err(lab_err)
     }
 
     #[getter]

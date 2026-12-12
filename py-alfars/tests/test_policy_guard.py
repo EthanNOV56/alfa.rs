@@ -261,6 +261,40 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"]["alfars_warehouse::legacy::w2_diag"] == [
         "alfars-lab",
     ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::task_graph"] == [
+        "alfars",
+        "alfars-distributed",
+        "alfars-py",
+        "alfars-server",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::factor_warehouse"] == [
+        "alfars-distributed",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::strat_legacy"] == [
+        "alfars",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::opt_portfolio_legacy"] == [
+        "alfars",
+        "alfars-distributed",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::execution_legacy"] == [
+        "alfars",
+        "alfars-py",
+        "alfars-server",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::local_mine_legacy"] == [
+        "alfars-distributed",
+        "alfars-py",
+    ]
+    assert cfg["architecture"]["legacy_quarantine"][
+        "alfars_lab::legacy::research_bundle_legacy"
+    ] == [
+        "alfars",
+        "alfars-py",
+    ]
     for prefix in (
         "alfars_book::legacy::neutral_qp",
         "alfars_portfolio::legacy::t4",
@@ -274,6 +308,13 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars_diag::legacy::screen",
         "alfars_warehouse::legacy::execution_storage",
         "alfars_warehouse::legacy::w2_diag",
+        "alfars_lab::legacy::task_graph",
+        "alfars_lab::legacy::factor_warehouse",
+        "alfars_lab::legacy::strat_legacy",
+        "alfars_lab::legacy::opt_portfolio_legacy",
+        "alfars_lab::legacy::execution_legacy",
+        "alfars_lab::legacy::local_mine_legacy",
+        "alfars_lab::legacy::research_bundle_legacy",
     ):
         assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
     assert set(
@@ -288,6 +329,7 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "ExecError",
         "FactorCostProfile",
         "FeeSchedule",
+        "FixedBooksizeAdditive",
         "GpuT1",
         "GpuT1Error",
         "GpuT1Panels",
@@ -308,14 +350,20 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "NavFeeParams",
         "NavMode",
         "NavSlippageModel",
+        "NoExecutionReason",
         "PanelExecutionPriceKind",
         "PanelTradabilityInput",
         "PriceLevel",
         "RebalanceSchedule",
+        "SerialMatrixGrossNetOutput",
+        "SerialMatrixOutput",
+        "SignedFactorKernelOutput",
         "SnapshotBookEvent",
         "T1CostDecl",
         "T1FreezeEvent",
         "T1Nav",
+        "T2SizingMode",
+        "WeightRowState",
     }
     assert set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-portfolio/src/legacy"]
@@ -501,6 +549,26 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "WarehouseRow",
         "YearlyIcStats",
     }
+    lab_forbid = set(
+        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-lab/src/legacy"]
+    )
+    assert len(lab_forbid) == 201
+    assert {
+        "AlfarsLab",
+        "EvaluatedResearchLabel",
+        "FactorValueRecord",
+        "FactorPanelLineage",
+        "LabDataEnv",
+        "LabError",
+        "LabelMissingKind",
+        "LabelPanelEvidence",
+        "PipelineRunner",
+        "ResearchBundleError",
+        "StratLgbmResearch",
+        "StratLinearResearch",
+        "StratPreview",
+        "TrialLedger",
+    }.issubset(lab_forbid)
     assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert "alfars_data::legacy::execution" not in cfg["architecture"].get(

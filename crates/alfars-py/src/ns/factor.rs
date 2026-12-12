@@ -22,6 +22,7 @@ use alfars_lab::factor_postprocess::{
     IndustrySpec, MissingIndustryPolicy, PostprocessConfig, PostprocessCovariate, PostprocessMask,
     RegressWeightSpec, SizeSpec, StandardizeSpec, WinsorizeSpec,
 };
+use alfars_lab::legacy::factor_warehouse::LegacyLabWarehouseExt;
 use alfars_lab::{AlfarsLab, LabError};
 
 use crate::arrow_bridge::{py_to_record_batch, record_batch_to_polars};
@@ -281,7 +282,7 @@ fn parse_research_cutoff(cutoff: Option<&Bound<'_, PyAny>>) -> PyResult<Option<T
 
 fn resolve_postprocess_covariates(
     lab: &mut AlfarsLab,
-    ref_factor: &alfars_lab::records::FactorValueRecord,
+    ref_factor: &alfars_lab::FactorValueRecord,
     neutralize: Option<&Bound<'_, PyAny>>,
     eff_bytes: u64,
     eff_threads: Option<usize>,
@@ -337,7 +338,7 @@ fn resolve_postprocess_covariates(
 fn resolve_postprocess_mask(
     py: Python<'_>,
     lab: &mut AlfarsLab,
-    ref_factor: &alfars_lab::records::FactorValueRecord,
+    ref_factor: &alfars_lab::FactorValueRecord,
     eff_mask_py: Option<Py<PyAny>>,
     eff_bytes: u64,
     eff_threads: Option<usize>,
@@ -594,7 +595,7 @@ impl PyFactorNS {
         max_bytes: Option<u64>,
         max_threads: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        alfars_lab::strat_label::reject_label_only_ops(&expression).map_err(lab_err)?;
+        alfars_lab::factor_matrix::reject_label_only_ops(&expression).map_err(lab_err)?;
         let lab_ref = self.lab.borrow(py);
         let eff_mask = if universe.is_some() && matches!(mask, OptArg::Unset) {
             None
@@ -740,7 +741,7 @@ impl PyFactorNS {
     ) -> PyResult<Py<PyAny>> {
         let items = extract_expr_items(expressions)?;
         for (_, expr) in &items {
-            alfars_lab::strat_label::reject_label_only_ops(expr).map_err(lab_err)?;
+            alfars_lab::factor_matrix::reject_label_only_ops(expr).map_err(lab_err)?;
         }
         let (eff_mask, inner_arc) = {
             let lab_ref = self.lab.borrow(py);
@@ -1187,7 +1188,7 @@ impl PyFactorNS {
             eff_threads,
         )?;
 
-        let factor_refs: Vec<(String, &alfars_lab::records::FactorValueRecord)> = named
+        let factor_refs: Vec<(String, &alfars_lab::FactorValueRecord)> = named
             .iter()
             .map(|(name, f)| (name.clone(), &f.inner))
             .collect();
@@ -1305,7 +1306,7 @@ impl PyFactorNS {
             None
         };
 
-        let factor_refs: Vec<(String, &alfars_lab::records::FactorValueRecord)> = named
+        let factor_refs: Vec<(String, &alfars_lab::FactorValueRecord)> = named
             .iter()
             .map(|(name, f)| (name.clone(), &f.inner))
             .collect();

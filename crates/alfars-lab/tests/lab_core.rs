@@ -28,12 +28,11 @@ use alfars_lab::factor_postprocess::{
     RegressWeightSpec, StandardizeSpec, WinsorizeSpec, postprocess_factor_with_extras,
     postprocess_factors_many_with_extras,
 };
-use alfars_lab::records::FactorValueRecord;
 use alfars_lab::trial_ledger::{
     FactorTrialRecord, StrategyTrialRecord, TestUnsealRecord, TrialLedgerConfig, TrialLedgerMode,
     TrialScopeKey, TrialSplitRole,
 };
-use alfars_lab::{AlfarsLab, LabError};
+use alfars_lab::{AlfarsLab, FactorValueRecord, LabError};
 
 fn business_dates(start: NaiveDate, count: usize) -> Vec<NaiveDate> {
     let mut out = Vec::with_capacity(count);

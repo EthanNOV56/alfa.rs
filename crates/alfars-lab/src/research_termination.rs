@@ -1,40 +1,37 @@
-//! Per-Lab replay source binding, separate from factor and fit identities.
-use super::{AlfarsLab, LabError};
-use alfars_core::time::{ResearchCutoff, Timestamp, VisibilityCtx};
-use alfars_data::legacy::research::{LegacyResearchEnvExt, TerminationNoticeSnapshot};
-use std::sync::Arc;
+//! Pure zero-legacy termination policy formatting, decision-timestamp, and
+//! sidecar payload helpers (ADR-020 Stage 1a-ii).
+//!
+//! Legacy `AlfarsLab::research_termination_source` lives strictly inside
+//! quarantined strategy legacy plane over `LegacySessionSlots`.
 
-pub(super) fn invalid(detail: impl std::fmt::Display) -> LabError {
+use std::fmt::Display;
+use std::path::Path;
+
+use alfars_core::time::{Timestamp, TradingDate};
+
+use crate::error::LabError;
+
+pub(crate) fn invalid(detail: impl Display) -> LabError {
     LabError::ResourceLimit {
         detail: format!("termination replay context: {detail}"),
     }
 }
 
-pub(super) fn tag(source: Option<&TerminationNoticeSnapshot>) -> serde_json::Value {
-    match source {
-        Some(source) => serde_json::json!({"policy":"public-termination-exit.v1",
-            "source_fingerprint":source.fingerprint(),"data_cutoff_micros":source.run_cutoff().micros()}),
-        None => serde_json::Value::Null,
+pub(crate) fn termination_policy_tag(
+    fingerprint: Option<&str>,
+    cutoff_micros: Option<u64>,
+) -> serde_json::Value {
+    match (fingerprint, cutoff_micros) {
+        (Some(fingerprint), Some(data_cutoff_micros)) => serde_json::json!({
+            "policy": "public-termination-exit.v1",
+            "source_fingerprint": fingerprint,
+            "data_cutoff_micros": data_cutoff_micros,
+        }),
+        _ => serde_json::Value::Null,
     }
 }
 
-pub(super) fn sidecar(source: &TerminationNoticeSnapshot) -> impl serde::Serialize + '_ {
-    #[derive(serde::Serialize)]
-    struct View<'a> {
-        schema: &'static str,
-        policy: &'static str,
-        data_cutoff_micros: u64,
-        source: &'a TerminationNoticeSnapshot,
-    }
-    View {
-        schema: "termination-replay-policy.v1",
-        policy: "public-termination-exit.v1",
-        data_cutoff_micros: source.run_cutoff().micros(),
-        source,
-    }
-}
-
-pub(super) fn decision_at(date: alfars_core::time::TradingDate) -> Result<Timestamp, LabError> {
+pub(crate) fn decision_at(date: TradingDate) -> Result<Timestamp, LabError> {
     let micros = date
         .days()
         .checked_mul(86_400_000_000)
@@ -43,67 +40,9 @@ pub(super) fn decision_at(date: alfars_core::time::TradingDate) -> Result<Timest
     Ok(Timestamp::from_micros(micros))
 }
 
-impl AlfarsLab {
-    pub(super) fn research_termination_source(
-        &mut self,
-        cap: usize,
-    ) -> Result<Option<Arc<TerminationNoticeSnapshot>>, LabError> {
-        if matches!(&self.research_termination, Some(None)) {
-            return Ok(None);
-        }
-        let context = self
-            .research_ctx()
-            .ok_or_else(|| invalid("Research cutoff required"))?;
-        let (_, visibility) = super::scheduler::research_share_exchange_query(context)?;
-        let cutoff = match &visibility {
-            VisibilityCtx::Research(ctx) => match ctx.cutoff() {
-                ResearchCutoff::Instant(t) => t,
-                _ => return Err(invalid("exact cutoff required")),
-            },
-            _ => return Err(invalid("Research visibility required")),
-        };
-        if let Some(Some(source)) = &self.research_termination {
-            if source.run_cutoff() != cutoff {
-                return Err(invalid("sealed Data cutoff changed"));
-            }
-            return Ok(Some(Arc::clone(source)));
-        }
-        let source = match std::env::var("ALFARS_RESEARCH_TERMINATION_CATALOG") {
-            Err(std::env::VarError::NotPresent) => None,
-            Err(e) => return Err(invalid(e)),
-            Ok(catalog) => {
-                if catalog.trim().is_empty() || catalog.trim() != catalog {
-                    return Err(invalid("empty or padded catalog"));
-                }
-                let env = self
-                    .data_env
-                    .as_ref()
-                    .ok_or_else(|| invalid("configured Data required"))?;
-                Some(Arc::new(
-                    env.env
-                        .termination_notice_snapshot(
-                            &catalog,
-                            &visibility,
-                            cap.min(8 * 1024 * 1024),
-                        )
-                        .map_err(invalid)?,
-                ))
-            }
-        };
-        if let (Some(source), Some(path)) = (
-            &source,
-            std::env::var_os("ALFARS_RESEARCH_TERMINATION_SIDECAR"),
-        ) {
-            write_sidecar(source, std::path::Path::new(&path))?;
-        }
-        self.research_termination = Some(source.clone());
-        Ok(source)
-    }
-}
-
-pub(super) fn write_sidecar(
-    source: &TerminationNoticeSnapshot,
-    path: &std::path::Path,
+pub(crate) fn write_sidecar_payload(
+    payload: &impl serde::Serialize,
+    path: &Path,
 ) -> Result<(), LabError> {
     use std::io::Write;
     let file = std::fs::OpenOptions::new()
@@ -112,7 +51,7 @@ pub(super) fn write_sidecar(
         .open(path)
         .map_err(invalid)?;
     let mut writer = std::io::BufWriter::with_capacity(65536, file);
-    serde_json::to_writer(&mut writer, &sidecar(source)).map_err(invalid)?;
+    serde_json::to_writer(&mut writer, payload).map_err(invalid)?;
     writer.flush().map_err(invalid)?;
     writer.get_ref().sync_all().map_err(invalid)
 }

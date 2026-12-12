@@ -9,6 +9,8 @@ use pyo3::types::{PyDict, PyModule, PyString, PyTuple};
 
 use alfars_core::time::{DateRange, Timestamp};
 use alfars_lab::LabError;
+use alfars_lab::legacy::opt_portfolio_legacy::LegacyLabOptExt;
+use alfars_lab::legacy::strat_legacy::LegacyLabStratExt;
 
 use crate::conversions::{
     OptArg, extract_initial_weights, extract_signal_matrix, lab_err, naive_date_to_temporal,

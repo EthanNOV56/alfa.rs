@@ -3,7 +3,7 @@ use pyo3::prelude::*;
 
 use alfars_core::time::Date;
 use alfars_data::legacy::research::universe::UniverseDefinition;
-use alfars_lab::RetryPolicy;
+use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy};
 
 use super::tasks::{PyRetryPolicy, PyTaskSpec};
 
@@ -260,7 +260,7 @@ impl PyDataSyncConfig {
             vec!["sync-output".into()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: alfars_core::time::Duration::from_micros(0),
                 },

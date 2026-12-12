@@ -10,7 +10,9 @@ use pyo3::types::{
 
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{DateRange, Duration, Timestamp};
-use alfars_lab::{RetryPolicy, TaskId, TaskKind, TaskSpec};
+use alfars_lab::legacy::task_graph::{
+    BookRecord, ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec, scheduler,
+};
 
 use super::factor::PyBacktestReport;
 use super::opt::parse_market_tz;
@@ -26,7 +28,7 @@ pub struct PyBook {
 
 #[derive(Clone)]
 pub(super) enum PyBookInner {
-    Legacy(alfars_lab::records::BookRecord),
+    Legacy(BookRecord),
     Neutral {
         book: alfars_book::Book,
         opt_run_id: alfars_contracts::domain_ids::opt::OptRunId,
@@ -602,7 +604,7 @@ impl PyPortfolioConfig {
             .inner
             .deterministic_fingerprint()
             .map_err(portfolio_err)?;
-        let input = alfars_lab::encode_portfolio_request_envelope(&self.inner).map_err(lab_err)?;
+        let input = scheduler::encode_portfolio_request_envelope(&self.inner).map_err(lab_err)?;
         Ok(PyTaskSpec {
             inner: TaskSpec {
                 id: TaskId::new(format!("portfolio-{request_fingerprint}")),
@@ -610,7 +612,7 @@ impl PyPortfolioConfig {
                 inputs: vec![input],
                 outputs: vec![format!("portfolio-result:{request_fingerprint}")],
                 retry: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },

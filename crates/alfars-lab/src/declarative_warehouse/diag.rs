@@ -17,9 +17,9 @@ use alfars_warehouse::declarative::{
     QuantileProfilePayload, YearlyIcStats,
 };
 
-use super::super::factor_corr::FactorCorrMatrixReport;
-use super::super::records::FactorValueRecord;
-use super::super::t2_weights::{ExplicitExecution, QuantileBacktestReport, RankIcSummary};
+use crate::dataspec::factor_record::FactorValueRecord;
+use crate::factor_corr::FactorCorrMatrixReport;
+use crate::t2_weights::{ExplicitExecution, QuantileBacktestReport, RankIcSummary};
 
 fn round6(v: f64) -> f64 {
     if v.is_finite() {

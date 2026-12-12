@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::Sha256Hasher as Sha256;
-use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 
 use alfars_book::heuristic::{
@@ -22,21 +21,16 @@ use alfars_core::time::{
     Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
 use alfars_data::PanelPriceBasis;
-use alfars_data::legacy::research::{
-    LegacyResearchEnvExt, MarketTradableState, ParticipationState, StateBenchmark,
-};
 use alfars_data::storage::sources::tushare::source::TushareProduct;
-use alfars_executor::legacy::serial_matrix::{
-    ExecutionBenchmark, FixedBooksizeAdditive, NoExecutionReason, OrderExecutionModel,
-    SizingPolicy, WeightRowState, serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
-    serial_matrix_signed_general_writeoff, serial_matrix_t2_with_cost_schedule_and_skip,
-    serial_matrix_t2_with_cost_schedule_gross_and_skip,
-};
 use alfars_executor::{
-    LotRoundingPolicy, MatrixCostDecl, NavAccountConfig, NavMode, NavSlippageModel,
-    PanelExecutionPriceKind, PanelTradabilityInput, RebalanceSchedule, T1CostDecl, TradableState,
+    FixedBooksizeAdditive, LotRoundingPolicy, MatrixCostDecl, NavAccountConfig, NavMode,
+    NavSlippageModel, NoExecutionReason, PanelExecutionPriceKind, PanelTradabilityInput,
+    RebalanceSchedule, T1CostDecl, T2SizingMode, TradableState, WeightRowState,
     bar_availability_states, decode_tradable_state_u8, evaluate_panel_tradability,
-    resolve_limit_rule_for_schedule, run_nav_account_weights, t1_nav,
+    resolve_limit_rule_for_schedule, run_nav_account_weights,
+    serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
+    serial_matrix_signed_general_writeoff, serial_matrix_t2_slice, serial_matrix_t2_slice_gross,
+    t1_nav,
 };
 
 pub use alfars_diag::ic::{RankAutocorrSummary, RankIcSummary, YearlyRankIc};
@@ -59,9 +53,14 @@ pub use alfars_executor::{
     resolve_commission_and_extra_rates, resolve_daily_costs,
 };
 
-use super::AlfarsLab;
-use super::error::LabError;
-use super::scheduler::{LabDataEnv, factor_market_role};
+use crate::dataspec::factor_record::{
+    LabDataEnv, factor_market_role, materialize_dataset_columns_on_demand,
+};
+pub use crate::dataspec::factor_record::{date_to_ymd_i64, format_ymd};
+use crate::error::LabError;
+use crate::factor_matrix::eval_lagged_expr_aligned;
+use crate::session::AlfarsLab;
+pub use crate::session::{CachedMarket, SessionCachedMarket, resolve_symbols};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -191,16 +190,6 @@ fn default_turnover_convention() -> String {
     "two_sided".to_string()
 }
 
-pub fn date_to_ymd_i64(date: Date) -> i64 {
-    chrono::NaiveDate::try_from(date)
-        .map(|naive| {
-            i64::from(naive.year()) * 10_000
-                + i64::from(naive.month()) * 100
-                + i64::from(naive.day())
-        })
-        .unwrap_or(0)
-}
-
 fn format_trading_ymd(td: TradingDate) -> String {
     Date::try_from(td)
         .map(format_ymd)
@@ -301,27 +290,6 @@ pub struct MarketPanelResult {
     pub codes: Vec<String>,
     /// Field name -> row-major dates × codes values (matching `codes` order).
     pub fields: Vec<(String, Vec<f64>)>,
-}
-
-pub struct CachedMarket {
-    pub open: Vec<f64>,
-    pub close: Vec<f64>,
-    pub vwap: Vec<f64>,
-    pub states: Vec<u8>,
-}
-
-impl CachedMarket {
-    pub fn bytes(&self) -> u64 {
-        ((self.open.capacity() + self.close.capacity() + self.vwap.capacity()) as u64)
-            .saturating_mul(std::mem::size_of::<f64>() as u64)
-            .saturating_add(self.states.capacity() as u64)
-    }
-}
-
-pub struct SessionCachedMarket {
-    pub key: String,
-    pub market: std::sync::Arc<CachedMarket>,
-    pub bytes: u64,
 }
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
@@ -427,12 +395,6 @@ pub(crate) fn check_lookahead(last_date: Date, cutoff: Timestamp) -> Result<(), 
         });
     }
     Ok(())
-}
-
-pub fn format_ymd(date: Date) -> String {
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch valid");
-    let d = epoch + chrono::Duration::days(i64::from(date.days()));
-    d.format("%Y-%m-%d").to_string()
 }
 
 fn resolve_mode(req: &ExplicitWeightsRequest) -> Result<ExplicitMode, LabError> {
@@ -840,7 +802,7 @@ fn compute_market_source_fingerprint(lab: &AlfarsLab, market_dataset: &str) -> S
     hasher.update(b"market-source-fp-v1:");
     hasher.update(market_dataset.as_bytes());
     hasher.update([0u8]);
-    let Some(env) = lab.data_env.as_ref() else {
+    let Some(env) = lab.data_env() else {
         hasher.update(b"no_env");
         return hex(hasher.finalize());
     };
@@ -901,8 +863,7 @@ pub(crate) fn load_optional_adv_plane(
     }
     let (market_dataset, dataset_fields) = {
         let env = lab
-            .data_env
-            .as_mut()
+            .data_env_mut()
             .ok_or_else(|| LabError::Internal("adv loading requires configured Data".into()))?;
         let market_dataset = resolve_market_dataset(&env.env)?;
         let dataset_fields: BTreeSet<String> = env
@@ -933,7 +894,7 @@ pub(crate) fn load_optional_adv_plane(
     if !dataset_fields.contains(&field_name) {
         // Support Expr DSL strings (e.g. `adv_field="ts_mean(amount, 20)"`),
         // strictly t-1 lagged and cutoff-guarded, matching `BookSpec(adv=...)`.
-        let lagged = super::research_opt::eval_lagged_expr_aligned(
+        let lagged = eval_lagged_expr_aligned(
             lab,
             &req.dates,
             &req.instruments,
@@ -949,8 +910,7 @@ pub(crate) fn load_optional_adv_plane(
         return Ok(Some(lagged));
     }
     let env = lab
-        .data_env
-        .as_mut()
+        .data_env_mut()
         .ok_or_else(|| LabError::Internal("adv loading requires configured Data".into()))?;
     let first_civil = Date::try_from(req.dates[0])
         .map_err(|_| LabError::Internal("adv start date out of civil Date range".into()))?;
@@ -958,7 +918,7 @@ pub(crate) fn load_optional_adv_plane(
         .map_err(|_| LabError::Internal("adv end date out of civil Date range".into()))?;
     let window = DateRange::new(first_civil, last_civil)
         .ok_or_else(|| LabError::Internal("adv window invalid".into()))?;
-    super::scheduler::materialize_dataset_columns_on_demand(
+    materialize_dataset_columns_on_demand(
         env,
         &market_dataset,
         window,
@@ -1018,9 +978,9 @@ fn build_market(
         .ok_or_else(|| LabError::ResourceLimit {
             detail: "backtest market plane accounting overflow".into(),
         })?;
+    let tushare_hooks = lab.tushare_hooks();
     let env: &mut LabDataEnv = lab
-        .data_env
-        .as_mut()
+        .data_env_mut()
         .ok_or_else(|| LabError::Internal("backtest requires AlfarsLab.from_config".into()))?;
     for (instrument, symbol) in req.instruments.iter().zip(&req.symbols) {
         env.env
@@ -1089,8 +1049,8 @@ fn build_market(
         == Some(TushareProduct::Stock)
         && env
             .env
-            .strict_tushare_root(calendar.lineage().source())
-            .is_ok();
+            .tushare_roots
+            .contains_key(calendar.lineage().source());
     let use_panel_tradable = !req.ignore_tradability && !is_fund && !is_tushare_stock;
 
     // Projected, chunked, parallel materialization bounded by `cap - caller_live`:
@@ -1134,7 +1094,7 @@ fn build_market(
             }
         }
     }
-    super::scheduler::materialize_dataset_columns_on_demand(
+    materialize_dataset_columns_on_demand(
         env,
         &market_dataset,
         window,
@@ -1500,113 +1460,24 @@ fn build_market(
             base_live.saturating_add(plane_bytes.saturating_mul(4)),
             "build_market tradable_state",
         )?;
-        let root = env
-            .env
-            .strict_tushare_root(&raw_open.version.calendar.source_name)
-            .map_err(|e| LabError::Internal(format!("backtest source root: {e:?}")))?;
-        let compact = alfars_data::legacy::execution::compact_cutoff(req.research_cutoff.micros())
-            .map_err(|e| LabError::Internal(format!("backtest listing cutoff: {e:?}")))?;
-        let (listing_dates, _) = alfars_data::legacy::research::daily_listing_dates(
-            &root,
-            &compact,
-            state_budget,
-            false,
-        )
-        .map_err(|e| LabError::Internal(format!("backtest listing dates: {e:?}")))?;
-        let n_assets = req.instruments.len();
-        let list_delist_ymds: Vec<Option<(i64, Option<i64>)>> = req
-            .symbols
-            .iter()
-            .map(|sym| listing_dates.get(sym).copied())
-            .collect();
-        let mut participation = vec![ParticipationState::InUniverse; cells];
-        let outside_mask = req
-            .outside_participation
-            .as_deref()
-            .filter(|mask| mask.len() == cells);
-        for (t, d) in req.dates.iter().enumerate() {
-            let ymd =
-                date_to_ymd_i64(Date::try_from(*d).map_err(|_| {
-                    LabError::Internal("backtest date out of civil Date range".into())
-                })?);
-            let row_off = t * n_assets;
-            for (i, &ld_opt) in list_delist_ymds.iter().enumerate() {
-                let idx = row_off + i;
-                // CR-205 F3: On a paused-listing first day (`listed <= ymd < delist`,
-                // no daily bar), causal `lag_factor_panel_once` leaves `outside_mask`
-                // false whenever `i` was active on `t - 1`. Mark such no-bar listed
-                // cells `OutsideParticipation` before `daily_tradable_state` so any
-                // `suspend_d` row still resolves to `Suspended` and unrecorded
-                // exchange paused-listings map cleanly to `TradableState::Suspended`
-                // below rather than failing as `(None, InUniverse)`.
-                let listed_pre_delist_no_bar = ld_opt.is_some_and(|(listed, delist)| {
-                    ymd >= listed && delist.is_none_or(|dl| ymd < dl)
-                }) && !(open_values[idx].is_finite()
-                    && open_values[idx] > 0.0)
-                    && !(close_values[idx].is_finite() && close_values[idx] > 0.0);
-                if ld_opt.is_some_and(|(listed, _)| ymd < listed)
-                    || outside_mask.is_some_and(|mask| mask[idx])
-                    || listed_pre_delist_no_bar
-                {
-                    participation[idx] = ParticipationState::OutsideParticipation;
-                }
-            }
-        }
-        let daily = env
-            .env
-            .daily_tradable_state(
-                &raw_open,
-                &participation,
-                StateBenchmark::Open,
-                state_budget,
+        let hooks = tushare_hooks.as_ref().ok_or_else(|| {
+            LabError::Internal(
+                "Tushare tradable state requires Tushare legacy hooks (bind via AlfarsLab.from_config)"
+                    .into(),
             )
-            .map_err(|e| LabError::Internal(format!("backtest tradable state: {e:?}")))?;
-        drop(raw_open);
-        drop(participation);
-        if daily.dates != req.dates || daily.instruments != req.instruments {
-            return Err(LabError::Internal(
-                "backtest state axes differ from request".into(),
-            ));
-        }
-        let mut out = Vec::with_capacity(cells);
-        for (idx, cell) in daily.cells.iter().enumerate() {
-            let t = idx / n_assets;
-            let i = idx % n_assets;
-            out.push(match (cell.market, cell.participation) {
-                (None, ParticipationState::OutsideParticipation) => {
-                    // Exchange paused-listing (暂停上市, e.g. 300104.SZ 2019-05-13..2020-06-04):
-                    // listed and not yet delisted, with no bar and no suspend_d row.
-                    // Physically untradable -> map to Suspended so any existing holding
-                    // stays pinned until resumption or delisting rather than failing as
-                    // non-existent OutsideParticipation. Pre-listing and limit-free trading
-                    // days (finite bar) remain strictly OutsideParticipation.
-                    let ymd = date_to_ymd_i64(Date::try_from(req.dates[t]).map_err(|_| {
-                        LabError::Internal("backtest date out of civil Date range".into())
-                    })?);
-                    let listed_pre_delist = list_delist_ymds[i].is_some_and(|(listed, delist)| {
-                        ymd >= listed && delist.is_none_or(|d| ymd < d)
-                    });
-                    let no_bar = !(open_values[idx].is_finite() && open_values[idx] > 0.0)
-                        && !(close_values[idx].is_finite() && close_values[idx] > 0.0);
-                    if listed_pre_delist && no_bar {
-                        TradableState::Suspended as u8
-                    } else {
-                        TradableState::OutsideParticipation as u8
-                    }
-                }
-                (Some(MarketTradableState::Normal), _) => TradableState::Normal as u8,
-                (Some(MarketTradableState::Suspended), _) => TradableState::Suspended as u8,
-                (Some(MarketTradableState::LimitUp), _) => TradableState::LimitUp as u8,
-                (Some(MarketTradableState::LimitDown), _) => TradableState::LimitDown as u8,
-                (Some(MarketTradableState::Delisted), _) => TradableState::Delisted as u8,
-                (None, ParticipationState::InUniverse) => {
-                    return Err(LabError::Internal(
-                        "backtest state market/participation pair invalid".into(),
-                    ));
-                }
-            });
-        }
-        out
+        })?;
+        hooks.resolve_tushare_tradable_states(
+            env,
+            &raw_open,
+            &req.dates,
+            &req.instruments,
+            &req.symbols,
+            req.research_cutoff,
+            req.outside_participation.as_deref(),
+            &open_values,
+            &close_values,
+            state_budget,
+        )?
     };
 
     let out = CachedMarket {
@@ -1754,32 +1625,6 @@ pub fn summarize_backtest(
             .insert(sym.clone(), (mean_w * 10_000.0).round() / 10_000.0);
     }
     summary
-}
-
-/// Resolve `InstrumentId`s to canonical `ts_code` strings via `lab`'s bound `data_env`.
-pub fn resolve_symbols(
-    lab: &AlfarsLab,
-    instruments: &[InstrumentId],
-) -> Result<Vec<String>, LabError> {
-    let env = lab
-        .data_env
-        .as_ref()
-        .ok_or_else(|| LabError::Internal("backtest requires AlfarsLab.from_config".into()))?;
-    instruments
-        .iter()
-        .map(|id| {
-            env.env
-                .symbol_ids
-                .get(&id.as_u64())
-                .cloned()
-                .ok_or_else(|| {
-                    LabError::Internal(format!(
-                        "cannot resolve symbol for instrument id {}",
-                        id.as_u64()
-                    ))
-                })
-        })
-        .collect()
 }
 
 fn execute_kernel(
@@ -2080,28 +1925,11 @@ fn execute_kernel(
                     n_dates,
                     n_assets,
                 )?;
-                let (model, sizing_opt) = match req.execution {
-                    ExplicitExecution::Vwap => (
-                        OrderExecutionModel {
-                            benchmark: ExecutionBenchmark::CanonicalDailyVwap,
-                            sizing: SizingPolicy::ContinuousSizing,
-                        },
-                        None,
-                    ),
-                    ExplicitExecution::Open => (
-                        OrderExecutionModel {
-                            benchmark: ExecutionBenchmark::Open,
-                            sizing: SizingPolicy::FixedAtDecision,
-                        },
-                        Some(sizing.as_slice()),
-                    ),
-                    ExplicitExecution::Close => (
-                        OrderExecutionModel {
-                            benchmark: ExecutionBenchmark::Close,
-                            sizing: SizingPolicy::FixedAtDecision,
-                        },
-                        Some(sizing.as_slice()),
-                    ),
+                let (sizing_mode, sizing_opt) = match req.execution {
+                    ExplicitExecution::Vwap => (T2SizingMode::ContinuousSizing, None),
+                    ExplicitExecution::Open | ExplicitExecution::Close => {
+                        (T2SizingMode::FixedAtDecision, Some(sizing.as_slice()))
+                    }
                 };
                 let schedule = match req.rebalance {
                     ExplicitRebalance::Daily => RebalanceSchedule::Daily,
@@ -2109,7 +1937,7 @@ fn execute_kernel(
                         RebalanceSchedule::Sparse { threshold }
                     }
                 };
-                let kernel = serial_matrix_t2_with_cost_schedule_and_skip(
+                let kernel = serial_matrix_t2_slice(
                     eff_weights,
                     &close,
                     sizing_opt,
@@ -2119,7 +1947,7 @@ fn execute_kernel(
                     n_assets,
                     &req.cost,
                     daily_costs.as_deref(),
-                    &model,
+                    sizing_mode,
                     &schedule,
                     eff_warmup_days,
                     1e-12,
@@ -2185,8 +2013,7 @@ pub(crate) fn load_or_build_market(
     caller_live_bytes: u64,
 ) -> Result<(String, std::sync::Arc<CachedMarket>, bool), LabError> {
     let dataset_tag = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .and_then(|env| resolve_market_dataset(&env.env).ok())
         .unwrap_or_default();
     let source_fp = compute_market_source_fingerprint(lab, &dataset_tag);
@@ -2208,7 +2035,7 @@ pub(crate) fn load_or_build_market(
         }),
     ))?;
     let (market, hit): (std::sync::Arc<CachedMarket>, bool) =
-        if let Some(cached) = lab.market_cache.as_ref().filter(|c| c.key == market_key) {
+        if let Some(cached) = lab.market_cache().filter(|c| c.key == market_key) {
             (std::sync::Arc::clone(&cached.market), true)
         } else {
             lab.evict_market_cache();
@@ -2217,19 +2044,20 @@ pub(crate) fn load_or_build_market(
                 .cache_dir
                 .as_ref()
                 .map(|dir| dir.join(format!("market_{market_key}.bin")));
-            let disk_hit = disk_path.as_ref().is_some_and(|p| p.exists());
-            let loaded = if disk_hit {
-                read_market_binary(disk_path.as_ref().expect("disk_path verified"))?
-            } else {
-                build_market(lab, probe_req, &market_key, caller_live_bytes)?
+            let (loaded, disk_hit) = match disk_path.as_ref() {
+                Some(path) if path.exists() => (read_market_binary(path)?, true),
+                _ => (
+                    build_market(lab, probe_req, &market_key, caller_live_bytes)?,
+                    false,
+                ),
             };
             let arc = std::sync::Arc::new(loaded);
             let bytes = arc.bytes();
-            lab.market_cache = Some(SessionCachedMarket {
+            lab.set_market_cache(Some(SessionCachedMarket {
                 key: market_key.clone(),
                 market: std::sync::Arc::clone(&arc),
                 bytes,
-            });
+            }));
             (arc, disk_hit)
         };
     Ok((market_key, market, hit))
@@ -2241,8 +2069,7 @@ pub fn run_explicit_weights(
 ) -> Result<ExplicitWeightsReport, LabError> {
     let (cells, resolved, warmup_days) = validate(req)?;
     let dataset_tag = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .and_then(|env| resolve_market_dataset(&env.env).ok())
         .unwrap_or_default();
     let source_fp = compute_market_source_fingerprint(lab, &dataset_tag);
@@ -3373,28 +3200,11 @@ fn run_quantile_backtest_with_market(
     }
     let pool = ResearchPool::new(workers, shared_bytes, req.max_task_allocation_bytes)?;
 
-    let (lo_model, lo_sizing) = match req.execution {
-        ExplicitExecution::Vwap => (
-            OrderExecutionModel {
-                benchmark: ExecutionBenchmark::CanonicalDailyVwap,
-                sizing: SizingPolicy::ContinuousSizing,
-            },
-            None,
-        ),
-        ExplicitExecution::Open => (
-            OrderExecutionModel {
-                benchmark: ExecutionBenchmark::Open,
-                sizing: SizingPolicy::FixedAtDecision,
-            },
-            shared_lo.sizing.as_deref(),
-        ),
-        ExplicitExecution::Close => (
-            OrderExecutionModel {
-                benchmark: ExecutionBenchmark::Close,
-                sizing: SizingPolicy::FixedAtDecision,
-            },
-            shared_lo.sizing.as_deref(),
-        ),
+    let (lo_sizing_mode, lo_sizing) = match req.execution {
+        ExplicitExecution::Vwap => (T2SizingMode::ContinuousSizing, None),
+        ExplicitExecution::Open | ExplicitExecution::Close => {
+            (T2SizingMode::FixedAtDecision, shared_lo.sizing.as_deref())
+        }
     };
     let lo_schedule = match req.rebalance {
         ExplicitRebalance::Daily => RebalanceSchedule::Daily,
@@ -3441,7 +3251,7 @@ fn run_quantile_backtest_with_market(
             let t_j = Instant::now();
             if job_idx < req.groups {
                 let weights = assign.materialize_group(job_idx);
-                let kernel = serial_matrix_t2_with_cost_schedule_gross_and_skip(
+                let kernel = serial_matrix_t2_slice_gross(
                     &weights,
                     &shared_lo.close,
                     lo_sizing,
@@ -3451,7 +3261,7 @@ fn run_quantile_backtest_with_market(
                     n_assets,
                     &req.cost,
                     daily_costs.as_deref(),
-                    &lo_model,
+                    lo_sizing_mode,
                     &lo_schedule,
                     start_t,
                     1e-12,
@@ -4085,8 +3895,7 @@ pub fn run_quantile_backtest(
     let (_mk, market, market_cache_hit) = load_or_build_market(lab, &probe, caller_signal_bytes)?;
     let market_load_s = round_secs(t_mkt.elapsed());
     let retained_pool_bytes = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .map(|env| env.pool.retained_data_bytes())
         .unwrap_or(0)
         .saturating_add(lab.retained_participation_cache_bytes());
@@ -4171,8 +3980,7 @@ pub fn run_quantile_backtest_many_ext(
         loaded_markets.push(reused);
     }
     let retained_pool_bytes = lab
-        .data_env
-        .as_ref()
+        .data_env()
         .map(|env| env.pool.retained_data_bytes())
         .unwrap_or(0)
         .saturating_add(lab.retained_participation_cache_bytes());
@@ -4264,7 +4072,7 @@ pub fn load_market_panel(
     };
     let window = match req.window {
         Some(w) => w,
-        None => lab.data_range.ok_or_else(|| {
+        None => lab.data_range().ok_or_else(|| {
             LabError::Internal(
                 "panel requires a date window (call lab.set_data_range(...) or pass window=)"
                     .into(),
@@ -4273,7 +4081,7 @@ pub fn load_market_panel(
     };
     check_lookahead(window.end(), cutoff)?;
 
-    let env: &mut LabDataEnv = lab.data_env.as_mut().ok_or_else(|| {
+    let env: &mut LabDataEnv = lab.data_env_mut().ok_or_else(|| {
         LabError::Internal(
             "panel requires a configured data environment — construct with \
              AlfarsLab.from_config(toml_path), AlfarsLab.from_parquet(path), or \
@@ -4357,7 +4165,7 @@ pub fn load_market_panel(
     if effective_adjusted && !sync_cols.iter().any(|c| c == "adj_factor") {
         sync_cols.push("adj_factor".to_string());
     }
-    super::scheduler::materialize_dataset_columns_on_demand(
+    materialize_dataset_columns_on_demand(
         env,
         &market_dataset,
         window,

@@ -50,11 +50,15 @@ pub use intraday::{
     execute_intraday_rebalance_step_with_options, merge_attribution, run_intraday_replay,
 };
 pub use nav_account::{
-    ContinuousSettlement, LotRoundingPolicy, LotSettlement, NavAccountConfig, NavAccountOutput,
-    RebalanceSchedule, resolve_limit_rule_for_schedule, run_nav_account_closed_loop,
-    run_nav_account_weights, settle_continuous_rebalance, settle_continuous_rebalance_with_fees,
-    settle_lot_rebalance_step, settle_lot_rebalance_step_with_fees,
-    settle_signed_continuous_rebalance, settle_signed_lot_rebalance_step,
+    ContinuousSettlement, FixedBooksizeAdditive, LotRoundingPolicy, LotSettlement,
+    NavAccountConfig, NavAccountOutput, NoExecutionReason, RebalanceSchedule,
+    SerialMatrixGrossNetOutput, SerialMatrixOutput, SignedFactorKernelOutput, T2SizingMode,
+    WeightRowState, resolve_limit_rule_for_schedule, run_nav_account_closed_loop,
+    run_nav_account_weights, serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
+    serial_matrix_signed_general_writeoff, serial_matrix_t2_slice, serial_matrix_t2_slice_gross,
+    settle_continuous_rebalance, settle_continuous_rebalance_with_fees, settle_lot_rebalance_step,
+    settle_lot_rebalance_step_with_fees, settle_signed_continuous_rebalance,
+    settle_signed_lot_rebalance_step,
 };
 pub use t1::{NavMode, T1FreezeEvent, T1Nav, t1_nav, t1_nav_flat_core};
 pub use tradability::{

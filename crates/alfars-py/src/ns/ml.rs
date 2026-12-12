@@ -503,8 +503,7 @@ impl PyMlNS {
         let (resolved_factors, feature_names) =
             resolve_bundle_factors(py, &self.lab, factors, eff_mask.as_ref())?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "ml.export_bundle")?;
-        let factor_refs: Vec<&alfars_lab::records::FactorValueRecord> =
-            owned_records.iter().collect();
+        let factor_refs: Vec<&alfars_lab::FactorValueRecord> = owned_records.iter().collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
 
         let first = factor_refs.first().ok_or_else(|| {
@@ -556,7 +555,7 @@ impl PyMlNS {
         let cap = lab.budget_max_bytes().unwrap_or(4 << 30);
         let eff_threads = lab.budget_max_threads();
         let resolved_mask = if mask_expr.is_some() || mask_factor.is_some() {
-            alfars_lab::strat_label::resolve_strat_mask(
+            alfars_lab::factor_postprocess::resolve_strat_mask(
                 &mut lab,
                 first,
                 mask_expr.as_deref(),
@@ -592,15 +591,16 @@ impl PyMlNS {
 
         let (labels_raw, effective_purge_gap): (Option<Vec<f64>>, usize) = match label {
             Some(ref label_expr) => {
-                let evaluated = alfars_lab::strat_label::evaluate_strat_label(
-                    &mut lab,
-                    &factor_refs,
-                    Some(label_expr.as_str()),
-                    Some(&active_raw),
-                    None,
-                    cap,
-                )
-                .map_err(lab_err)?;
+                let evaluated: alfars_lab::modeling::label::EvaluatedResearchLabel =
+                    alfars_lab::modeling::label::evaluate_research_label(
+                        &mut lab,
+                        &factor_refs,
+                        Some(label_expr.as_str()),
+                        Some(&active_raw),
+                        None,
+                        cap,
+                    )
+                    .map_err(lab_err)?;
                 let min_purge = evaluated.required_purge_sessions.saturating_add(1).max(1);
                 let eff_purge = match purge_gap {
                     Some(0) => {

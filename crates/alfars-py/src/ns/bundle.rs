@@ -3,6 +3,7 @@
 //! All paths (`destination`, `source`) are forwarded raw to `alfars_lab` with
 //! zero tilde expansion, resolution, or canonicalization policy in PyO3.
 
+use alfars_lab::legacy::research_bundle_legacy::{LegacyLabBundleExt, ResearchBundleRootRecord};
 use pyo3::prelude::*;
 
 use crate::backtest_records::{PyBacktestRunRecord, PyBacktestRunRecordInner};
@@ -148,13 +149,13 @@ impl PyBundleNS {
             )
             .map_err(lab_err)?;
         let value = match record {
-            alfars_lab::ResearchBundleRootRecord::StratRun(inner) => {
+            ResearchBundleRootRecord::StratRun(inner) => {
                 Bound::new(py, PyStrat { inner })?.into_any()
             }
-            alfars_lab::ResearchBundleRootRecord::OptRun(inner) => {
+            ResearchBundleRootRecord::OptRun(inner) => {
                 Bound::new(py, PyOptRun { inner })?.into_any()
             }
-            alfars_lab::ResearchBundleRootRecord::AccountBacktest(inner) => Bound::new(
+            ResearchBundleRootRecord::AccountBacktest(inner) => Bound::new(
                 py,
                 PyBacktestRunRecord {
                     inner: PyBacktestRunRecordInner::Account(Box::new(inner)),

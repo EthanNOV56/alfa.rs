@@ -17,10 +17,13 @@ use serde::{Deserialize, Serialize};
 use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange, MarketTz, SystemClock, Timestamp};
+use alfars_lab::legacy::execution_legacy::{LegacyLabExecutionExt, ResearchPackage};
+use alfars_lab::legacy::task_graph::{
+    ErrorClass, LegacyLabTaskGraphExt, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+};
 use alfars_lab::{
     AlfarsLab, DeploymentRecord, ErrorDisposition, GateKind, GateRequest, GateVerdict,
-    IncidentProtocol, LabError, ReleasePlan, ResearchPackage, RetryPolicy, TaskGraph, TaskId,
-    TaskKind, TaskSpec,
+    IncidentProtocol, LabError, ReleasePlan,
 };
 use alfars_persistence::PersistenceStore;
 
@@ -90,7 +93,7 @@ impl TaskSpecJson {
             inputs: self.inputs,
             outputs: self.outputs,
             retry: RetryPolicy {
-                error_class: alfars_lab::ErrorClass::NonRetryable,
+                error_class: ErrorClass::NonRetryable,
                 max_attempts: self.retry_max_attempts,
                 backoff: alfars_core::time::Duration::from_micros(self.retry_backoff_micros),
             },

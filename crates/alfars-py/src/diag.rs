@@ -11,7 +11,7 @@ use alfars_diag::legacy::factor_evidence::{
 use alfars_diag::legacy::screen::{
     LayerSummary, LegProjection, LegSeries, LongShortSection, ScreenSection,
 };
-use alfars_lab::{DiagReport, RetryPolicy};
+use alfars_lab::legacy::task_graph::{DiagReport, ErrorClass, RetryPolicy};
 
 use super::factor::{
     PyBacktestReport, PyFactorBacktestConfig, PyFactorRunConfig, PyFactorScreenConfig,
@@ -113,7 +113,7 @@ impl PyDiagConfig {
             vec!["factor-test-report".to_string()],
             PyRetryPolicy {
                 inner: RetryPolicy {
-                    error_class: alfars_lab::ErrorClass::NonRetryable,
+                    error_class: ErrorClass::NonRetryable,
                     max_attempts: 0,
                     backoff: Duration::from_micros(0),
                 },

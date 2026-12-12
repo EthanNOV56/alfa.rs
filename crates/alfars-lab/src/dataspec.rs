@@ -1,5 +1,16 @@
-//! Pure-Rust Stage-1 `DataSpec` + `ForeignAsset` orchestration and direct in-memory
-//! `AlfarsLab` construction (L3, zero PyO3, zero temporary Parquet/TOML files).
+//! Pure-Rust Stage-1 `DataSpec` + `ForeignAsset` orchestration and core
+//! data/factor record carriers (L3, zero PyO3, zero temporary Parquet/TOML files).
+
+pub mod factor_record;
+
+pub use factor_record::{
+    FactorDataRefs, FactorPanelLineage, FactorPoolInput, FactorRevisionChainWire,
+    FactorRevisionEntryWire, FactorUniverseMask, FactorUniverseSelection, FactorValueProvenance,
+    FactorValueRecord, LabDataEnv, NamedDataRevision, NamedDataVersion, NamedPanelInputLineage,
+    PoolRef, StableCalendarLineage, StablePanelVersion, StablePriceBasis, StableUniverseVersion,
+    date_to_ymd_i64, fast_panel_wire_digest, format_ymd, materialize_dataset_columns_on_demand,
+    parse_date, parse_universe_filter, sync_dataset, sync_dataset_projected,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -8,24 +19,20 @@ use std::sync::Arc;
 use arrow::array::Array;
 use chrono::NaiveDate;
 
-use alfars_audit::{AuditEngine, SignerHandle};
-use alfars_core::ids::{DataVersion, DatasetHandle, SchemaVersion, StorageHandle};
-use alfars_core::time::{Clock, Date, DateRange, SystemClock, Timestamp};
+use alfars_core::time::{Date, Timestamp};
+use alfars_data::DataError;
 use alfars_data::panel::dataspec::{
-    AssembledDataSpec, ColumnData, DataSpec, DataTable, ForeignAsset, InMemoryEnvMeta,
-    InMemoryEnvOptions, Stage1Output, TableSource, apply_post_derived_and_finalize,
-    assemble_in_memory_env, assemble_stage1_primary, collect_universe_chain_exprs,
-    compute_dataspec_cache_key, compute_foreign_warmup_start, compute_safe_primary_min_date,
-    foreign_asset_needs_full_market, left_join_sidecar_table, load_cached_table, load_table_raw,
-    naive_date_to_epoch_days, normalize_path, parse_date_str, read_cached_view,
-    slim_source_columns, write_cached_view_atomic,
+    AssembledDataSpec, ColumnData, DataSpec, DataTable, ForeignAsset, InMemoryEnvOptions,
+    Stage1Output, TableSource, apply_post_derived_and_finalize, assemble_stage1_primary,
+    collect_universe_chain_exprs, compute_dataspec_cache_key, compute_foreign_warmup_start,
+    compute_safe_primary_min_date, foreign_asset_needs_full_market, load_cached_table,
+    naive_date_to_epoch_days, parse_date_str, read_cached_view, slim_source_columns,
+    write_cached_view_atomic,
 };
 use alfars_data::panel::dense::EphemeralChannel;
-use alfars_data::{DataError, DataPool};
-use alfars_persistence::PersistenceStore;
 
 use crate::ephemeral_eval::{EphemeralUniverseSpec, eval_and_project_ephemeral_with_calendar};
-use crate::{AlfarsLab, LabError};
+use crate::error::LabError;
 
 /// Zero-dependency ASCII byte scanner equivalent to `\b(?:cs_|group_)[a-zA-Z0-9_]*\s*\(`.
 fn has_cs_or_group_op(expr: &str) -> bool {
@@ -60,7 +67,7 @@ fn has_cs_or_group_op(expr: &str) -> bool {
     false
 }
 
-fn data_err(e: DataError) -> LabError {
+pub(crate) fn data_err(e: DataError) -> LabError {
     match e {
         DataError::Contract { detail } => LabError::Internal(detail),
         DataError::VisibilityBreach { reason } => LabError::Lookahead { detail: reason },
@@ -855,427 +862,6 @@ pub struct SidecarJoinInput {
 pub struct DirectLabOptions {
     pub env_opts: InMemoryEnvOptions,
     pub data_range: Option<(NaiveDate, NaiveDate)>,
-}
-
-/// Metadata retained for in-memory `AlfarsLab` instances (supports `attach` & `audit_truncation`).
-pub struct DirectLabBuildResult {
-    pub lab: AlfarsLab,
-    pub table: Arc<DataTable>,
-    pub meta: InMemoryEnvMeta,
-}
-
-fn new_bare_lab() -> AlfarsLab {
-    let clock: Box<dyn Clock> = Box::new(SystemClock::new());
-    let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle(0));
-    AlfarsLab::new(
-        clock,
-        PersistenceStore::new(StorageHandle(0), "env".to_string()),
-        audit,
-    )
-}
-
-fn register_universes_topological(
-    lab: &mut AlfarsLab,
-    universes: &[alfars_data::panel::dataspec::UniverseSpec],
-) -> Result<(), LabError> {
-    if universes.is_empty() {
-        return Ok(());
-    }
-    let mut pending: Vec<&alfars_data::panel::dataspec::UniverseSpec> = universes.iter().collect();
-    let mut registered: HashSet<String> = HashSet::new();
-    while !pending.is_empty() {
-        let mut progressed = false;
-        let mut next_pending = Vec::new();
-        for u in pending {
-            let ready = match &u.parent {
-                None => true,
-                Some(p) => registered.contains(p),
-            };
-            if ready {
-                lab.define_universe_spec(&u.name, &u.expr, u.parent.as_deref())?;
-                registered.insert(u.name.clone());
-                progressed = true;
-            } else {
-                next_pending.push(u);
-            }
-        }
-        if !progressed {
-            let first = next_pending[0];
-            lab.define_universe_spec(&first.name, &first.expr, first.parent.as_deref())?;
-            break;
-        }
-        pending = next_pending;
-    }
-    Ok(())
-}
-
-impl AlfarsLab {
-    /// Construct an `AlfarsLab` directly from an in-memory `DataTable` with ZERO disk writes.
-    pub fn from_data_table(
-        table: DataTable,
-        opts: DirectLabOptions,
-    ) -> Result<DirectLabBuildResult, LabError> {
-        let arc_table = Arc::new(table);
-        let (env, meta) =
-            assemble_in_memory_env(Arc::clone(&arc_table), &opts.env_opts).map_err(data_err)?;
-
-        let mut lab = new_bare_lab();
-        let version = DataVersion {
-            dataset: DatasetHandle::new(1),
-            schema: SchemaVersion { major: 1, minor: 0 },
-            fingerprint: format!("mem:{}:{}", env.scope, meta.content_fingerprint),
-            created_at: Timestamp::from_micros(0),
-            supersedes: None,
-        };
-        lab.bind_data_pool(DataPool::new(version));
-        lab.bind_profile(&env.scope, None);
-        lab.bind_data_env(env);
-        if let Some(ref cal_dates) = opts.env_opts.calendar_dates
-            && !cal_dates.is_empty()
-        {
-            let mut days: Vec<i32> = cal_dates
-                .iter()
-                .map(|&d| naive_date_to_epoch_days(d))
-                .collect();
-            days.sort_unstable();
-            days.dedup();
-            lab.set_static_calendar_days(Some(Arc::from(days.into_boxed_slice())));
-        }
-
-        if let Some(c) = opts.env_opts.cutoff {
-            lab.set_cutoff(cutoff_date_to_timestamp(c))?;
-        }
-
-        // AF-140 / AF-141: Match `from_data_spec_direct` (AF-041) for both `from_dataframe`
-        // and `from_parquet`:
-        //   - Compute `(first_avail, last_avail)` strictly from post-cutoff available dates.
-        //   - AF-140: Clamp weekend/holiday calendar-end `data_range` backward to `last_avail`
-        //     when `end <= cutoff && end > last_avail && start <= last_avail`.
-        //   - AF-141: When `opts.data_range` is `None`, default to `(first_avail, last_avail)`
-        //     and call `lab.set_data_range(...)` so `FactorRun` never fails lazily with N-16.
-        let (first_avail, last_avail): (Option<NaiveDate>, Option<NaiveDate>) =
-            if let Some(date_col) = arc_table.column(&meta.physical_date_col) {
-                let (days, valid) = date_col.to_date32();
-                let cutoff_day = opts.env_opts.cutoff.map(naive_date_to_epoch_days);
-                let mut min_d: Option<i32> = None;
-                let mut max_d: Option<i32> = None;
-                for (&d, &m) in days.iter().zip(valid.iter()) {
-                    if m == 0 || d < 0 {
-                        continue;
-                    }
-                    if let Some(c) = cutoff_day
-                        && d > c
-                    {
-                        continue;
-                    }
-                    min_d = Some(min_d.map_or(d, |cur| cur.min(d)));
-                    max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
-                }
-                (
-                    min_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
-                    max_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
-                )
-            } else {
-                (None, None)
-            };
-
-        let effective_data_range = match opts.data_range {
-            Some((start, end)) => {
-                let clamped_end = if let Some(last) = last_avail {
-                    if opts.env_opts.cutoff.is_none_or(|c| end <= c) && end > last && start <= last
-                    {
-                        last
-                    } else {
-                        end
-                    }
-                } else {
-                    end
-                };
-                Some((start, clamped_end))
-            }
-            None => match (first_avail, last_avail) {
-                (Some(first), Some(last)) => Some((first, last)),
-                _ => None,
-            },
-        };
-
-        if let Some((start, end)) = effective_data_range {
-            let dr = DateRange::new(naive_date_to_core_date(start), naive_date_to_core_date(end))
-                .ok_or_else(|| {
-                LabError::Internal("effective data range is descending".into())
-            })?;
-            lab.set_data_range(dr)?;
-        }
-
-        Ok(DirectLabBuildResult {
-            lab,
-            table: arc_table,
-            meta,
-        })
-    }
-
-    /// Rebind an existing `AlfarsLab`'s in-memory `DataEnv` directly to a new `DataTable`
-    /// (used by `lab.data.attach(...)` with zero disk I/O while preserving cutoff/range/universes/budget).
-    pub fn rebind_data_table(
-        &mut self,
-        table: Arc<DataTable>,
-        env_opts: &InMemoryEnvOptions,
-    ) -> Result<InMemoryEnvMeta, LabError> {
-        self.ensure_open()?;
-        let (env, meta) = assemble_in_memory_env(Arc::clone(&table), env_opts).map_err(data_err)?;
-        let version = DataVersion {
-            dataset: DatasetHandle::new(1),
-            schema: SchemaVersion { major: 1, minor: 0 },
-            fingerprint: format!("mem:{}:{}", env.scope, meta.content_fingerprint),
-            created_at: Timestamp::from_micros(0),
-            supersedes: None,
-        };
-        self.clear_session_caches();
-        self.bind_data_pool(DataPool::new(version));
-        self.bind_profile(&env.scope, None);
-        self.bind_data_env(env);
-        Ok(meta)
-    }
-
-    /// Construct an `AlfarsLab` directly from a Parquet file or Hive directory in pure Rust
-    /// (with physical `[warmup_start, cutoff]` pruning & optional sidecar left-joins, ZERO temp files).
-    pub fn from_parquet_direct(
-        path: &Path,
-        sidecars: &[SidecarJoinInput],
-        partition_keys: Option<Vec<String>>,
-        warmup_start: Option<NaiveDate>,
-        opts: DirectLabOptions,
-    ) -> Result<DirectLabBuildResult, LabError> {
-        let resolved = normalize_path(path);
-        if !resolved.exists() {
-            return Err(LabError::Internal(format!(
-                "parquet path does not exist: {}",
-                resolved.display()
-            )));
-        }
-
-        // Determine physical date column override from rename/aliases before loading
-        let date_col_override: Option<String> = opts
-            .env_opts
-            .rename
-            .as_ref()
-            .and_then(|m| {
-                m.iter()
-                    .find(|(_, v)| v.as_str() == "trade_date")
-                    .map(|(k, _)| k.clone())
-            })
-            .or_else(|| {
-                opts.env_opts.aliases.as_ref().and_then(|m| {
-                    m.iter()
-                        .find(|(_, v)| v.as_str() == "trade_date")
-                        .map(|(k, _)| k.clone())
-                })
-            });
-
-        let mut src = TableSource::new(&resolved);
-        if let Some(pkeys) = partition_keys {
-            src.partition_keys = Some(pkeys);
-        }
-
-        // Load with physical [warmup_start, cutoff] truncation & Hive partition pruning.
-        // Note: if date_col_override is None, probe "trade_date" first and fall back to "date" if needed.
-        let cutoff = opts.env_opts.cutoff;
-        let mut table = if let Some(ref dc) = date_col_override {
-            load_table_raw(&src, cutoff, warmup_start, Some(dc.as_str()), None, None)
-                .map_err(data_err)?
-        } else {
-            // Check whether schema uses "date" instead of "trade_date" when filtering
-            let raw = load_table_raw(&src, cutoff, warmup_start, Some("trade_date"), None, None)
-                .map_err(data_err)?;
-            if !raw.is_empty()
-                && !raw.has_column("trade_date")
-                && (cutoff.is_some() || warmup_start.is_some())
-                && let Some(date_col) = raw.column("date")
-            {
-                let (days, valid) = date_col.to_date32();
-                let lo = warmup_start.map(naive_date_to_epoch_days);
-                let hi = cutoff.map(naive_date_to_epoch_days);
-                let keep: Vec<bool> = (0..raw.num_rows())
-                    .map(|i| {
-                        valid[i] != 0
-                            && lo.is_none_or(|m| days[i] >= m)
-                            && hi.is_none_or(|c| days[i] <= c)
-                    })
-                    .collect();
-                raw.filter_mask(&keep)
-            } else {
-                raw
-            }
-        };
-
-        if table.is_empty() {
-            return Err(LabError::Internal(format!(
-                "parquet load produced 0 rows (path={}, cutoff={cutoff:?}, warmup_start={warmup_start:?})",
-                resolved.display()
-            )));
-        }
-
-        // Apply any upfront sidecar left-joins directly in memory
-        for sc in sidecars {
-            let (joined, _) = left_join_sidecar_table(
-                &table,
-                &sc.table,
-                &sc.on,
-                sc.fields.as_deref(),
-                sc.aliases.as_ref(),
-            )
-            .map_err(data_err)?;
-            table = joined;
-        }
-
-        Self::from_data_table(table, opts)
-    }
-
-    /// Construct an `AlfarsLab` directly from a declarative `DataSpec` completely in memory
-    /// (zero temporary `view.parquet`, zero temporary `trade_cal.parquet`, zero temporary `lab.toml`).
-    pub fn from_data_spec_direct(
-        spec: &DataSpec,
-        cutoff: Option<NaiveDate>,
-        warmup_start: Option<NaiveDate>,
-        data_range: Option<(NaiveDate, NaiveDate)>,
-        cache_dir: Option<&Path>,
-        market: &str,
-        scope: &str,
-    ) -> Result<(DirectLabBuildResult, Vec<String>, Vec<String>, bool), LabError> {
-        let materialized = materialize_data_spec(
-            spec,
-            cutoff,
-            warmup_start,
-            data_range,
-            cache_dir,
-            market,
-            scope,
-        )?;
-        let avail_dates = materialized.assembled.avail_dates;
-        let avail_symbols = materialized.assembled.avail_symbols;
-        let calendar_dates = materialized.assembled.calendar_dates;
-        let full_calendar_dates = materialized.full_calendar_dates;
-        let cache_hit = materialized.cache_hit;
-
-        let mut rename_opt = if spec.rename.is_empty() {
-            None
-        } else {
-            Some(spec.rename.clone())
-        };
-        let mut eff_aliases: Option<BTreeMap<String, String>> = if spec.aliases.is_empty() {
-            None
-        } else {
-            Some(spec.aliases.clone())
-        };
-        let has_key_rename = rename_opt
-            .as_ref()
-            .is_some_and(|m| m.values().any(|v| v.as_str() == "symbol"));
-        let has_date_rename = rename_opt
-            .as_ref()
-            .is_some_and(|m| m.values().any(|v| v.as_str() == "trade_date"));
-        // `assemble_in_memory_env` accepts either `rename` or `aliases` (not both);
-        // route custom primary key/date_col into `rename` if `rename` is already active.
-        if let Some(ref mut rm) = rename_opt {
-            if !has_key_rename
-                && !matches!(spec.primary.key.as_str(), "ts_code" | "symbol" | "code")
-            {
-                rm.entry(spec.primary.key.clone())
-                    .or_insert_with(|| "symbol".to_string());
-            }
-            if !has_date_rename && !matches!(spec.primary.date_col.as_str(), "trade_date" | "date")
-            {
-                rm.entry(spec.primary.date_col.clone())
-                    .or_insert_with(|| "trade_date".to_string());
-            }
-        } else {
-            if !matches!(spec.primary.key.as_str(), "ts_code" | "symbol" | "code") {
-                eff_aliases
-                    .get_or_insert_with(BTreeMap::new)
-                    .entry(spec.primary.key.clone())
-                    .or_insert_with(|| "symbol".to_string());
-            }
-            if !matches!(spec.primary.date_col.as_str(), "trade_date" | "date") {
-                eff_aliases
-                    .get_or_insert_with(BTreeMap::new)
-                    .entry(spec.primary.date_col.clone())
-                    .or_insert_with(|| "trade_date".to_string());
-            }
-        }
-
-        let cal_dates_opt = if !calendar_dates.is_empty() {
-            Some(calendar_dates)
-        } else {
-            None
-        };
-
-        // AF-041: clamp calendar-end data_range (e.g. weekend/holiday cutoff) backward
-        // to the latest available trading date <= cutoff, and default omitted data_range
-        // to the full available panel span so immediate factor.eval() never hits N-16.
-        let first_avail = avail_dates
-            .first()
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-        let last_avail = avail_dates
-            .last()
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-        let effective_data_range = match data_range {
-            Some((start, end)) => {
-                let clamped_end = if let Some(last) = last_avail {
-                    if cutoff.is_none_or(|c| end <= c) && end > last && start <= last {
-                        last
-                    } else {
-                        end
-                    }
-                } else {
-                    end
-                };
-                Some((start, clamped_end))
-            }
-            None => match (first_avail, last_avail) {
-                (Some(first), Some(last)) => Some((first, last)),
-                _ => None,
-            },
-        };
-
-        let opts = DirectLabOptions {
-            env_opts: InMemoryEnvOptions {
-                symbols: spec.symbols.clone(),
-                fields: None,
-                rename: rename_opt,
-                aliases: eff_aliases,
-                calendar_source: None,
-                calendar_dates: cal_dates_opt,
-                custom_fields: spec.custom_fields.clone(),
-                allow_custom_fields: spec.allow_custom_fields,
-                market: market.to_string(),
-                scope: scope.to_string(),
-                precomputed_symbols: if spec.symbols.is_none() {
-                    Some(avail_symbols.clone())
-                } else {
-                    None
-                },
-                cutoff,
-            },
-            data_range: effective_data_range,
-        };
-
-        let mut built = Self::from_data_table(materialized.assembled.table, opts)?;
-        if !full_calendar_dates.is_empty() {
-            let mut days: Vec<i32> = full_calendar_dates
-                .iter()
-                .map(|&d| naive_date_to_epoch_days(d))
-                .collect();
-            days.sort_unstable();
-            days.dedup();
-            built
-                .lab
-                .set_static_calendar_days(Some(Arc::from(days.into_boxed_slice())));
-        }
-        if !spec.universes.is_empty() {
-            register_universes_topological(&mut built.lab, &spec.universes)?;
-        }
-
-        Ok((built, avail_dates, avail_symbols, cache_hit))
-    }
 }
 
 #[cfg(test)]
