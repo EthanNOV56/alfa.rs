@@ -48,6 +48,7 @@ test-rust:
 test-py:
 	cd py-alfars && uv run --no-sync pytest \
 		tests/test_policy_guard.py \
+		tests/test_akshare_source.py \
 		tests/test_human_oracles.py \
 		tests/test_expr_semantics.py \
 		tests/test_audit_core.py \

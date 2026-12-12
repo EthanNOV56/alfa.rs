@@ -47,6 +47,10 @@ name = "fetch-tushare"
 path = "src/bin/fetch_tushare.rs"
 
 [[bin]]
+name = "fetch-akshare"
+path = "src/bin/fetch_akshare.rs"
+
+[[bin]]
 name = "migrate_lake"
 path = "src/bin/migrate_lake.rs"
 

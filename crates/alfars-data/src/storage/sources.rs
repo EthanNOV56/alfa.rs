@@ -1,6 +1,7 @@
-//! Uniform read-only data source adapters (`parquet`, `csv`, `clickhouse`, `tushare`)
+//! Uniform read-only data source adapters (`parquet`, `csv`, `clickhouse`, `tushare`, `akshare`)
 //! and deterministic process-wide symbol/category interners.
 
+mod akshare;
 pub mod clickhouse;
 mod clickhouse_batch;
 mod csv;
@@ -12,6 +13,7 @@ pub mod tushare;
 pub use crate::schema::master::{
     lookup_category_label, lookup_instrument_symbol, stable_category_hash_i64, stable_instrument_id,
 };
+pub use akshare::{AkShareHiveSource, AkShareProduct};
 pub use clickhouse_batch::ClickHouseBatchSource;
 pub use csv::{CsvFileSource, raw_batch_to_quote_events, raw_batch_to_trade_events};
 pub use parquet_layout::{FileLayout, ParquetFileSource, validate_file_layout};

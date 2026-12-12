@@ -7,6 +7,7 @@ use alfars_core::time::Frequency;
 
 use crate::schema::canonical::frequency_from_catalog_label;
 use crate::schema::types::{Capability, DataError};
+use crate::storage::sources::AkShareProduct;
 use crate::storage::sources::tushare::source::TushareProduct;
 
 use super::raw::{
@@ -124,9 +125,10 @@ pub fn parse_config(text: &str) -> Result<StartupConfig, DataError> {
             "parquet" => SourceKind::Parquet,
             "csv" => SourceKind::Csv,
             "tushare" => SourceKind::Tushare,
+            "akshare" => SourceKind::AkShare,
             other => {
                 return Err(config_err(format!(
-                    "unknown source kind {other:?} (closed vocabulary: clickhouse|parquet|csv|tushare)"
+                    "unknown source kind {other:?} (closed vocabulary: clickhouse|parquet|csv|tushare|akshare)"
                 )));
             }
         };
@@ -146,7 +148,9 @@ pub fn parse_config(text: &str) -> Result<StartupConfig, DataError> {
         // declaration would mislabel the source (fail-closed).
         let expected = match kind {
             SourceKind::ClickHouse => Capability::BatchPull,
-            SourceKind::Parquet | SourceKind::Csv | SourceKind::Tushare => Capability::FileScan,
+            SourceKind::Parquet | SourceKind::Csv | SourceKind::Tushare | SourceKind::AkShare => {
+                Capability::FileScan
+            }
         };
         if transport != expected {
             return Err(config_err(format!(
@@ -174,6 +178,7 @@ pub fn parse_config(text: &str) -> Result<StartupConfig, DataError> {
                 "security_code_history_second",
                 "security_code_history_second_sha256",
             ],
+            SourceKind::AkShare => &["root", "product"],
         };
         for key in source.params.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -307,7 +312,55 @@ pub fn parse_config(text: &str) -> Result<StartupConfig, DataError> {
                 }
             }
         }
-        if kind != SourceKind::Tushare && !source.derive.is_empty() {
+        if kind == SourceKind::AkShare {
+            let ak_product = match source.params.get("product").map(String::as_str) {
+                None | Some("stock") => AkShareProduct::Stock,
+                Some("etf") => AkShareProduct::Etf,
+                Some("index") => AkShareProduct::Index,
+                Some("calendar") => AkShareProduct::Calendar,
+                Some(other) => {
+                    return Err(config_err(format!(
+                        "source {:?}: unsupported akshare product {other:?} (closed vocabulary: stock|etf|index|calendar)",
+                        source.name
+                    )));
+                }
+            };
+            const AKSHARE_RENAME: [(&str, &str); 16] = [
+                ("ts_code", "symbol"),
+                ("trade_date", "trade_date"),
+                ("open", "open"),
+                ("high", "high"),
+                ("low", "low"),
+                ("close", "close"),
+                ("prev_close", "prev_close"),
+                ("volume", "volume"),
+                ("amount", "amount"),
+                ("adj_factor", "adj_factor"),
+                ("turnover_rate", "turnover_rate"),
+                ("vwap", "vwap"),
+                ("pe_ttm", "pe_ttm"),
+                ("pb", "pb"),
+                ("total_mv", "total_mv"),
+                ("circ_mv", "circ_mv"),
+            ];
+            for (physical, canonical) in &source.rename {
+                if !AKSHARE_RENAME.contains(&(physical.as_str(), canonical.as_str())) {
+                    return Err(config_err(format!(
+                        "source {:?}: unsupported AkShare mapping {physical:?} -> {canonical:?}",
+                        source.name
+                    )));
+                }
+                if ak_product != AkShareProduct::Stock
+                    && matches!(physical.as_str(), "pe_ttm" | "pb" | "total_mv" | "circ_mv")
+                {
+                    return Err(config_err(format!(
+                        "source {:?}: valuation field {physical:?} is only supported for akshare product \"stock\"",
+                        source.name
+                    )));
+                }
+            }
+        }
+        if !matches!(kind, SourceKind::Tushare | SourceKind::AkShare) && !source.derive.is_empty() {
             return Err(config_err(format!(
                 "source {:?}: canonical derivations are not supported for kind {:?}",
                 source.name, kind
@@ -327,14 +380,20 @@ pub fn parse_config(text: &str) -> Result<StartupConfig, DataError> {
                     source.name
                 )));
             }
-            if field == "vwap"
-                && (!matches!(source.rename.get("vol"), Some(target) if target == "volume")
-                    || !matches!(source.rename.get("amount"), Some(target) if target == "amount"))
-            {
-                return Err(config_err(format!(
-                    "source {:?}: derive=\"vwap\" requires vol -> volume and amount -> amount mappings",
-                    source.name
-                )));
+            if field == "vwap" {
+                let vol_phys = match kind {
+                    SourceKind::Tushare => "vol",
+                    SourceKind::AkShare => "volume",
+                    _ => "",
+                };
+                if !matches!(source.rename.get(vol_phys), Some(target) if target == "volume")
+                    || !matches!(source.rename.get("amount"), Some(target) if target == "amount")
+                {
+                    return Err(config_err(format!(
+                        "source {:?}: derive=\"vwap\" requires {vol_phys} -> volume and amount -> amount mappings",
+                        source.name
+                    )));
+                }
             }
         }
         sources.push(SourceDecl {

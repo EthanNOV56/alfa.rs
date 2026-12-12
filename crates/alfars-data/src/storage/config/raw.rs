@@ -30,6 +30,8 @@ pub(super) struct RawConfig {
     // tolerates the domains) and intentionally never read.
     #[serde(rename = "tushare")]
     pub(super) _tushare: Option<RawTushareIgnored>,
+    #[serde(rename = "akshare")]
+    pub(super) _akshare: Option<toml::Value>,
     #[serde(rename = "paths")]
     pub(super) _paths: Option<RawPathsIgnored>,
     #[serde(rename = "mine")]
@@ -199,13 +201,14 @@ pub struct InstrumentSymbol {
     pub asset_class: AssetClass,
 }
 
-/// Physical source kind (closed vocabulary: clickhouse | parquet | csv | tushare).
+/// Physical source kind (closed vocabulary: clickhouse | parquet | csv | tushare | akshare).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     ClickHouse,
     Parquet,
     Csv,
     Tushare,
+    AkShare,
 }
 
 #[derive(Debug, Clone, PartialEq)]

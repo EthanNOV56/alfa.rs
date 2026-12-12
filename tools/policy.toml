@@ -80,6 +80,7 @@ forbid_crates = [
     "crates/alfars-cli/src/bin/alfars.rs",
     "crates/alfars-cli/src/bin/alfars_coordinator.rs",
     "crates/alfars-cli/src/bin/alfars_worker.rs",
+    "crates/alfars-cli/src/bin/fetch_akshare.rs",
     "crates/alfars-cli/src/bin/fetch_tushare.rs",
     "crates/alfars-cli/src/bin/migrate_lake.rs",
 ]

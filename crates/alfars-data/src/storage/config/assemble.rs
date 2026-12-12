@@ -13,7 +13,9 @@ use crate::schema::registry::{CompositeDatasetDecl, CompositeField, DatasetRegis
 use crate::schema::types::*;
 use crate::storage::archive::Archive;
 use crate::storage::sources::tushare::source::{TushareHiveSource, TushareProduct};
-use crate::storage::sources::{ClickHouseBatchSource, CsvFileSource, ParquetFileSource};
+use crate::storage::sources::{
+    AkShareHiveSource, AkShareProduct, ClickHouseBatchSource, CsvFileSource, ParquetFileSource,
+};
 use crate::storage::store::Store;
 
 use super::env::{
@@ -219,7 +221,10 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
                 kind: ReferenceKind::Calendar,
                 key: format!("calendar_source {calendar_source:?}"),
             })?;
-        if !matches!(source.kind, SourceKind::Tushare | SourceKind::Parquet) {
+        if !matches!(
+            source.kind,
+            SourceKind::Tushare | SourceKind::Parquet | SourceKind::AkShare
+        ) {
             return Err(DataError::UnsupportedCapability {
                 source: source_ids[source.name.as_str()],
                 capability: Capability::FileScan,
@@ -846,6 +851,38 @@ pub fn assemble(config: &StartupConfig) -> Result<AssembledDataEnv, DataError> {
                     .with_derived_fields(source.derive.iter().map(FieldName::new).collect())
                     .with_schema_map(schema_map);
                 if has_datasets && product != TushareProduct::Calendar {
+                    source_impl = source_impl.with_symbols(supply_scope.clone());
+                }
+                if config.calendar_source.as_deref() == Some(source.name.as_str()) {
+                    bound_calendar = Some(Arc::new(source_impl.bound_calendar(&source.name)?));
+                }
+                Box::new(source_impl)
+            }
+            SourceKind::AkShare => {
+                let root = source.params.get("root").ok_or_else(|| {
+                    config_err(format!(
+                        "akshare source {:?} requires params.root",
+                        source.name
+                    ))
+                })?;
+                let product = match source.params.get("product").map(String::as_str) {
+                    None | Some("stock") => AkShareProduct::Stock,
+                    Some("etf") => AkShareProduct::Etf,
+                    Some("index") => AkShareProduct::Index,
+                    Some("calendar") => AkShareProduct::Calendar,
+                    Some(other) => {
+                        return Err(config_err(format!(
+                            "source {:?}: unsupported akshare product {other:?} (closed vocabulary: stock|etf|index|calendar)",
+                            source.name
+                        )));
+                    }
+                };
+                let has_datasets = config.datasets.iter().any(|d| d.source == source.name);
+                let mut source_impl = AkShareHiveSource::new(predicted, root)
+                    .with_product(product)
+                    .with_derived_fields(source.derive.iter().map(FieldName::new).collect())
+                    .with_schema_map(schema_map);
+                if has_datasets && product != AkShareProduct::Calendar {
                     source_impl = source_impl.with_symbols(supply_scope.clone());
                 }
                 if config.calendar_source.as_deref() == Some(source.name.as_str()) {

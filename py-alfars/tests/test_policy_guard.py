@@ -142,6 +142,7 @@ def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
         "crates/alfars-cli/src/bin/alfars.rs",
         "crates/alfars-cli/src/bin/alfars_coordinator.rs",
         "crates/alfars-cli/src/bin/alfars_worker.rs",
+        "crates/alfars-cli/src/bin/fetch_akshare.rs",
         "crates/alfars-cli/src/bin/fetch_tushare.rs",
         "crates/alfars-cli/src/bin/migrate_lake.rs",
     ):

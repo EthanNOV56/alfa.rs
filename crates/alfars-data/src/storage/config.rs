@@ -782,4 +782,86 @@ frequency = "1d"
         let bad = base.replace("product = \"fund\"", "product = \"crypto\"");
         assert!(try_boot(&bad).is_err());
     }
+
+    #[test]
+    fn config_akshare_source_parse_and_fail_closed() {
+        const CONFIG: &str = r#"
+version = 1
+
+[env]
+scope = "research"
+
+[akshare]
+preset = "small"
+
+[[instrument.symbols]]
+symbol = "600519.SH"
+asset_class = "equity"
+
+[[data.sources]]
+name = "akshare_daily"
+kind = "akshare"
+transport = "FileScan"
+params = { root = ".data/akshare", product = "stock" }
+rename = { ts_code = "symbol", trade_date = "trade_date", open = "open", high = "high", low = "low", close = "close", prev_close = "prev_close", volume = "volume", amount = "amount", adj_factor = "adj_factor", turnover_rate = "turnover_rate", pe_ttm = "pe_ttm" }
+derive = ["vwap"]
+
+[[data.datasets]]
+name = "stock_1d"
+source = "akshare_daily"
+frequency = "1d"
+"#;
+        let parsed = parse_config(CONFIG).unwrap();
+        assert_eq!(parsed.sources[0].kind, SourceKind::AkShare);
+        assert_eq!(parsed.sources[0].transport, Capability::FileScan);
+        assert_eq!(parsed.sources[0].derive, ["vwap"]);
+
+        // Unsupported product rejects
+        let bad_product = CONFIG.replace("product = \"stock\"", "product = \"futures\"");
+        assert!(
+            format!("{}", parse_config(&bad_product).unwrap_err())
+                .contains("unsupported akshare product")
+        );
+
+        // Wrong transport rejects
+        let bad_transport = CONFIG.replace("transport = \"FileScan\"", "transport = \"BatchPull\"");
+        assert!(parse_config(&bad_transport).is_err());
+
+        // Unknown param key rejects
+        let bad_param = CONFIG.replace(
+            "product = \"stock\"",
+            "product = \"stock\", extra = \"bad\"",
+        );
+        assert!(parse_config(&bad_param).is_err());
+
+        // Unsupported rename rejects
+        let bad_rename = CONFIG.replace("volume = \"volume\"", "vol = \"volume\"");
+        assert!(
+            format!("{}", parse_config(&bad_rename).unwrap_err())
+                .contains("unsupported AkShare mapping")
+        );
+
+        // Valuation field on non-stock product rejects
+        let bad_etf_val = CONFIG.replace("product = \"stock\"", "product = \"etf\"");
+        let etf_err = format!("{}", parse_config(&bad_etf_val).unwrap_err());
+        assert!(
+            etf_err.contains("only supported for akshare product"),
+            "unexpected error: {etf_err}"
+        );
+
+        // derive = ["vwap"] requires volume -> volume and amount -> amount
+        let missing_amt = CONFIG.replace(", amount = \"amount\"", "");
+        assert!(
+            format!("{}", parse_config(&missing_amt).unwrap_err())
+                .contains("requires volume -> volume and amount -> amount")
+        );
+
+        // Missing params.root fails closed at assemble
+        let missing_root = CONFIG.replace("root = \".data/akshare\", ", "");
+        let parsed_no_root = parse_config(&missing_root).unwrap();
+        let err = assemble(&parsed_no_root)
+            .err()
+            .expect("missing params.root must fail closed");
+        assert!(format!("{err}").contains("requires params.root"));
+    }
 }
