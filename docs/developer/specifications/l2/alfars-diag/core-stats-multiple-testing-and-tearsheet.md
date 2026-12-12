@@ -4,15 +4,14 @@
 
 This specification defines the public and crate-internal contracts for five core modules of `alfars-diag` — the zero-internal-dependency error leaf (`error`), unified non-parametric and distributional statistics (`stats`), multiple-testing and statistical inference (`multiple_testing`), multi-granularity PM tearsheet analytics (`tearsheet_metrics`), and pure-slice neutrality and strategy-benchmark verification (`verify`) — together with Stage 3 Python surface expansions (`alfars.evaluate_multiple_testing`), all audited Python/stub bug fixes, and the independent pure-NumPy/stdlib reference oracle contract (`py-alfars/tests/oracles/diag_stats_oracle.py`).
 
-Companion specifications:
-- [performance-ic-and-quantile.md](performance-ic-and-quantile.md) — `performance`, `ic`, `quantile`, Stage 3 `alfars.evaluate_rank_ic`, and user-guide scope.
-- [legacy.md](legacy.md) — Stage 1 direct-deletion manifest, historic `alfars-risk::legacy` 100% retirement, 6-of-8 allowlist exit, workspace-wide `statrs` removal, `legacy::{factor_evidence, screen}`, and 11th 7/7 `[strict_lint_ratchet]` lockdown.
+Companion specification:
+- [performance-ic-and-quantile.md](performance-ic-and-quantile.md) — `performance`, `ic`, `quantile`, Stage 3 `alfars.evaluate_rank_ic`, and user-guide scope. *(The temporary ADR-016 `legacy::{factor_evidence, screen}` quarantine was permanently retired in ADR-024 Stage 2.)*
 
 ## Compliance Baseline
 
 - **Strict Acyclic Core DAG (`0` Cycles)**: `error` and `stats` are pure leaves (`0` internal module dependencies); `multiple_testing` depends strictly on `stats` (+ L0 `alfars-finmath`); `tearsheet_metrics` depends strictly on `stats` (+ `chrono`); `verify` depends strictly on `{error, stats}` (+ L0a `alfars-core`, L0b `alfars-contracts`). Strictly `error ⊥ stats`, `multiple_testing ⊥ tearsheet_metrics ⊥ verify`, and `0` `core → legacy` back-edges.
 - **Zero L1 / Zero Sibling L2 / Zero `statrs` / Zero `sha2` / Zero Disk I/O in Core**: None of these five modules may import `alfars-data`, `alfars-executor`, `alfars-expr`, `alfars-strat`, `alfars-risk`, `alfars-book`, `statrs`, `sha2`, `parquet`, or `std::fs`. Normal CDF/ICDF delegates exclusively to L0 `alfars-finmath` (`norm_cdf`, `norm_inv_scalar`), and SHA-256 canonical hashing delegates exclusively to L0a `alfars_core::codec::canonical_json::Sha256Sink` / `Sha256Hex`.
-- **Caller-First Public Surface**: Every `pub` struct, enum, function, and method below cites concrete production callers (`crate/file:line`) targeted in ADR-016 Stages 1–3. Zero-caller symbols are deleted directly in Stage 1 ([legacy.md](legacy.md#2-stage-1-zero-caller-direct-deletion-manifest)).
+- **Caller-First Public Surface**: Every `pub` struct, enum, function, and method below cites concrete production callers (`crate/file:line`) targeted in ADR-016 Stages 1–3. Zero-caller symbols were deleted directly in ADR-016 Stage 1 (and all remaining `legacy/` modules were permanently deleted in ADR-024 Stage 2).
 - **Safety, Lint Ratchet & Rust 2024 Layout**: `#![forbid(unsafe_code)]`, locked as the **11th / 21** crate in `tools/policy.toml [strict_lint_ratchet]` (7/7 lints — completing 100% of L0 + L1 + L2), zero production `.unwrap()` / `.expect()` / `todo!()` / bare `#[allow]` / `unreachable_pub`, and `0` `mod.rs` / `0` `pub use *` / `0` `#[path]`.
 
 ---

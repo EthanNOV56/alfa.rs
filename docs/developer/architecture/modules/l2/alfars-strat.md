@@ -1,7 +1,7 @@
 # `alfars-strat` Architecture
 
 > Layer: **L2 Pure-Compute Alpha Modeling Plane (`alfars-strat`)** · Governing ADR: [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md) (**Implemented — Stages 1–3 Complete**)
-> Scope: **Living architecture & implemented boundaries** — behavioral specifications live under [`specifications/`](../../../specifications/README.md) (`schedule-and-preprocess.md`, `linear-and-online.md`, `lgbm.md`, `legacy.md`) and algorithm design notes under [`algorithms/`](../../../algorithms/README.md) (`purged-walkforward-and-linear-solvers.md`, `online-experts-and-causality.md`, `bounded-block-lgbm-and-ffi.md`).
+> Scope: **Living architecture & implemented boundaries** — behavioral specifications live under [`specifications/`](../../../specifications/README.md) (`schedule-and-preprocess.md`, `linear-and-online.md`, `lgbm.md`) and algorithm design notes under [`algorithms/`](../../../algorithms/README.md) (`purged-walkforward-and-linear-solvers.md`, `online-experts-and-causality.md`, `bounded-block-lgbm-and-ffi.md`).
 
 ## Purpose & Responsibility Boundaries
 

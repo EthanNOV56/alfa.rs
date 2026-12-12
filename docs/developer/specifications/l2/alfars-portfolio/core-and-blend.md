@@ -9,14 +9,14 @@ This specification defines the public and crate-internal contracts for the zero-
 - **Strict Acyclic Foundation DAG**: `error` and `semantics` are pure leaves (`0` internal dependencies); `target` depends strictly on `{error, semantics}`; `blend` depends strictly on `error`. Zero `core → legacy` back-edges exist, and `semantics ⊥ blend`.
 - **Minimal 3-Prod / 0-Dev Dependency Profile**: None of these modules may import `alfars-book`, `alfars-risk`, `alfars-data`, `alfars-persistence`, `alfars_contracts::legacy`, `sha2`, `chrono`, or `serde_json`. Permitted workspace and third-party crates for the entire `alfars-portfolio` crate are strictly `alfars-core`, `alfars-contracts`, and `serde`.
 - **Market-Agnostic Core**: Zero `"CN"` market hardcoding, zero hardcoded `MarketTz::Utc` or `MarketTz::AsiaShanghai`, and zero `*_cny` fields appear anywhere in core modules. Every calendar-date projection accepts an explicit `market_tz: MarketTz`.
-- **Caller-First Public Surface**: Every `pub` struct, enum, constant, function, or method cites concrete production callers (`crate/file:line`) targeted in ADR-014 Stages 1–3. Zero-caller placeholders (`align`, `alloc`, old `deadzone`, `merge`, `view::aggregate`, `normalize_positions`, `PositionSemantics::new`, `chain_cash`) are deleted directly in Stage 1 ([legacy.md](legacy.md#3-stage-1-zero-caller-direct-deletion-manifest)).
+- **Caller-First Public Surface**: Every `pub` struct, enum, constant, function, or method cites concrete production callers (`crate/file:line`) targeted in ADR-014 Stages 1–3. Zero-caller placeholders (`align`, `alloc`, old `deadzone`, `merge`, `view::aggregate`, `normalize_positions`, `PositionSemantics::new`, `chain_cash`) were deleted directly in ADR-014 Stage 1 (and temporary `legacy::t4` was permanently retired in ADR-024 Stage 2).
 - **Safety & Hygiene**: `#![forbid(unsafe_code)]`, locked as the **9th / 21** crate in `tools/policy.toml [strict_lint_ratchet]` (7/7 lints), zero production `.unwrap()` / `.expect()` / bare `#[allow]`, Rust 2024 module layout (`0` `mod.rs`, `0` `pub use *`, `0` `#[path]`).
 
 ---
 
 ## 1. `error` — Native Zero-Internal-Dependency Error Leaf
 
-`error` (`crates/alfars-portfolio/src/error.rs`) replaces the baseline re-export of `alfars_contracts::legacy::portfolio_t4_dto::PortfolioError` (`src/error.rs:3`) with a native, market-agnostic error taxonomy depending solely on `std::fmt`, `std::error::Error`, and L0a `alfars_core::ids::InstrumentId`. Quarantined CN-LOB T4 persistence error variants (`OwnerConflict`, `MissingOwner`, `UnsupportedFormat`, `UnsupportedCapability`, etc.) remain isolated on `legacy::t4::T4PortfolioError` with a one-way `From<crate::error::PortfolioError> for T4PortfolioError` bridge strictly inside [`legacy::t4`](legacy.md#2-quarantined-module-alfars_portfoliolegacyt4).
+`error` (`crates/alfars-portfolio/src/error.rs`) replaces the pre-ADR-014 `alfars_contracts::legacy::portfolio_t4_dto::PortfolioError` re-export with a native, market-agnostic error taxonomy depending solely on `std::fmt`, `std::error::Error`, and L0a `alfars_core::ids::InstrumentId` (the temporary CN-LOB `legacy::t4::T4PortfolioError` quarantine was permanently deleted in ADR-024 Stage 2).
 
 ### 1.1 `PortfolioError`
 

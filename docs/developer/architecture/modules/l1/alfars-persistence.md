@@ -146,7 +146,7 @@ crates/alfars-persistence/src/       # 16 core files / 14,123 LOC (11,286 prod /
 
 ## Retired `legacy/` Quarantine (100% Deleted — Historic L1 Milestone)
 
-All three temporary ADR-009 `legacy/` submodules (`legacy.rs` + `legacy/{lab_compat, research_transfer, worker_protocol}.rs`) have been **100% deleted** along with their `tools/policy.toml` allowlists and `24`-type `legacy_forbid_inherent_impls` block (see historical tombstone record in [`specifications/l1/alfars-persistence/legacy.md`](../../../specifications/l1/alfars-persistence/legacy.md)):
+All three temporary ADR-009 `legacy/` submodules (`legacy.rs` + `legacy/{lab_compat, research_transfer, worker_protocol}.rs`) have been **100% deleted** along with their `tools/policy.toml` allowlists and `24`-type `legacy_forbid_inherent_impls` block (and the historical tombstone specification was retired in [ADR-024](../../../decisions/ADR-024-workspace-zero-legacy-data-strict-lint-and-granularity.md) Stage 5):
 
 | Retired Submodule | Deletion Milestone | Resolution |
 |---|---|---|

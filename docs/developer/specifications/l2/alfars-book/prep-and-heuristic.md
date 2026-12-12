@@ -90,7 +90,7 @@ impl std::error::Error for FeasibilityError {}
 
 ## 2. `numerics` — Internal Shared Projection & Cleanup Primitives (`pub(crate)`)
 
-`numerics` (`crates/alfars-book/src/numerics.rs`) moves the legacy optimizer declaration types (`SolverDecl`, `CovTreatment`, `Regularization`) to [`legacy::optimizer`](legacy.md#2-quarantined-module-1-alfars_booklegacyoptimizer) and retains exclusively `pub(crate)` numerical primitives consumed across `prep`, `kkt`, `qp`, `controls`, and `legacy::optimizer` (zero crate-root re-exports, zero `#[cfg(test)] pub use` shims).
+`numerics` (`crates/alfars-book/src/numerics.rs`) retains exclusively `pub(crate)` numerical primitives consumed across `prep`, `kkt`, `qp`, and `controls` (zero crate-root re-exports, zero `#[cfg(test)] pub use` shims; legacy optimizer declaration types `SolverDecl`, `CovTreatment`, and `Regularization` were temporarily quarantined in `legacy::optimizer` under ADR-013 and permanently retired in ADR-020 Stage 1a).
 
 ```rust
 /// Tolerance for tiny floating-point box-bound inversions (`lb[i] > ub[i]` by `<= 1e-12`).

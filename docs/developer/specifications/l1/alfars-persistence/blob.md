@@ -7,7 +7,7 @@ This specification defines the contract for Domain 3 (`alfars_persistence::blob`
 ## Compliance Baseline
 
 - **DAG Placement**: `blob` depends strictly on `{atomic, fs, compress, error}`. It MUST NEVER import `checkpoint`, `wal`, or `legacy` (`blob ⊥ checkpoint ⊥ wal`).
-- **Zero Business Media Types or Governance DTOs**: `ResearchTransferMediaType`, `ResearchCoordinatorAuthorityId`, `ResearchCoordinatorJournalId`, `ResearchCoordinatorAuthorityBinding`, and `ResearchCoordinatorAuthorityBindingInput` are **stripped out of `blob`** and quarantined in `legacy::research_transfer` (see [legacy.md](legacy.md)).
+- **Zero Business Media Types or Governance DTOs**: `ResearchTransferMediaType`, `ResearchCoordinatorAuthorityId`, `ResearchCoordinatorJournalId`, `ResearchCoordinatorAuthorityBinding`, and `ResearchCoordinatorAuthorityBindingInput` are **stripped out of `blob`** (originally quarantined in `legacy::research_transfer` under ADR-009 and permanently retired in ADR-021 Stage 1a; `alfars-persistence` is 100% legacy-free).
 - **Policy vs. Mechanism Separation**: `blob` owns physical storage, streaming digest verification, quota enforcement, and safe physical unlinking (`sweep_unreferenced`). Computing reachability graphs, pinned baselines, and retention windows belongs strictly in L3 (`alfars-warehouse`, `alfars-lab`).
 
 ---

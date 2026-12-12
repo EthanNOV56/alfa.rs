@@ -4,8 +4,7 @@
 
 This specification defines the caller-first public and crate-internal contracts for the strictly acyclic core of `crates/alfars-lab`: pure Stratum-0 leaves (`error`, `parallel`, `gates`, `ops`, `release`, `research`, `research_termination`, `reports`), declarative data & factor plane (`dataspec`, `ephemeral_eval`, `factor_library`, `factor_cache`, `factor_postprocess`, `factor_matrix`, `factor_corr`), modeling & optimization orchestration (`ml_bundle`, `daily_styles`, `research_opt`), execution & tearsheet reporting (`t2_weights`, `pseudo_prod_intraday`, `tearsheet`), cross-process trial governance & hardened HTTP/1.1 serving (`trial_ledger`, `declarative_warehouse`, `factor_board`), top-level session & pipeline sink (`session`, `pipeline`, `pipeline_runner`, `live_predict`), Stage 1a manifest diet & dead-code/dead-test pruning, Stage 1b concurrency/HTTP/FS defect fixes, 15th 7/7 `[strict_lint_ratchet]` lock & offline `--lib` CI revival, Stage 2 vertical absorption of `5` pure-Rust orchestration clusters from L4 `alfars-py` (`Replace-Don't-Append`), and Stage 3 Python/Axum surface repairs, stdlib-only oracle, and offline CI enrollment.
 
-Companion specification:
-- [legacy.md](legacy.md) — Stage 1a double upstream domino deletions (`alfars_persistence::legacy::lab_compat` and `alfars_book::legacy::optimizer`), temporary deletion-bound `alfars_lab::legacy` quarantine (`7` subtrees, `LegacyLab*Ext` traits, `tools/policy.toml` allowlists & `legacy_forbid_inherent_impls` lock list, `crates/alfars/src/lib.rs` `include_str!` update, `17`-allowlist retirement roadmap), and `Future Extensions (Do Not Implement Yet)`.
+*(Note: The temporary ADR-020 `alfars_lab::legacy` quarantine — `7` subtrees behind `LegacyLab*Ext` and `LegacySessionSlots` — was permanently deleted in [ADR-024](../../../decisions/ADR-024-workspace-zero-legacy-data-strict-lint-and-granularity.md) Stage 2; `alfars-lab` is 100% legacy-free.)*
 
 ---
 

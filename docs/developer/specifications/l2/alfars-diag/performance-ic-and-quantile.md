@@ -4,9 +4,8 @@
 
 This specification defines the public contracts for the three ex-post research-evaluation modules absorbed vertically into `alfars-diag` in ADR-016 Stages 1–2 — backtest performance KPIs and drawdown (`performance`), streaming Rank IC, Newey-West HAC, and rank autocorrelation (`ic`), and quantile bucket assignment, decile geometry, Patton-Timmermann MR stationary bootstrap, role classification, and active excess (`quantile`) — together with the Stage 3 standalone Python entrypoint `alfars.evaluate_rank_ic` and user-guide scope (`docs/user-guide/diagnostics-and-tearsheet.md`).
 
-Companion specifications:
-- [core-stats-multiple-testing-and-tearsheet.md](core-stats-multiple-testing-and-tearsheet.md) — `error`, `stats`, `multiple_testing`, `tearsheet_metrics`, `verify`, `alfars.evaluate_multiple_testing`, Python surface repairs, and `diag_stats_oracle.py`.
-- [legacy.md](legacy.md) — Stage 1 direct-deletion manifest, historic `alfars-risk::legacy` 100% retirement, 6-of-8 allowlist exit, workspace-wide `statrs` removal, `legacy::{factor_evidence, screen}`, and 11th 7/7 `[strict_lint_ratchet]` lockdown.
+Companion specification:
+- [core-stats-multiple-testing-and-tearsheet.md](core-stats-multiple-testing-and-tearsheet.md) — `error`, `stats`, `multiple_testing`, `tearsheet_metrics`, `verify`, `alfars.evaluate_multiple_testing`, Python surface repairs, and `diag_stats_oracle.py`. *(The temporary ADR-016 `legacy/` quarantine was permanently retired in ADR-024 Stage 2.)*
 
 ## Compliance Baseline
 

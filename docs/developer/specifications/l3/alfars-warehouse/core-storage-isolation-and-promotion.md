@@ -5,7 +5,7 @@
 This specification defines the caller-first public and crate-internal contracts for the core content-addressed research artifact registry, cross-platform L1 filesystem adapter, synchronous Arrow/Parquet codecs, path-copy B-tree query index, exclusive authority lease, `WarehouseMode::{ResearchRw, ProductionRo}` isolation, ordinary checkpoints, `audit`-signed `ArtifactClosure` promotion/admission, L3 Mark-phase blob retention, `lib.rs` facade, Stage 1a/1b pruning and defect closures, 13th 7/7 `[strict_lint_ratchet]` lock, CI `--lib` wiring, and Stage 3 Python core surface (`alfars.verify_artifact_closure`, `alfars.promote_warehouse_closure`, `alfars.sweep_warehouse_blobs`, audited PyO3 warehouse binding repairs, and stdlib-only reference oracle).
 
 Companion specification:
-- [declarative-and-legacy.md](declarative-and-legacy.md) — Stage 2 vertically absorbed core `declarative` (`DeclarativeFactorWarehouse` JSON catalog & DTOs), policy-quarantined `legacy::{execution_storage, w2_diag}`, complete `legacy_forbid_inherent_impls` core nominal type lock list, retirement criteria, and `Future Extensions (Do Not Implement Yet)`.
+- [declarative.md](declarative.md) — Core `declarative` (`DeclarativeFactorWarehouse` JSON catalog, DTOs, `WarehouseMode` isolation, and cross-process locking). *(The temporary ADR-018 `legacy::{execution_storage, w2_diag}` quarantine modules were permanently deleted in ADR-024 Stage 2.)*
 
 ## Compliance Baseline
 
@@ -566,7 +566,7 @@ These three modules are mutually orthogonal (`checkpoint ⊥ promotion ⊥ reten
 
 ### 5.1 `checkpoint` (`→ {types, fs_adapter, store}`)
 
-Dissolves the `{storage ↔ factor_warehouse_checkpoint ↔ factor_warehouse_windows}` SCC into an acyclic core module owning ordinary CR-115 checkpoints (CR-183a `execution_*` checkpoints move to `legacy::execution_storage` in [declarative-and-legacy.md](declarative-and-legacy.md)):
+Dissolves the `{storage ↔ factor_warehouse_checkpoint ↔ factor_warehouse_windows}` SCC into an acyclic core module owning ordinary CR-115 checkpoints (temporary CR-183a `legacy::execution_storage` checkpoints were permanently retired in ADR-024 Stage 2):
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
