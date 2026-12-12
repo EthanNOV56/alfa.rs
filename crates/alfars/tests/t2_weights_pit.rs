@@ -1,12 +1,10 @@
 //! Verification tests for PIT CN A-share statutory fee schedule and time-varying T2 cost kernels.
 
-use alfars::executor::legacy::serial_matrix::{
-    ExecutionBenchmark, FixedBooksizeAdditive, NoExecutionReason, OrderExecutionModel,
-    SizingPolicy, WeightRowState, serial_matrix_signed_factor_writeoff_with_schedule_and_skip,
-    serial_matrix_t2_with_cost_schedule_and_skip,
+use alfars::executor::{
+    FixedBooksizeAdditive, MatrixCostDecl, NoExecutionReason, RebalanceSchedule, T2SizingMode,
+    TradableState, WeightRowState, cn_ashare_pit_cost, cn_cb_pit_cost,
+    serial_matrix_signed_factor_writeoff_with_schedule_and_skip, serial_matrix_t2_slice,
 };
-use alfars::executor::{MatrixCostDecl, RebalanceSchedule, TradableState};
-use alfars::lab::{cn_ashare_pit_cost, cn_cb_pit_cost};
 use alfars::time::Date;
 
 fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
@@ -85,11 +83,7 @@ fn t2_long_only_and_signed_apply_pit_daily_fee_schedule_exactly() {
         1.0, // t=2: sell 1.0 of asset 0 at post-cut sell rate, buy 1.0 of asset 1 at post-cut buy rate
         0.0, 1.0, // t=3: hold
     ];
-    let model = OrderExecutionModel {
-        benchmark: ExecutionBenchmark::CanonicalDailyVwap,
-        sizing: SizingPolicy::ContinuousSizing,
-    };
-    let out_lo = serial_matrix_t2_with_cost_schedule_and_skip(
+    let out_lo = serial_matrix_t2_slice(
         &weights_lo,
         &close,
         None,
@@ -99,7 +93,7 @@ fn t2_long_only_and_signed_apply_pit_daily_fee_schedule_exactly() {
         2,
         &base_cost,
         Some(&daily_costs),
-        &model,
+        T2SizingMode::ContinuousSizing,
         &RebalanceSchedule::Daily,
         1,
         1e-12,

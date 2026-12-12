@@ -15,17 +15,19 @@ name = "alfars"
 crate-type = ["rlib"]
 
 [dependencies]
-# Pure-Rust workspace facade re-exporting all domain crates (zero PyO3/NumPy deps)
+# Pure-Rust workspace facade re-exporting all 17 L0-L3 domain crates (zero PyO3/NumPy deps)
 alfars-audit.workspace = true
+alfars-book.workspace = true
+alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-diag.workspace = true
 alfars-distributed.workspace = true
 alfars-executor.workspace = true
 alfars-expr.workspace = true
+alfars-finmath.workspace = true
 alfars-lab.workspace = true
 alfars-mine.workspace = true
-alfars-book.workspace = true
 alfars-persistence.workspace = true
 alfars-portfolio.workspace = true
 alfars-risk.workspace = true
@@ -33,21 +35,11 @@ alfars-strat.workspace = true
 alfars-warehouse.workspace = true
 
 [features]
-gpu = ["alfars-lab/gpu", "alfars-distributed/gpu"]
+gpu = ["alfars-executor/gpu", "alfars-lab/gpu", "alfars-distributed/gpu"]
 
 [dev-dependencies]
-alfars-contracts.workspace = true
-alfars-data = { workspace = true, features = ["test-support"] }
-approx.workspace = true
 criterion.workspace = true
-flate2.workspace = true
-num-bigint.workspace = true
-num-integer.workspace = true
-num-traits.workspace = true
 parquet.workspace = true
-proptest.workspace = true
-rand.workspace = true
-rand_distr.workspace = true
 
 [[bench]]
 name = "expr_eval"

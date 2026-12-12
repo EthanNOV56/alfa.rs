@@ -1,46 +1,15 @@
-//! operator-expansion verification.
+//! Operator-expansion public facade verification.
 //!
-//! Registry resolution/arity and the surface-desugar boundaries are exercised
-//! through the public expression API. The exact numeric kernels live in
-//! private `expr` modules, so their production sources are path-included here
-//! and their own labelled fixtures execute in this integration-test crate. This
-//! is deliberate: the repository's `cargo test --lib` target is
-//! pre-existing-broken by an unrelated E0061, so the kernel fixtures cannot be
-//! reached through the lib test harness. Same-author tests are regression
-//! anchors only; the expected values below are exact-binary64 outputs of a
-//! same-author Python `Fraction` reproduction script (see the plan
-//! §9) and are internal regression anchors, not independent evidence. CR-202
-//! review B3/M5 removes `ts_regresi_var` and moves single-X `ts_regbeta` to a
-//! definition-layer desugar, so 15 executable rows are registered.
+//! Registry resolution, arity/domain contracts, and surface-desugar boundaries
+//! are exercised strictly through the public `alfars::expr` facade API.
+//! Internal numeric/kernel white-box unit tests run directly inside
+//! `cargo test -p alfars-expr --lib`.
 
 use alfars::expr::{
     ConstructionDomain, FactorError, OperatorCapability, OperatorId, OperatorRegistry, TieRule,
     ValueDomain, ValueType, WindowFill, parse_checked_expression,
 };
 use alfars::time::Frequency;
-
-#[allow(dead_code)]
-mod error {
-    pub(crate) use alfars::expr::FactorError;
-}
-
-#[allow(dead_code)]
-#[path = "."]
-mod numerics {
-    #[path = "../../alfars-expr/src/numerics/exact.rs"]
-    pub(crate) mod exact;
-    #[path = "../../alfars-expr/src/numerics/regression.rs"]
-    pub(crate) mod regression;
-}
-
-#[allow(dead_code)]
-#[path = "."]
-mod kernels {
-    #[path = "../../alfars-expr/src/kernels/group.rs"]
-    pub(crate) mod group;
-    #[path = "../../alfars-expr/src/kernels/regression_cs.rs"]
-    pub(crate) mod regression_cs;
-}
 
 fn operator_name(id: &OperatorId) -> String {
     let debug = format!("{id:?}");

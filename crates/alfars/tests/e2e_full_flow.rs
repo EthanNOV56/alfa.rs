@@ -1,271 +1,308 @@
-//! B5 T5 e2e (cr-044 §8): register factors -> FactorRun (real tick slices) ->
-//! BookRun -> BacktestRun (ResearchMode) -> BacktestRunRecord.
-//! Gate: cargo test --test e2e_full_flow; missing real data = hard fail (panic naming the
-//! anchor + the data source, cr-057alpha T-1 / cr-057beta batch 6 — never a silent skip).
-use std::io::Write as _;
+//! Clean offline synthetic pure-Rust L0 -> L1 -> L2 -> L3 end-to-end integration test.
+//!
+//! Exercises strictly clean core APIs through the `alfars::*` workspace facade with zero
+//! legacy imports and zero external disk fixtures. All market prices and signals below are
+//! explicitly synthetic deterministic fixtures for architectural and numerical-determinism
+//! verification (not live market evidence).
 
-use alfars::audit::{AuditEngine, SignerHandle};
-use alfars::lab::AlfarsLab;
-use alfars::lab::legacy::task_graph::{
-    ErrorClass, LegacyLabTaskGraphExt, Report, RetryPolicy, TaskGraph, TaskId, TaskKind, TaskSpec,
+use alfars::audit::{AuditEngine, AuditQuery, SignerHandle};
+use alfars::book::{SignalAllocation, SignalMatrixView, signal_to_weights};
+use alfars::contracts::domain_ids::audit::ArchiveId;
+use alfars::contracts::market::missing::MissingReason;
+use alfars::core::codec::canonical_json::canonical_json_to_vec;
+use alfars::core::ids::{InstrumentId, StorageHandle};
+use alfars::core::time::{Date, DateRange, Frequency, FrozenClock, Timestamp, TradingDate};
+use alfars::diag::{TRADING_DAYS_PER_YEAR, compute_backtest_report};
+use alfars::executor::{NavMode, T1CostDecl, t1_nav_flat_core};
+use alfars::expr::{OperatorRegistry, ValueType, parse_checked_expression};
+use alfars::finmath::bs_call_scalar;
+use alfars::lab::{
+    AlfarsLab, ErrorDisposition, GateKind, GateRequest, IncidentProtocol, ReleasePlan, RollbackPlan,
 };
-use alfars::persistence::PersistenceStore;
-use alfars::time::{Date, DateRange, FrozenClock, Timestamp};
-use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec};
-use alfars_core::ids::StorageHandle;
-use parquet::file::reader::FileReader;
+use alfars::persistence::{Checkpoint, CheckpointStore, PersistenceStore};
+use alfars::portfolio::{LotRoundingPolicy, OrderIntentInput, plan_order_intent};
+use alfars::risk::{MaskedCovarianceEstimate, MaskedCovarianceMethod, estimate_masked_covariance};
 
-/// Same digest as lab artifact hashing (sha256 truncated to u64, decimal).
-fn simple_hash(s: &str) -> String {
-    let mut sink = Sha256Sink::new();
-    sink.write_all(s.as_bytes()).expect("sha256 sink write");
-    let (_, digest) = sink.finish();
-    u64::from_be_bytes(digest[..8].try_into().unwrap()).to_string()
+#[derive(Debug, PartialEq)]
+struct SyntheticPipelineRun {
+    option_price: f64,
+    cov_diag: Vec<f64>,
+    weights: Vec<f64>,
+    planned_qty: f64,
+    nav: Vec<f64>,
+    ret: Vec<f64>,
+    sharpe: f64,
+    max_drawdown: f64,
+    canonical_digest_len: usize,
+    audit_events: usize,
 }
 
-fn as_f64(v: &parquet::record::Field) -> Option<f64> {
-    match v {
-        parquet::record::Field::Double(d) => Some(*d),
-        parquet::record::Field::Float(f) => Some(*f as f64),
-        parquet::record::Field::Int(i) => Some(*i as f64),
-        parquet::record::Field::Long(i) => Some(*i as f64),
-        _ => None,
+fn run_synthetic_l0_to_l3_pipeline() -> SyntheticPipelineRun {
+    // -----------------------------------------------------------------------
+    // L0: Core time/ids/codec, Contracts, Standalone Finmath (synthetic inputs)
+    // -----------------------------------------------------------------------
+    let dates: Vec<TradingDate> = (0_u32..8)
+        .map(|offset| {
+            let civil = Date::from_civil(2024, 1, 2 + offset as u8).expect("valid synthetic date");
+            TradingDate::from_days(u64::from(civil.days()))
+        })
+        .collect();
+    let window = DateRange::new(
+        Date::from_civil(2024, 1, 2).expect("window start"),
+        Date::from_civil(2024, 1, 9).expect("window end"),
+    )
+    .expect("valid date range");
+    let instruments = [
+        InstrumentId::new(101),
+        InstrumentId::new(102),
+        InstrumentId::new(103),
+    ];
+    assert_eq!(instruments.len(), 3);
+    let _contract_missing = MissingReason::NotInUniverse;
+
+    let option_price = bs_call_scalar(100.0, 100.0, 0.5, 0.20, 0.03, 0.0);
+    assert!(option_price.is_finite() && option_price > 5.0 && option_price < 10.0);
+
+    // -----------------------------------------------------------------------
+    // L1: In-memory Persistence checkpoint roundtrip
+    // -----------------------------------------------------------------------
+    let store = PersistenceStore::new(StorageHandle::new(1), "synthetic-e2e".into());
+    let ck_store = CheckpointStore::new(&store);
+    let ck_key = Checkpoint::new("synthetic.e2e.v1");
+    let canonical_dates = canonical_json_to_vec(&dates).expect("canonical json dates");
+    ck_store
+        .save(&ck_key, &canonical_dates)
+        .expect("checkpoint save");
+    let reloaded = ck_store.load(&ck_key).expect("checkpoint load");
+    assert_eq!(reloaded, canonical_dates);
+
+    // -----------------------------------------------------------------------
+    // L2: Expr -> Risk -> Book -> Portfolio -> Executor -> Diag (synthetic)
+    // -----------------------------------------------------------------------
+    let registry = OperatorRegistry::platform();
+    let checked = parse_checked_expression("ts_mean(1d:close, 5) / 1d:close - 1.0", &registry)
+        .expect("synthetic expression checks");
+    assert_eq!(checked.root_frequency(), Frequency::D1);
+    assert_eq!(checked.root_type(), ValueType::Scalar);
+
+    // Synthetic 8-day x 3-asset close prices & daily returns
+    let n_dates = dates.len();
+    let n_assets = 3_usize;
+    let closes: Vec<f64> = vec![
+        10.0, 20.0, 30.0, // t=0
+        10.2, 19.8, 30.3, // t=1
+        10.5, 20.1, 30.0, // t=2
+        10.4, 20.5, 30.6, // t=3
+        10.9, 20.4, 31.2, // t=4
+        11.1, 20.9, 31.0, // t=5
+        11.4, 21.0, 31.8, // t=6
+        11.6, 21.5, 32.1, // t=7
+    ];
+    let mut returns = vec![0.0_f64; n_dates * n_assets];
+    for t in 1..n_dates {
+        for i in 0..n_assets {
+            let prev = closes[(t - 1) * n_assets + i];
+            let cur = closes[t * n_assets + i];
+            returns[t * n_assets + i] = cur / prev - 1.0;
+        }
     }
-}
 
-fn new_lab() -> AlfarsLab {
-    let clock = Box::new(FrozenClock::new(Timestamp::from_micros(1_000_000)));
+    let cov_est = estimate_masked_covariance(
+        MaskedCovarianceMethod::LedoitWolf,
+        &returns,
+        n_assets,
+        1..n_dates,
+        &[0, 1, 2],
+        4,
+    )
+    .expect("masked Ledoit-Wolf covariance");
+    let cov_diag = match cov_est {
+        MaskedCovarianceEstimate::Dense(mat) => {
+            assert_eq!(mat.len(), n_assets * n_assets);
+            (0..n_assets)
+                .map(|i| mat[i * n_assets + i])
+                .collect::<Vec<_>>()
+        }
+        other => panic!("expected Dense covariance, got {other:?}"),
+    };
+    assert!(cov_diag.iter().all(|v| v.is_finite() && *v > 0.0));
+
+    // Synthetic cross-sectional alpha signal -> 1-session-lagged Top-2 equal-weight book
+    let signals: Vec<f64> = vec![
+        0.9, 0.2, 0.5, // t=0
+        0.8, 0.3, 0.6, // t=1
+        0.4, 0.9, 0.7, // t=2
+        0.5, 0.8, 0.2, // t=3
+        0.9, 0.4, 0.7, // t=4
+        0.7, 0.6, 0.9, // t=5
+        0.8, 0.5, 0.9, // t=6
+        0.6, 0.9, 0.4, // t=7
+    ];
+    let valid_mask = vec![true; n_dates * n_assets];
+    let symbols = vec![
+        "SYN001".to_string(),
+        "SYN002".to_string(),
+        "SYN003".to_string(),
+    ];
+    let signal_view = SignalMatrixView {
+        dates: &dates,
+        values: &signals,
+        valid_mask: &valid_mask,
+        symbols: &symbols,
+    };
+    let alloc = SignalAllocation {
+        top_k: Some(2),
+        top_hold: None,
+        rebalance_every: 1,
+        warmup: 1,
+        min_score: None,
+        fallback: None,
+    };
+    let book_weights =
+        signal_to_weights(&signal_view, &alloc, Some((&closes, &closes))).expect("book weights");
+    assert_eq!(book_weights.weights.len(), n_dates * n_assets);
+    // Warmup row 0 is strictly 0.0 (1-session execution lag)
+    assert!(book_weights.weights[..n_assets].iter().all(|&w| w == 0.0));
+
+    // Portfolio parent order intent on day 1 for asset 0
+    let target_weight = book_weights.weights[n_assets];
+    let intent = plan_order_intent(&OrderIntentInput {
+        reference_price: closes[n_assets],
+        contract_multiplier: 1.0,
+        current_shares: 0.0,
+        target_value: target_weight * 100_000.0,
+        cap_value: None,
+        can_buy: true,
+        can_sell: true,
+        allow_short: false,
+        lot_size: Some(100.0),
+        lot_rounding: LotRoundingPolicy::Floor,
+        min_trade_notional: 100.0,
+    })
+    .expect("plan order intent")
+    .expect("non-empty buy intent");
+    assert!(intent.quantity > 0.0 && (intent.quantity % 100.0).abs() < 1e-12);
+
+    // Executor T+1 flat NAV kernel
+    let cost = T1CostDecl {
+        buy_fee: 0.0002,
+        sell_fee: 0.0007,
+        buy_slippage: 0.0005,
+        sell_slippage: 0.0005,
+    };
+    let t1 = t1_nav_flat_core(
+        &book_weights.weights,
+        &closes,
+        &closes,
+        n_dates,
+        n_assets,
+        &cost,
+        1_000_000.0,
+        NavMode::Compound,
+        None,
+        None,
+    )
+    .expect("t1 nav flat core");
+    assert_eq!(t1.nav.len(), n_dates + 1);
+    assert_eq!(t1.ret.len(), n_dates);
+    assert!(t1.nav.iter().all(|v| v.is_finite() && *v > 0.0));
+
+    // Diag ex-post backtest report
+    let weight_rows: Vec<Vec<f64>> = book_weights
+        .weights
+        .chunks(n_assets)
+        .map(|row| row.to_vec())
+        .collect();
+    let report = compute_backtest_report(
+        &t1.nav[1..],
+        &t1.ret,
+        &weight_rows,
+        TRADING_DAYS_PER_YEAR,
+        false,
+        &dates,
+    );
+    assert_eq!(report.dates.len(), n_dates);
+    assert!(report.sharpe_ratio.is_finite());
+    assert!(report.max_drawdown.is_finite());
+
+    // -----------------------------------------------------------------------
+    // L3: AuditEngine + AlfarsLab operational governance lifecycle
+    // -----------------------------------------------------------------------
+    let clock = Box::new(FrozenClock::new(Timestamp::from_micros(
+        1_704_153_600_000_000,
+    )));
     let audit = AuditEngine::new(clock.as_ref(), SignerHandle::new(), StorageHandle::new(1));
-    AlfarsLab::new(
-        clock,
-        PersistenceStore::new(StorageHandle::new(1), "e2e".into()),
-        audit,
-    )
-}
+    let mut lab = AlfarsLab::new(clock, store, audit);
 
-fn spec(id: &str, kind: TaskKind, inputs: Vec<&str>) -> TaskSpec {
-    TaskSpec {
-        id: TaskId::new(id),
-        kind,
-        inputs: inputs.into_iter().map(|s| s.to_string()).collect(),
-        outputs: vec![],
-        retry: RetryPolicy {
-            error_class: ErrorClass::NonRetryable,
-            max_attempts: 0,
-            backoff: alfars::time::Duration::from_micros(0),
-        },
-        depends_on: vec![],
+    let wd = lab.watchdog();
+    assert!(wd.self_ok, "fresh in-memory lab watchdog must pass");
+
+    let gate = lab.gate(&GateRequest {
+        kind: GateKind::PreFlight,
+        inputs: vec!["synthetic-e2e".into()],
+    });
+    assert!(!gate.checks.is_empty());
+
+    let deployed = lab
+        .deploy(&ReleasePlan {
+            release_id: "rel-synth-01".into(),
+            version: "0.5.0-synth".into(),
+            config_version: "cfg-1".into(),
+            target: "shadow".into(),
+            shadow: true,
+            takeover_steps: Vec::new(),
+            window,
+            rollback: RollbackPlan {
+                trigger: "manual".into(),
+                steps: vec!["halt".into()],
+                compatibility: "v1".into(),
+            },
+            approval: None,
+        })
+        .expect("deploy synthetic release");
+    assert_eq!(deployed.release_id, "rel-synth-01");
+
+    let rolled = lab
+        .rollback("rel-synth-01")
+        .expect("rollback synthetic release");
+    assert_eq!(rolled.version, "rollback");
+
+    let archive_id = lab
+        .incident(&IncidentProtocol {
+            protocol_id: "inc-synth-01".into(),
+            trigger: "synthetic-drill".into(),
+            disposition: ErrorDisposition::Degrade,
+            steps: vec!["log".into()],
+            audit_id: ArchiveId::new(0),
+        })
+        .expect("record synthetic incident");
+    assert!(archive_id.as_u64() > 0);
+
+    let telemetry = lab.telemetry(lab.clock_now());
+    assert!(telemetry.len() >= 2, "deploy + rollback emit telemetry");
+    let audit_result = lab.audit_engine().query(&AuditQuery::default());
+    assert!(audit_result.total >= 3);
+
+    SyntheticPipelineRun {
+        option_price,
+        cov_diag,
+        weights: book_weights.weights,
+        planned_qty: intent.quantity,
+        nav: t1.nav,
+        ret: t1.ret,
+        sharpe: report.sharpe_ratio,
+        max_drawdown: report.max_drawdown,
+        canonical_digest_len: canonical_dates.len(),
+        audit_events: audit_result.total,
     }
-}
-
-fn graph(id: &str, kind: TaskKind, inputs: Vec<&str>) -> TaskGraph {
-    TaskGraph {
-        tasks: vec![spec(id, kind, inputs)],
-        edges: vec![],
-        version: "e2e-v1".into(),
-        concurrency_rules: vec![],
-    }
-}
-
-fn data_refs_json(close: &[f64], rows: &[u64]) -> String {
-    let n = rows.len();
-    let missing: Vec<Option<&str>> = vec![None; n];
-    let zeros = vec![0.0_f64; n];
-    let vols = vec![1e9_f64; n];
-    let close_j = String::from_utf8(canonical_json_to_vec(&close).unwrap()).unwrap();
-    let rows_j = String::from_utf8(canonical_json_to_vec(&rows).unwrap()).unwrap();
-    let missing_j = String::from_utf8(canonical_json_to_vec(&missing).unwrap()).unwrap();
-    let zeros_j = String::from_utf8(canonical_json_to_vec(&zeros).unwrap()).unwrap();
-    let vols_j = String::from_utf8(canonical_json_to_vec(&vols).unwrap()).unwrap();
-    format!(
-        r#"{{"data_version":{{"dataset":1,"schema_major":1,"schema_minor":0,"fingerprint":"e2e-tick-v1","created_at":0,"supersedes":null}},"inputs":[{{"dataset":1,"window_start":1,"window_end":{n},"rows":{rows_j},"columns":[{{"name":"close","values":{close_j},"missing":{missing_j}}},{{"name":"return","values":{zeros_j},"missing":{missing_j}}},{{"name":"volume","values":{vols_j},"missing":{missing_j}}}],"version":null}}]}}"#
-    )
 }
 
 #[test]
-fn e2e_full_flow_real_data() {
-    // Real tick slice (same source as executor I-40): .data/tick/20170103/000001.SZ.
-    // Hard-fail gate (acceptance re-review T-1): a missing slice is a panic,
-    // never a silent pass — green proves the real-data path executed.
-    let path = ".data/tick/20170103/000001.SZ/trades.parquet";
-    let file = std::fs::File::open(path).unwrap_or_else(|e| {
-        panic!(
-            "e2e_full_flow_real_data: real tick slice missing ({path}): {e} (data source: .data/tick real tick slice, executor I-40)"
-        )
-    });
-    let reader = parquet::file::reader::SerializedFileReader::new(file).expect("parquet open");
-    let mut prices = Vec::new();
-    for row in reader.get_row_iter(None).expect("row iter") {
-        let row = row.expect("row");
-        let cols: Vec<f64> = row
-            .get_column_iter()
-            .filter_map(|(_, v)| as_f64(v))
-            .collect();
-        if let Some(p) = cols.get(1).copied() {
-            prices.push(p);
-        }
-    }
-    // Price columns may contain 0/non-positive placeholder rows: filter explicitly (missing-price hard-error semantics, no silence).
-    prices.retain(|p| p.is_finite() && *p > 0.0);
-    assert!(prices.len() >= 2, "need real positive prices");
-    let n = prices.len().min(4);
-    let close: Vec<f64> = prices[..n].to_vec();
-    let rows: Vec<u64> = (1..=n as u64).collect();
-    let refs = data_refs_json(&close, &rows);
-
-    let mut lab = new_lab();
-    // cr-055: the u64::MAX cutoff form is retired — a real epoch cutoff at
-    // the data window start (1970-01-02T00:00Z) adjudicates the boundary.
-    lab.set_cutoff(Timestamp::from_micros(86_400_000_000))
-        .unwrap();
-    lab.set_data_range(
-        DateRange::new(
-            Date::from_civil(1970, 1, 2).unwrap(),
-            Date::from_civil(1970, 1, 5).unwrap(),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-
-    // 1) FactorReserve
-    let candidate = r#"{"name":"close","expression":"close","direction":"Long","market":"cn","evidence":{"definition_doc":"docs/factor-def.md","inspection_report":"docs/inspect.md","code_id":"src/expr/registry.rs","dependency_data":[1],"version":"v1","author":"e2e"}}"#;
-    let rid = lab
-        .submit(&graph("reg", TaskKind::FactorReserve, vec![candidate]))
-        .unwrap();
-    let fid = match lab.result(&rid).unwrap() {
-        Report::Reservation(r) => r.local_factor_id.as_u64().to_string(),
-        other => panic!("expected Reservation, got {other:?}"),
-    };
-
-    // 2) FactorRun (real slice, through EvalEngine)
-    let fid = fid.as_str();
-    let fr_id = lab
-        .submit(&graph(
-            "factor",
-            TaskKind::FactorRun,
-            vec![fid, "close", "cn", &refs],
-        ))
-        .unwrap();
-    let factor_record = match lab.result(&fr_id).unwrap() {
-        Report::FactorRun(r) => r,
-        other => panic!("expected FactorRun, got {other:?}"),
-    };
-    assert_eq!(factor_record.id(), fid.parse::<u64>().unwrap());
-    assert_eq!(factor_record.values().len(), n);
-    assert!(
-        (factor_record.values()[0].unwrap() - close[0]).abs() < 1e-9,
-        "factor value must equal close"
+fn e2e_synthetic_l0_to_l3_facade_pipeline_is_bit_deterministic() {
+    let run1 = run_synthetic_l0_to_l3_pipeline();
+    let run2 = run_synthetic_l0_to_l3_pipeline();
+    assert_eq!(
+        run1, run2,
+        "double-run over identical synthetic fixtures must be bit-identical"
     );
-    assert!(
-        factor_record
-            .data_versions()
-            .values()
-            .any(|fingerprint| fingerprint == "e2e-tick-v1"),
-        "factor record must preserve the real input version"
-    );
-
-    // 3) BookRun (1 instrument × 1 rebalance point)
-    let objective = r#"{"form":"mean_variance","params":[{"key":"risk_aversion","semantics":"risk aversion","value":1.0,"range":[0.0,10.0],"calibration_basis":null,"class":"strategy"}]}"#;
-    let ladder = r#"{"steps":[{"category":"position_cap","upper_limit":1.0,"requires_approval":false}],"max_levels":1}"#;
-    let solver = r#"{"tolerance":1e-8,"max_iterations":100,"covariance_treatment":"shared","regularization":{"l1":0.0,"l2":0.0}}"#;
-    let constraints = r#"{"sources":[],"long_only":true,"market_neutral":false,"full_investment":true,"leverage_limit":null,"max_assets":null,"min_position":null,"max_position":null,"group_constraints":[],"factor_exposure_constraints":[],"turnover_limit":null,"cash_buffer":null,"maintenance_margin":null}"#;
-    let signals = r#"{"rows":[1],"instruments":[1],"values":[1.0]}"#;
-    let cov = r#"{"model":1,"at":0,"matrix":[1.0],"version":"v1"}"#;
-    let mapping = r#"{"shape":{"Linear":{"slope":1.0,"intercept":0.0}},"clip":null,"sign":"AsIs"}"#;
-    let book_id = lab
-        .submit(&graph(
-            "book",
-            TaskKind::BookRun,
-            vec![
-                &format!("[{fid}]"),
-                signals,
-                objective,
-                ladder,
-                solver,
-                constraints,
-                cov,
-                "v1",
-                mapping,
-            ],
-        ))
-        .unwrap();
-    let book = match lab.result(&book_id).unwrap() {
-        Report::Book(b) => b,
-        other => panic!("expected Book, got {other:?}"),
-    };
-    assert!(!book.fingerprint.is_empty());
-    assert_eq!(book.assets, vec![1]);
-    assert_eq!(book.rebalance_dates, vec![1]);
-
-    // 4) BacktestRun: Book metadata + weights artifact + ResearchConfig + the same
-    //    data slice. The T5 matching core keeps no fee-position reserve (fees are part of
-    //    fill costs), so full-investment weight 1.0 always overspends; hence a 0.5 weight
-    //    artifact is consumed (BookRun genuinely validates the book pipeline; the weights
-    //    artifact is a declarative payload consistent with cr-044 "station consumes artifact
-    let weights: Vec<Vec<f64>> = vec![vec![0.5]];
-    let weights_json = String::from_utf8(canonical_json_to_vec(&weights).unwrap()).unwrap();
-    let weights_artifact = simple_hash(&weights_json);
-    let dates_json =
-        String::from_utf8(canonical_json_to_vec(&book.rebalance_dates).unwrap()).unwrap();
-    let assets_json = String::from_utf8(canonical_json_to_vec(&book.assets).unwrap()).unwrap();
-    let fp_json = String::from_utf8(canonical_json_to_vec(&book.fingerprint).unwrap()).unwrap();
-    let book_artifact = format!(
-        r#"{{"format_version":"v1","fingerprint":{fp_json},"rebalance_dates":{dates_json},"assets":{assets_json},"source":"e2e","weights_artifact":"{weights_artifact}","weights":{weights_json}}}"#
-    );
-    let mut config = alfars::executor::legacy::research::ResearchConfig::raw().unwrap();
-    config.bar_form = alfars::executor::legacy::research::BarComputeForm::Faithful;
-    config.capital = 1_000_000_000.0;
-    //    payload"; fee-position reserve belongs to the later capital-constraint wiring).
-    // Data rows = days 1..n since 1970-01-02 (TradingDate day-count basis); the range is
-    config.range = DateRange::new(
-        Date::from_civil(1970, 1, 2).unwrap(),
-        Date::from_civil(1970, 1, (2 + n - 1) as u8).unwrap(),
-    )
-    .unwrap();
-    let config_json = String::from_utf8(canonical_json_to_vec(&config).unwrap()).unwrap();
-    let signals_json = r#"{"rows":[1],"instruments":[1],"values":[1.0]}"#.to_string();
-
-    let run_backtest = |lab: &mut AlfarsLab, id: &str| {
-        let graph = graph(
-            id,
-            TaskKind::BacktestRun,
-            vec![
-                &book_artifact,
-                &weights_json,
-                &signals_json,
-                &config_json,
-                &refs,
-            ],
-        );
-        let tid = lab.submit(&graph).unwrap();
-        match lab.result(&tid).unwrap() {
-            Report::Backtest(r) => r,
-            other => panic!("expected Backtest, got {other:?}"),
-        }
-    };
-
-    let bt1 = run_backtest(&mut lab, "bt1");
-    assert_eq!(bt1.book_fingerprint, book.fingerprint);
-    assert!(bt1.fills_count >= 1, "faithful backtest must produce fills");
-    assert_eq!(bt1.nav.len(), n);
-    assert!(!bt1.deterministic_fingerprint.is_empty());
-    assert_eq!(bt1.data_version, "e2e-tick-v1");
-
-    // built from civil dates and covers the same window.
-    let bt2 = run_backtest(&mut lab, "bt2");
-    assert_eq!(bt1, bt2);
-
-    // Deterministic double-run bit-exactness (I-27): same input -> same deterministic_fingerprint.
-    let fr2_id = lab
-        .submit(&graph(
-            "factor2",
-            TaskKind::FactorRun,
-            vec![fid, "close", "cn", &refs],
-        ))
-        .unwrap();
-    let factor_record2 = match lab.result(&fr2_id).unwrap() {
-        Report::FactorRun(r) => r,
-        other => panic!("expected FactorRun, got {other:?}"),
-    };
-    assert_eq!(factor_record, factor_record2);
 }

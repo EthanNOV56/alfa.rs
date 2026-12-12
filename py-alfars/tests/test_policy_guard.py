@@ -123,6 +123,8 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-persistence",
         "alfars-data",
     ]
+    assert "tower-http" not in cfg["architecture"]["heavy_deps"]
+    assert cfg["architecture"]["heavy_deps"]["axum"] == ["alfars-server"]
     assert cfg["architecture"]["heavy_deps"]["tracing-appender"] == ["alfars-cli"]
     assert cfg["architecture"]["heavy_deps"]["time"] == ["alfars-cli"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_contracts::legacy"] == [
@@ -151,7 +153,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-warehouse",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::registry"] == [
-        "alfars",
         "alfars-lab",
         "alfars-py",
     ]
@@ -162,7 +163,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_strat::legacy::factor_warehouse"
     ] == [
-        "alfars",
         "alfars-lab",
         "alfars-py",
     ]
@@ -193,7 +193,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
     # ADR-020 Stage 1a domino deletion: alfars_book::legacy::optimizer retired workspace-wide.
     assert "alfars_book::legacy::optimizer" not in cfg["architecture"]["legacy_quarantine"]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [
-        "alfars",
         "alfars-lab",
         "alfars-py",
     ]
@@ -210,7 +209,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::serial_matrix"] == [
-        "alfars",
         "alfars-diag",
         "alfars-lab",
         "alfars-py",
@@ -254,27 +252,21 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "alfars-lab",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::task_graph"] == [
-        "alfars",
         "alfars-distributed",
         "alfars-py",
-        "alfars-server",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::factor_warehouse"] == [
         "alfars-distributed",
         "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::strat_legacy"] == [
-        "alfars",
         "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::opt_portfolio_legacy"] == [
-        "alfars",
         "alfars-py",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::execution_legacy"] == [
-        "alfars",
         "alfars-py",
-        "alfars-server",
     ]
     assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::local_mine_legacy"] == [
         "alfars-distributed",
@@ -283,9 +275,14 @@ def test_repo_policy_covers_all_21_crates() -> None:
     assert cfg["architecture"]["legacy_quarantine"][
         "alfars_lab::legacy::research_bundle_legacy"
     ] == [
-        "alfars",
         "alfars-py",
     ]
+    # ADR-022 Stage 1 milestone: alfars & alfars-server are 100% legacy-free (0 consumed allowlists).
+    for clean_l4 in ("alfars", "alfars-server"):
+        assert not any(
+            clean_l4 in allowlist
+            for allowlist in cfg["architecture"]["legacy_quarantine"].values()
+        )
     for prefix in (
         "alfars_book::legacy::neutral_qp",
         "alfars_portfolio::legacy::t4",
@@ -966,6 +963,8 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-mine/src/lib.rs",
         "crates/alfars-lab/src/lib.rs",
         "crates/alfars-distributed/src/lib.rs",
+        "crates/alfars/src/lib.rs",
+        "crates/alfars-server/src/main.rs",
     ]
     assert set(slr["required_lints"]) == {
         "unreachable_pub",
@@ -1107,3 +1106,65 @@ mod tests {
     assert ":6 " not in joined
     assert ":11 " not in joined
     assert ":14 " not in joined
+
+
+def test_legacy_quarantine_blocks_alfars_facade_aliases(tmp_path: Path) -> None:
+    rules = {
+        "alfars_contracts::legacy": ["alfars-data"],
+        "alfars_executor::legacy::research": ["alfars-lab"],
+        "alfars_lab::legacy::research_bundle_legacy": ["alfars-py"],
+    }
+
+    def write(rel: str, body: str) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    # 1. Facade-aliased 3-segment legacy path inside crates/alfars/tests
+    write(
+        "crates/alfars/tests/x.rs",
+        "use alfars::executor::legacy::research::ResearchConfig;\n",
+    )
+    # 2. Facade-aliased braced & glob legacy imports in another non-allowlisted crate
+    write(
+        "crates/alfars-server/src/braced.rs",
+        "use alfars::executor::legacy::{research};\n",
+    )
+    write(
+        "crates/alfars-server/src/glob.rs",
+        "use alfars::executor::legacy::*;\n",
+    )
+    # 3. Bare re-export and crate:: alias inside crates/alfars/src/lib.rs
+    write(
+        "crates/alfars/src/lib.rs",
+        "pub use alfars_lab as lab;\n"
+        "pub use lab::legacy::research_bundle_legacy::Foo;\n",
+    )
+    write(
+        "crates/alfars/src/sub.rs",
+        "use crate::lab::legacy::research_bundle_legacy::Foo;\n",
+    )
+    # 4. Facade-aliased 2-segment legacy path in a non-allowlisted crate
+    write(
+        "crates/alfars-risk/src/two_seg.rs",
+        "use alfars::contracts::legacy::Bar;\n",
+    )
+    # 5. Clean core facade imports (and comments) must produce 0 findings
+    write(
+        "crates/alfars/tests/clean.rs",
+        "// historical note: alfars::executor::legacy::research\n"
+        "use alfars::executor::T1Nav;\n"
+        "use alfars::lab::AlfarsLab;\n",
+    )
+
+    findings = cp.scan_legacy_quarantine(rules, tmp_path)
+    joined = "\n".join(findings)
+    assert len(findings) == 6, findings
+    assert "crates/alfars/tests/x.rs:1" in joined
+    assert "crates/alfars-server/src/braced.rs:1" in joined
+    assert "crates/alfars-server/src/glob.rs:1" in joined
+    assert "crates/alfars/src/lib.rs:2" in joined
+    assert "crates/alfars/src/sub.rs:1" in joined
+    assert "crates/alfars-risk/src/two_seg.rs:1" in joined
+    assert all("via facade alias" in f for f in findings)
+    assert "clean.rs" not in joined

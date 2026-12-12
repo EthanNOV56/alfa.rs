@@ -41,7 +41,6 @@ libm = ["alfars-finmath"]
 pyo3 = ["alfars-py"]
 numpy = ["alfars-py"]
 axum = ["alfars-server"]
-tower-http = ["alfars-server"]
 lightgbm3 = ["alfars-strat"]
 lightgbm3-sys = ["alfars-strat"]
 clarabel = ["alfars-book"]
@@ -74,7 +73,6 @@ time = ["alfars-cli"]
     "alfars-warehouse",
 ]
 "alfars_expr::legacy::registry" = [
-    "alfars",
     "alfars-lab",
     "alfars-py",
 ]
@@ -83,12 +81,10 @@ time = ["alfars-cli"]
     "alfars-py",
 ]
 "alfars_strat::legacy::factor_warehouse" = [
-    "alfars",
     "alfars-lab",
     "alfars-py",
 ]
 "alfars_book::legacy::neutral_qp" = [
-    "alfars",
     "alfars-lab",
     "alfars-py",
 ]
@@ -105,7 +101,6 @@ time = ["alfars-cli"]
     "alfars-lab",
 ]
 "alfars_executor::legacy::serial_matrix" = [
-    "alfars",
     "alfars-diag",
     "alfars-lab",
     "alfars-py",
@@ -136,34 +131,27 @@ time = ["alfars-cli"]
     "alfars-lab",
 ]
 "alfars_lab::legacy::task_graph" = [
-    "alfars",
     "alfars-distributed",
     "alfars-py",
-    "alfars-server",
 ]
 "alfars_lab::legacy::factor_warehouse" = [
     "alfars-distributed",
     "alfars-py",
 ]
 "alfars_lab::legacy::strat_legacy" = [
-    "alfars",
     "alfars-py",
 ]
 "alfars_lab::legacy::opt_portfolio_legacy" = [
-    "alfars",
     "alfars-py",
 ]
 "alfars_lab::legacy::execution_legacy" = [
-    "alfars",
     "alfars-py",
-    "alfars-server",
 ]
 "alfars_lab::legacy::local_mine_legacy" = [
     "alfars-distributed",
     "alfars-py",
 ]
 "alfars_lab::legacy::research_bundle_legacy" = [
-    "alfars",
     "alfars-py",
 ]
 
@@ -695,6 +683,8 @@ crates = [
     "crates/alfars-mine/src/lib.rs",
     "crates/alfars-lab/src/lib.rs",
     "crates/alfars-distributed/src/lib.rs",
+    "crates/alfars/src/lib.rs",
+    "crates/alfars-server/src/main.rs",
 ]
 
 [diff_guard]

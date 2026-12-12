@@ -38,12 +38,7 @@ fn cr201_q1_engine_expression_and_wire_frequency_surface() {
         let spec = catalog
             .lookup("1q", field)
             .unwrap_or_else(|| panic!("1q:{field} is registered"));
-        let name = serde_json::to_value(&spec.name)
-            .expect("FieldName serializes")
-            .as_str()
-            .expect("FieldName serializes as a string")
-            .to_owned();
-        assert_eq!(name, field);
+        assert_eq!(spec.name.as_str(), field);
     }
     assert!(catalog.lookup("1d", "total_assets").is_none());
 

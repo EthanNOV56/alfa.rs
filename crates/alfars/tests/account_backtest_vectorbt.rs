@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[test]
+#[ignore = "requires vectorbt==1.1.0 Python wheel and local market data"]
 fn account_matrix_vectorbt_flat_cost_real_data() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = std::env::var_os("ALFARS_PYTHON")

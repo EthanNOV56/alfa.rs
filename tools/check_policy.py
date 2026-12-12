@@ -152,7 +152,19 @@ def scan_legacy_quarantine(
         return []
 
     seams_by_prefix = {k: set(v) for k, v in (internal_seams or {}).items()}
-    rules: list[tuple[str, set[str], str, str | None, re.Pattern[str], re.Pattern[str] | None]] = []
+    rules: list[
+        tuple[
+            str,
+            set[str],
+            str,
+            str | None,
+            re.Pattern[str],
+            re.Pattern[str] | None,
+            re.Pattern[str] | None,
+            re.Pattern[str] | None,
+            re.Pattern[str] | None,
+        ]
+    ] = []
     for prefix, allowed_crates in sorted(legacy_quarantine.items()):
         allowed_set = set(allowed_crates)
         if "::" in prefix:
@@ -166,11 +178,33 @@ def scan_legacy_quarantine(
                 rf"|\b{re.escape(root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
                 rf"|\b{re.escape(root)}::\*"
             )
+            facade_ext_rx: re.Pattern[str] | None = None
+            facade_self_rx: re.Pattern[str] | None = None
+            facade_lib_bare_rx: re.Pattern[str] | None = None
+            facade_mod = parts[0].removeprefix("alfars_") if parts[0].startswith("alfars_") else None
             if len(parts) == 2:
                 int_rx = re.compile(
                     rf"\b(?:crate|super)::{re.escape(leaf)}\b"
                     rf"|\b(?:crate|super)::\{{[^}}]*\b{re.escape(leaf)}\b"
                 )
+                if facade_mod:
+                    fm = re.escape(facade_mod)
+                    lf = re.escape(leaf)
+                    facade_ext_rx = re.compile(
+                        rf"\balfars::{fm}::{lf}\b"
+                        rf"|\balfars::{fm}::\{{[^}}]*\b{lf}\b"
+                        rf"|\balfars::{fm}::\*"
+                    )
+                    facade_self_rx = re.compile(
+                        rf"\b(?:crate|self|super)::{fm}::{lf}\b"
+                        rf"|\b(?:crate|self|super)::{fm}::\{{[^}}]*\b{lf}\b"
+                        rf"|\b(?:crate|self|super)::{fm}::\*"
+                    )
+                    facade_lib_bare_rx = re.compile(
+                        rf"\b{fm}::{lf}\b"
+                        rf"|\b{fm}::\{{[^}}]*\b{lf}\b"
+                        rf"|\b{fm}::\*"
+                    )
             else:
                 int_root = "::".join(parts[1:-1])
                 int_rx = re.compile(
@@ -179,11 +213,46 @@ def scan_legacy_quarantine(
                     rf"|\b(?:crate|super)::{re.escape(int_root)}::\*"
                     rf"|\b(?:crate|super)::{re.escape(int_root)}\s*(?:;|as\b)"
                 )
-            rules.append((prefix, allowed_set, owner_crate, top_mod, ext_rx, int_rx))
+                if facade_mod:
+                    fm = re.escape(facade_mod)
+                    sp = re.escape(subpath_rs)
+                    ir = re.escape(int_root)
+                    lf = re.escape(leaf)
+                    facade_ext_rx = re.compile(
+                        rf"\balfars::{fm}::{sp}\b"
+                        rf"|\balfars::{fm}::{ir}::\{{[^}}]*\b{lf}\b"
+                        rf"|\balfars::{fm}::{ir}::\*"
+                        rf"|\balfars::{fm}::{ir}\s*(?:;|as\b)"
+                    )
+                    facade_self_rx = re.compile(
+                        rf"\b(?:crate|self|super)::{fm}::{sp}\b"
+                        rf"|\b(?:crate|self|super)::{fm}::{ir}::\{{[^}}]*\b{lf}\b"
+                        rf"|\b(?:crate|self|super)::{fm}::{ir}::\*"
+                        rf"|\b(?:crate|self|super)::{fm}::{ir}\s*(?:;|as\b)"
+                    )
+                    facade_lib_bare_rx = re.compile(
+                        rf"\b{fm}::{sp}\b"
+                        rf"|\b{fm}::{ir}::\{{[^}}]*\b{lf}\b"
+                        rf"|\b{fm}::{ir}::\*"
+                        rf"|\b{fm}::{ir}\s*(?:;|as\b)"
+                    )
+            rules.append(
+                (
+                    prefix,
+                    allowed_set,
+                    owner_crate,
+                    top_mod,
+                    ext_rx,
+                    int_rx,
+                    facade_ext_rx,
+                    facade_self_rx,
+                    facade_lib_bare_rx,
+                )
+            )
         else:
             owner_crate = prefix.replace("_", "-")
             ext_rx = re.compile(rf"\b{re.escape(prefix)}\b")
-            rules.append((prefix, allowed_set, owner_crate, None, ext_rx, None))
+            rules.append((prefix, allowed_set, owner_crate, None, ext_rx, None, None, None, None))
 
     findings: list[str] = []
     for rs in sorted(crates_dir.rglob("*.rs")):
@@ -192,8 +261,20 @@ def scan_legacy_quarantine(
         if len(parts) < 3:
             continue
         crate_name = parts[1]
+        is_facade_crate = crate_name == "alfars"
+        is_facade_lib = rel == "crates/alfars/src/lib.rs"
         src = rs.read_text(encoding="utf-8")
-        for prefix, allowed_set, owner_crate, top_mod, ext_rx, int_rx in rules:
+        for (
+            prefix,
+            allowed_set,
+            owner_crate,
+            top_mod,
+            ext_rx,
+            int_rx,
+            facade_ext_rx,
+            facade_self_rx,
+            facade_lib_bare_rx,
+        ) in rules:
             if crate_name in allowed_set:
                 continue
             is_owner = crate_name == owner_crate
@@ -235,6 +316,20 @@ def scan_legacy_quarantine(
                     findings.append(
                         f"{rel}:{lineno}: quarantined legacy import `{prefix}` disallowed in `{crate_name}` "
                         f"(allowed: {sorted(allowed_set)})"
+                    )
+                    break
+                if (
+                    (facade_ext_rx is not None and facade_ext_rx.search(code))
+                    or (is_facade_crate and facade_self_rx is not None and facade_self_rx.search(code))
+                    or (
+                        is_facade_lib
+                        and facade_lib_bare_rx is not None
+                        and facade_lib_bare_rx.search(code)
+                    )
+                ):
+                    findings.append(
+                        f"{rel}:{lineno}: quarantined legacy import `{prefix}` disallowed in `{crate_name}` "
+                        f"via facade alias (allowed: {sorted(allowed_set)})"
                     )
                     break
     return findings

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[test]
+#[ignore = "requires vectorbt==1.1.0 Python wheel and local market data"]
 fn factor_backtest_vectorbt_signed_real_data() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let configured = std::env::var_os("ALFARS_PYTHON").map(PathBuf::from);

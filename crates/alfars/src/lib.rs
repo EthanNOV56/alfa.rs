@@ -1,18 +1,34 @@
-//! alfars — Pure-Rust workspace facade re-exporting all domain crates.
+//! `alfars` — 100% legacy-free pure-Rust workspace facade re-exporting all 17 L0–L3 domain crates.
 //!
 //! Python/PyO3 bindings live in the dedicated L4 crate `crates/alfars-py`.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(
+    not(test),
+    deny(
+        unreachable_pub,
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 pub use alfars_audit as audit;
 pub use alfars_book as book;
-pub use alfars_core::{codec, provenance, time};
+pub use alfars_contracts as contracts;
+pub use alfars_core as core;
+pub use alfars_core::{codec, ids, provenance, time};
 pub use alfars_data as data;
 pub use alfars_diag as diag;
 pub use alfars_distributed as distributed;
 pub use alfars_executor as executor;
 pub use alfars_expr as expr;
+pub use alfars_finmath as finmath;
 pub use alfars_lab as lab;
 pub use alfars_mine as mine;
 pub use alfars_persistence as persistence;
@@ -22,149 +38,72 @@ pub use alfars_strat as strat;
 pub use alfars_warehouse as warehouse;
 
 pub use lab::ResearchBundleError;
-pub use lab::legacy::research_bundle_legacy::{
-    RESEARCH_BUNDLE_FORMAT, RESEARCH_BUNDLE_FORMAT_VERSION, RESEARCH_BUNDLE_ID_PREFIX,
-    RESEARCH_BUNDLE_MEDIA_TYPE, ResearchBundleArchitecture, ResearchBundleCodeHash,
-    ResearchBundleCodeHashRole, ResearchBundleComposition, ResearchBundleEdge,
-    ResearchBundleEdgeRole, ResearchBundleEdgeTarget, ResearchBundleEndianness,
-    ResearchBundleExecutionTarget, ResearchBundleImportReceipt, ResearchBundleLimits,
-    ResearchBundleManifest, ResearchBundleOperatingSystem, ResearchBundleOwnerCodec,
-    ResearchBundleOwnerDescriptor, ResearchBundleOwnerKind, ResearchBundleProducer,
-    ResearchBundleRoot, ResearchBundleRootRecord,
-};
 pub use persistence::{
     PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
 };
 
 #[cfg(test)]
-mod b23_public_surface_tests {
-    use std::path::Path;
-
-    use crate::lab::legacy::opt_portfolio_legacy::{LegacyLabOptExt, OptRunRecord};
-    use crate::lab::legacy::research_bundle_legacy::LegacyLabBundleExt;
-    use crate::lab::legacy::strat_legacy::LegacyLabStratExt;
-    use crate::lab::{AlfarsLab, LabError};
-    use crate::strat::legacy::factor_warehouse::StratRecord;
-    use crate::{
-        ResearchBundleImportReceipt, ResearchBundleLimits, ResearchBundleManifest,
-        ResearchBundleRoot, ResearchBundleRootRecord,
-    };
-    use alfars_contracts::domain_ids::opt::OptRunId;
+mod facade_surface_tests {
+    use std::any::TypeId;
 
     #[test]
-    fn research_bundle_public_rust_python_surface_exact() {
-        let _: fn(&AlfarsLab, &str, usize, usize) -> Result<StratRecord, LabError> =
-            AlfarsLab::committed_strat;
-        let _: fn(&AlfarsLab, &OptRunId, usize, usize) -> Result<OptRunRecord, LabError> =
-            AlfarsLab::committed_opt;
-        let _: fn(
-            &AlfarsLab,
-            &[ResearchBundleRoot],
-            &Path,
-            &ResearchBundleLimits,
-        ) -> Result<ResearchBundleManifest, LabError> = AlfarsLab::export_research_bundle;
-        let _: fn(
-            &AlfarsLab,
-            &Path,
-            &ResearchBundleLimits,
-        ) -> Result<ResearchBundleImportReceipt, LabError> = AlfarsLab::import_research_bundle;
-        let _: fn(&AlfarsLab, &str, usize, usize) -> Result<ResearchBundleManifest, LabError> =
-            AlfarsLab::research_bundle_manifest;
-        let _: fn(
-            &AlfarsLab,
-            &ResearchBundleManifest,
-            &ResearchBundleRoot,
-            usize,
-            usize,
-        ) -> Result<ResearchBundleRootRecord, LabError> = AlfarsLab::reopen_research_bundle_root;
+    fn all_l0_through_l3_modules_are_reachable_through_facade() {
+        // L0a (`alfars_core`)
+        let inst = crate::core::ids::InstrumentId::new(7);
+        assert_eq!(inst.as_u64(), 7);
+        assert_eq!(crate::codec::json::JsonLimits::DEFAULT_MAX_DEPTH, 64);
+        assert!(!crate::provenance::git_hash().is_empty());
+        let date = crate::time::Date::from_civil(2024, 1, 2).expect("valid civil date");
+        assert!(date.days() > 0);
 
-        let rust = include_str!("../../../crates/alfars-lab/src/legacy/research_bundle_legacy.rs");
-        let pybind = concat!(
-            include_str!("../../../crates/alfars-py/src/lib.rs"),
-            include_str!("../../../crates/alfars-py/src/bundle.rs"),
-            include_str!("../../../crates/alfars-py/src/ns/bundle.rs"),
-            include_str!("../../../crates/alfars-py/src/lab.rs"),
+        // L0b (`alfars_contracts`) & Standalone L0 (`alfars_finmath`)
+        let _missing = crate::contracts::market::missing::MissingReason::NotInUniverse;
+        let call = crate::finmath::bs_call_scalar(100.0, 100.0, 1.0, 0.2, 0.03, 0.0);
+        assert!(call.is_finite() && call > 0.0);
+
+        // L1 (`alfars_data`, `alfars_persistence`)
+        let catalog = crate::data::CanonicalFieldCatalog::seed();
+        assert!(catalog.lookup("1d", "close").is_some());
+        let _store = crate::persistence::PersistenceStore::new(
+            crate::ids::StorageHandle::new(1),
+            "facade-test".into(),
         );
-        let bundle_ns = include_str!("../../../crates/alfars-py/src/ns/bundle.rs");
-        let stub = include_str!("../../../py-alfars/alfars/__init__.pyi");
-        for name in [
-            "ResearchBundleRoot",
-            "ResearchBundleManifest",
-            "ResearchBundleImportReceipt",
-        ] {
-            assert!(rust.contains(name));
-            assert!(pybind.contains(name));
-            assert!(stub.contains(name));
-        }
-        for method in [
-            "export_research_bundle",
-            "import_research_bundle",
-            "research_bundle_manifest",
-            "reopen_research_bundle_root",
-        ] {
-            assert!(rust.contains(method));
-            assert!(pybind.contains(method));
-        }
-        for method in ["export", "import_file", "manifest", "reopen"] {
-            assert!(bundle_ns.contains(&format!("fn {method}(")));
-            assert!(stub.contains(&format!("def {method}(")));
-        }
-        for retired_misspelling in ["get_strat_committed", "get_opt_committed"] {
-            assert!(!rust.contains(retired_misspelling));
-            assert!(!pybind.contains(retired_misspelling));
-            assert!(!stub.contains(retired_misspelling));
-        }
+        let _limits_type = TypeId::of::<crate::PersistenceLimits>();
+        let _cfg_type = TypeId::of::<crate::ResearchLocalPersistenceConfig>();
+        let _store_type = TypeId::of::<crate::ResearchLocalPersistenceStore>();
+
+        // L2 (`expr`, `risk`, `strat`, `book`, `portfolio`, `executor`, `diag`)
+        let registry = crate::expr::OperatorRegistry::platform();
+        assert!(!registry.list().is_empty());
+        let _risk_id = crate::risk::RiskModelId::new(1);
+        assert!(!crate::strat::NATIVE_LGBM_PACKAGE_VERSION.is_empty());
+        let _book_mode = crate::book::PortfolioMode::LongOnly;
+        let _rounding = crate::portfolio::LotRoundingPolicy::Floor;
+        let _nav_mode = crate::executor::NavMode::Compound;
+        assert_eq!(crate::diag::TRADING_DAYS_PER_YEAR, 252.0);
+
+        // L3 (`audit`, `warehouse`, `mine`, `lab`, `distributed`)
+        let _signer = crate::audit::SignerHandle::new();
+        let _role = crate::warehouse::FactorRole::Alpha;
+        assert!(crate::mine::MAX_MINE_EXPR_DEPTH > 0);
+        let _gate = crate::lab::GateKind::PreFlight;
+        let _err_type = TypeId::of::<crate::ResearchBundleError>();
+        let _dist_state = crate::distributed::MiningWaveState::Draft;
     }
-}
 
-#[cfg(test)]
-mod b24_public_surface_tests {
     #[test]
-    fn distributed_mining_public_rust_python_surface_exact() {
-        let pybind = concat!(
-            include_str!("../../../crates/alfars-py/src/lib.rs"),
-            include_str!("../../../crates/alfars-py/src/cluster_warehouse.rs"),
-            include_str!("../../../crates/alfars-py/src/ns/cluster.rs"),
-            include_str!("../../../crates/alfars-py/src/ns/mine.rs"),
-            include_str!("../../../crates/alfars-py/src/lab.rs"),
+    fn core_reexports_are_type_identical_to_root_shortcuts() {
+        assert_eq!(
+            TypeId::of::<crate::time::Date>(),
+            TypeId::of::<crate::core::time::Date>()
         );
-        let cluster_ns = include_str!("../../../crates/alfars-py/src/ns/cluster.rs");
-        let mine_ns = include_str!("../../../crates/alfars-py/src/ns/mine.rs");
-        let init = include_str!("../../../py-alfars/alfars/__init__.py");
-        let stub = include_str!("../../../py-alfars/alfars/__init__.pyi");
-        let added = [
-            "FactorResearchProfile",
-            "DistributedTaskLimits",
-            "MiningWaveSpec",
-            "MiningWave",
-            "ResearchWorkerSession",
-            "ResearchWorkerDrainReceipt",
-        ];
-        for name in added {
-            assert!(pybind.contains(&format!("name = \"{name}\"")));
-            assert!(init.contains(&format!("    {name},")));
-            assert!(init.contains(&format!("\"{name}\"")));
-            assert!(stub.contains(&format!("class {name}:")));
-            assert!(stub.contains(&format!("    \"{name}\",")));
-        }
-        assert!(mine_ns.contains("name = \"MineNS\""));
-        assert!(cluster_ns.contains("name = \"ClusterNS\""));
-        assert!(stub.contains("class MineNS:"));
-        assert!(stub.contains("class ClusterNS:"));
-        for method in [
-            "snapshot",
-            "start",
-            "stop",
-            "create",
-            "wave",
-            "start_discovery",
-            "workers",
-            "drain",
-            "close_discovery",
-            "admit",
-        ] {
-            assert!(cluster_ns.contains(&format!("fn {method}(")));
-            assert!(stub.contains(&format!("    def {method}(")));
-        }
+        assert_eq!(
+            TypeId::of::<crate::ids::InstrumentId>(),
+            TypeId::of::<crate::core::ids::InstrumentId>()
+        );
+        assert_eq!(
+            TypeId::of::<crate::codec::json::JsonLimits>(),
+            TypeId::of::<crate::core::codec::json::JsonLimits>()
+        );
     }
 }
