@@ -14,17 +14,18 @@ Declarative `DataSpec` supports strictly causal join primitives:
 - **PIT Neutral Snapshots & Corporate Actions**: Legacy point-in-time style/neutral snapshots are quarantined in `alfars-data/src/legacy/research/pit_neutral_snapshots.rs` (feeding pure L2 `alfars-risk::styles` via L0b `alfars-contracts::market::data_views` traits), while corporate-action facts (`CorporateActionEvent`, `ShareExchangeTerms`) live in L0b `alfars-contracts::market::corporate_actions` and are shared causally across `alfars-data` and `alfars-executor`.
 - **Session Field Availability & Streaming Admission (`FieldArrival`, `MarketFeed`)**: L0a `alfars-core::time::FieldArrival` (`PreOpen`, `Intraday`, `PostClose`) paired with `VisibilityCtx` session helpers gates when daily and intraday fields become causally visible. Streaming sources implement the `alfars-data::feed::MarketFeed` port and admit events strictly in causal order via `FeedStream::drain_admitted`.
 
-### 2. Durable Research Epoch (`cutoff`)
-Every `AlfarsLab` session enforces a research cutoff timestamp (`cutoff`):
+### 2. Durable Research Epoch (`lab.epoch.cutoff` & Monotonic `generation`)
+Every `AlfarsLab` session enforces a research cutoff timestamp set via `lab.set_cutoff(...)` and inspected via `lab.epoch` (`EpochView(cutoff="YYYY-MM-DD", generation=...)`):
 - Data is partitioned into Research (`[start, cutoff]`) and Pseudo-Production / OOS (`(cutoff, end]`).
-- Any attempt to evaluate or optimize inside an out-of-sample window without respecting the epoch boundary fails closed.
+- Every subsequent `lab.set_cutoff(...)` call monotonically increments `lab.epoch.generation` so downstream `accept_pseudo_prod` / `enter_prod` transitions reject cross-generation stained acceptances and enforce strict P/PP window mutual exclusion (`replay_start > pp_eval_end`).
+- Any attempt to evaluate, optimize, export ML bundles (`purge_gap < label_horizon + 1` or `max_date > lab.epoch.cutoff`), or record `TrialLedger` entries past `is_val_max_date` fails closed with `LookaheadError`.
 - Every run records a canonical SHA-256 fingerprint combining `(cutoff, generation, data_version, config_wire)`.
 
-### 3. Truncation-Invariance Audit (`lab.audit_truncation`)
-To mechanically verify that no operator, feature preprocessor, or optimizer leaks future bars:
+### 3. Zero-Disk Truncation-Invariance Audit (`lab.audit_truncation`)
+To mechanically verify that no operator, PIT join, feature preprocessor, or optimizer leaks future bars or post-cutoff IPO symbols:
 1. Run the target `Pipeline` on the full date range `[start, end]`.
-2. Re-run the exact same `Pipeline` on truncated prefixes `[start, t_k]` for one or more interior dates `t_k`.
-3. Assert that historical signals and target weights for all dates `<= t_k` match within `tol` (typically `tol = 0.0` for deterministic pipelines).
+2. Physically truncate the in-memory `DataTable` (or re-materialize `DataSpec` PIT joins directly at `cutoff=t_k`, zero temporary Parquet files) and re-discover symbols strictly from rows `<= t_k`, preventing future-listed instruments from leaking into historical universes or caches.
+3. Assert that historical universe masks, signals, and target weights for all dates `<= t_k` match within `tol` (`tol = 0.0` for deterministic pipelines) and that post-`t_k` symbols carry zero weight on or before `t_k`.
 
 ```python
 audit = lab.audit_truncation(pipe, trunc_dates=[mid_date], tol=0.0)

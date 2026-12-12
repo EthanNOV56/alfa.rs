@@ -17,6 +17,7 @@ use super::conversions::*;
 // cr-058: FactorRunConfig / MatrixScreenConfig / MatrixScreenReport
 // ---------------------------------------------------------------------------
 
+/// Declarative single-factor task-graph evaluation configuration (`FactorRun`).
 #[pyclass(name = "FactorRunConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorRunConfig {
@@ -120,6 +121,13 @@ impl PyFactorRunConfig {
                 },
             },
             vec![],
+        )
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FactorRunConfig(factor_id={:?}, market={:?}, direction={:?}, universe={:?})",
+            self.factor_id, self.market, self.direction, self.universe
         )
     }
 }
@@ -938,6 +946,7 @@ impl PyFactorScreenReport {
     }
 }
 
+/// Evaluated point-in-time factor panel carrying causal values, provenance, and canonical symbol axes.
 #[pyclass(name = "Factor", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactor {
@@ -1196,6 +1205,17 @@ impl PyFactor {
     #[getter]
     fn deterministic_fingerprint(&self) -> String {
         self.inner.deterministic_fingerprint().to_string()
+    }
+    fn __repr__(&self) -> String {
+        let fp = self.inner.deterministic_fingerprint();
+        let fp_short = &fp[..fp.len().min(12)];
+        format!(
+            "Factor(dates={}, assets={}, lag_sessions={}, direction={:?}, fingerprint={fp_short:?})",
+            self.inner.dates().len(),
+            self.inner.instruments().len(),
+            self.inner.lag_sessions(),
+            self.inner.direction(),
+        )
     }
 }
 

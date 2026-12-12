@@ -647,7 +647,7 @@ class AlfarsLab:
         max_bytes: int | None = None,
         max_threads: int | None = None,
         cache_dir: str | PathLike[str] | None = None,
-        lot_rounding: str = ...,
+        lot_rounding: Literal["floor", "nearest", "greedy_topup"] = ...,
         extra_lag_sessions: int = ...,
         contract_multiplier: float | str | Mapping[str, float] | None = ...,
         min_commission: float = ...,
@@ -700,8 +700,8 @@ class AlfarsLab:
         current_weights: object | None = None,
         optimizer: BookSpec | None = None,
         mask: str | Factor | None = ...,
-        refit_mode: str = "anchored_cadence",
-        unknown_initial_policy: str = "error",
+        refit_mode: Literal["anchored_cadence", "fixed_fit_window", "latest_expanding"] = "anchored_cadence",
+        unknown_initial_policy: Literal["error", "warn", "ignore"] = "error",
         max_threads: int | None = None,
     ) -> LivePrediction: ...
     def audit_truncation(
@@ -724,9 +724,9 @@ class AlfarsLab:
         initial_cash: float = 100_000.0,
         matching: Literal["bar", "snapshot", "lob"] = "bar",
         matching_source: Any | None = None,
-        lot_rounding: str | None = None,
+        lot_rounding: Literal["floor", "nearest", "greedy_topup"] | None = None,
         sell_before_buy: bool = True,
-        refit_mode: str = "anchored_cadence",
+        refit_mode: Literal["anchored_cadence", "fixed_fit_window", "latest_expanding"] = "anchored_cadence",
         execution: ExecutionSpec | None = None,
         matching_symbol_field: str | None = None,
     ) -> PseudoProdResult: ...
@@ -737,9 +737,9 @@ class AlfarsLab:
         fit_window: tuple[date | int | str, date | int | str] | None = None,
         window: tuple[date | int | str, date | int | str] | None = None,
         initial_cash: float = 100_000.0,
-        lot_rounding: str | None = None,
+        lot_rounding: Literal["floor", "nearest", "greedy_topup"] | None = None,
         sell_before_buy: bool = True,
-        refit_mode: str = "anchored_cadence",
+        refit_mode: Literal["anchored_cadence", "fixed_fit_window", "latest_expanding"] = "anchored_cadence",
         execution: ExecutionSpec | None = None,
         max_threads: int | None = None,
     ) -> dict[str, Any]: ...
@@ -819,7 +819,7 @@ class AlfarsLab:
         *,
         groups: int = 10,
         rebalance_every: int = 1,
-        warmup: int | Literal["auto"] = "auto",
+        warmup: int | Literal["auto"] | None = None,
         active_start: date | int | str | None = None,
         oos_start: date | int | str | None = None,
         include_reverse_ls: bool = False,
@@ -845,7 +845,7 @@ class AlfarsLab:
         mr_bootstrap_reps: int = 0,
         mr_block_len: float = 10.0,
         mr_seed: int = 42,
-        min_obs_policy: str = "raise",
+        min_obs_policy: Literal["raise", "skip_day"] = "raise",
     ) -> QuantileReport: ...
     def backtest_quantiles_many(
         self,
@@ -853,7 +853,7 @@ class AlfarsLab:
         *,
         groups: int = 10,
         rebalance_every: int = 1,
-        warmup: int | Literal["auto"] = "auto",
+        warmup: int | Literal["auto"] | None = None,
         active_start: date | int | str | None = None,
         oos_start: date | int | str | None = None,
         include_reverse_ls: bool = False,
@@ -880,7 +880,7 @@ class AlfarsLab:
         mr_block_len: float = 10.0,
         mr_seed: int = 42,
         ignore_failures: bool = False,
-        min_obs_policy: str = "raise",
+        min_obs_policy: Literal["raise", "skip_day"] = "raise",
         ledger_scope: tuple[Any, Any] | None = None,
         ledger_horizon: int | None = None,
     ) -> QuantileReportCollection: ...
@@ -905,7 +905,6 @@ class AlfarsLab:
     def ml(self) -> MlNS: ...
     @property
     def epoch(self) -> EpochView | None: ...
-    def run(self, target: object, env: object | None = None) -> object: ...
     def result(self, task_id: str) -> object: ...
     def results(self, graph_id: str) -> dict[str, object]: ...
 
@@ -4318,7 +4317,7 @@ class LinearSpec:
         label: str | None = "cs_rank_gauss(fwd_ret(vwap, 5))",
         mask: str | None = None,
         cadence_days: int = 20,
-        fit_mode: str = "expanding",
+        fit_mode: Literal["expanding", "rolling"] = "expanding",
         rolling_window_days: int | None = None,
         purge_gap: int | None = None,
         alpha: float | None = None,
@@ -4328,7 +4327,7 @@ class LinearSpec:
         positive: bool = False,
         fit_intercept: bool = False,
         l1_normalize: bool = False,
-        feature_transform: str = "cs_rank",
+        feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "cs_rank",
         impute: str = "zero",
         post_zscore: bool = False,
         features: tuple[str, ...] | None = None,

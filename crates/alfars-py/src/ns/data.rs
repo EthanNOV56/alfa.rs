@@ -22,7 +22,10 @@ use crate::lab::{PyLab, checked_lab};
 
 /// Shared cutoff-enforced, calendar-aligned market panel loader backing both
 /// `lab.data.panel(...)` and the top-level alias `lab.panel(...)` (AF-063).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared panel loader mirrors public Python DataNS.panel / AlfarsLab.panel keyword signature"
+)]
 pub(crate) fn load_market_panel_py(
     py: Python<'_>,
     inner: &Mutex<AlfarsLab>,
@@ -193,7 +196,10 @@ impl PyDataNS {
 
     /// Load cutoff-enforced, calendar-aligned market matrices.
     #[pyo3(signature = (codes=None, fields=None, *, window=None, cutoff=None, adjusted=true, max_bytes=None, max_threads=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared panel loader mirrors public Python DataNS.panel / AlfarsLab.panel keyword signature"
+    )]
     fn panel(
         &self,
         py: Python<'_>,
@@ -260,7 +266,7 @@ impl PyDataNS {
     }
 
     /// Look up an exact unhashed string panel `(dates x codes)` strictly bounded by
-    /// `lab.cutoff` and active `data_range` / optional `[start, end]` (`AF-130`).
+    /// `lab.epoch.cutoff` (the active session cutoff) and active `data_range` / optional `[start, end]` (`AF-130`).
     ///
     /// Returns `{"field": field, "dates": list[str], "codes": list[str], "values": list[list[str | None]]}`.
     #[pyo3(signature = (field, *, start=None, end=None))]
@@ -402,5 +408,9 @@ impl PyDataNS {
         dict.set_item("codes", codes)?;
         dict.set_item("values", rows)?;
         Ok(dict.unbind())
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "DataNS()"
     }
 }

@@ -403,7 +403,10 @@ impl PyLab {
     /// Construct an ``AlfarsLab`` backed by a bounded local research persistence store.
     #[classmethod]
     #[pyo3(signature = (root, *, schema, max_key_bytes, max_record_bytes, max_records, max_state_bytes, max_stale_tmp_entries, max_task_allocation_bytes))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn from_research_store(
         _cls: &Bound<'_, PyType>,
         root: &Bound<'_, PyAny>,
@@ -593,7 +596,10 @@ impl PyLab {
         market="CN",
         scope="research",
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn from_parquet(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -656,7 +662,10 @@ impl PyLab {
         market="CN",
         scope="research",
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn from_dataframe(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -708,7 +717,10 @@ impl PyLab {
         market="CN",
         scope="research",
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn from_data_spec(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
@@ -736,6 +748,11 @@ impl PyLab {
     // Session Configuration: Epoch, Data Range, Budget, Mask, Execution, Universe
     // -----------------------------------------------------------------------
 
+    /// Read-only view of the active point-in-time research epoch (`EpochView(cutoff, generation)`).
+    ///
+    /// `lab.epoch.cutoff` exposes the inclusive ISO `"YYYY-MM-DD"` cutoff date derived from the
+    /// session's exclusive end-of-day UTC cutoff timestamp (or `None` before `set_cutoff(...)`),
+    /// and `lab.epoch.generation` monotonically increments on every `set_cutoff(...)` update.
     #[getter]
     fn epoch(&self) -> PyResult<Option<PyEpochView>> {
         let lab = checked_lab(&self.inner)?;
@@ -747,6 +764,11 @@ impl PyLab {
         }))
     }
 
+    /// Set the session's point-in-time research cutoff (`date`, `datetime`, `YYYYMMDD` int, or ISO str).
+    ///
+    /// Date inputs map to an exclusive UTC end-of-day cutoff so all observations on or before the
+    /// date remain visible (`lab.epoch.cutoff == "YYYY-MM-DD"`). Calling `set_cutoff` again
+    /// monotonically increments `lab.epoch.generation` to stain downstream acceptances.
     fn set_cutoff(&self, dt: &Bound<'_, PyAny>) -> PyResult<()> {
         let ts = if dt.is_instance_of::<PyDateTime>() {
             ts_from_py(dt)?
@@ -793,7 +815,10 @@ impl PyLab {
     ///
     /// Accepts either ``window=(start, end)`` or ``start=..., end=...`` (not both).
     #[pyo3(signature = (codes=None, fields=None, *, window=None, start=None, end=None, cutoff=None, adjusted=true, max_bytes=None, max_threads=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn panel(
         &self,
         py: Python<'_>,
@@ -932,9 +957,13 @@ impl PyLab {
 
     fn refresh(&self, portfolio_id: String, window: (u64, u64)) -> PyResult<String> {
         let mut lab = checked_lab(&self.inner)?;
+        let start_days = u32::try_from(window.0)
+            .map_err(|_| PyValueError::new_err("window start day out of u32 range"))?;
+        let end_days = u32::try_from(window.1)
+            .map_err(|_| PyValueError::new_err("window end day out of u32 range"))?;
         let range = DateRange::new(
-            alfars_core::time::Date::from_days(window.0 as u32),
-            alfars_core::time::Date::from_days(window.1 as u32),
+            alfars_core::time::Date::from_days(start_days),
+            alfars_core::time::Date::from_days(end_days),
         )
         .ok_or_else(|| PyValueError::new_err("window start > end"))?;
         Ok(lab
@@ -946,9 +975,13 @@ impl PyLab {
 
     fn paper_session(&self, plan_id: String, window: (u64, u64)) -> PyResult<PyPaperSession> {
         let mut lab = checked_lab(&self.inner)?;
+        let start_days = u32::try_from(window.0)
+            .map_err(|_| PyValueError::new_err("window start day out of u32 range"))?;
+        let end_days = u32::try_from(window.1)
+            .map_err(|_| PyValueError::new_err("window end day out of u32 range"))?;
         let range = DateRange::new(
-            alfars_core::time::Date::from_days(window.0 as u32),
-            alfars_core::time::Date::from_days(window.1 as u32),
+            alfars_core::time::Date::from_days(start_days),
+            alfars_core::time::Date::from_days(end_days),
         )
         .ok_or_else(|| PyValueError::new_err("window start > end"))?;
         Ok(PyPaperSession {
@@ -1047,19 +1080,6 @@ impl PyLab {
         Ok(out)
     }
 
-    #[pyo3(signature = (target, env=None))]
-    fn run(
-        &self,
-        target: &Bound<'_, PyAny>,
-        env: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        drop(checked_lab(&self.inner)?);
-        let _ = (target, env);
-        Err(PyTypeError::new_err(
-            "run() dispatch: no target types registered (FactorPanel/Book land with B5 wiring)",
-        ))
-    }
-
     // -----------------------------------------------------------------------
     // High-Level Backtest, Benchmark, Quantile & Pipeline Verbs
     // -----------------------------------------------------------------------
@@ -1070,7 +1090,10 @@ impl PyLab {
     /// with `lot_rounding="floor"|"nearest"|"greedy_topup"`, and causal publish-delay stress
     /// (`extra_lag_sessions >= 0`).
     #[pyo3(signature = (target, *, dates=None, codes=None, optimizer=None, exec=None, window=None, top_k=None, top_hold=None, rebalance_every=1, warmup=1, min_score=None, fallback=None, tier=OptArg::Unset, mode="auto", execution=OptArg::Unset, fee=OptArg::Unset, slippage=OptArg::Unset, buy_fee=OptArg::Unset, sell_fee=OptArg::Unset, buy_slippage=OptArg::Unset, sell_slippage=OptArg::Unset, fee_schedule=OptArg::Unset, booksize=OptArg::Unset, sizing=OptArg::Unset, allow_cash=OptArg::Unset, tradable=OptArg::Unset, limit_rule=OptArg::Unset, lot_size=OptArg::Unset, slippage_model=OptArg::Unset, impact_bps=OptArg::Unset, adv_floor=OptArg::Unset, adv_field=OptArg::Unset, min_trade_delta=OptArg::Unset, outside_participation=None, universe=None, cutoff=None, max_bytes=None, max_threads=None, cache_dir=None, lot_rounding=OptArg::Unset, extra_lag_sessions=OptArg::Unset, contract_multiplier=OptArg::Unset, min_commission=OptArg::Unset))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn backtest<'py>(
         &self,
         py: Python<'py>,
@@ -1184,7 +1207,10 @@ impl PyLab {
         tradable=false,
         cutoff=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn benchmark<'py>(
         &self,
         py: Python<'py>,
@@ -1220,7 +1246,10 @@ impl PyLab {
     /// Supports `min_obs_policy="raise"|"skip_day"` for sparse event factors and decouples `ic_only=True`
     /// from quantile bucket counts.
     #[pyo3(signature = (signal, *, groups=10, rebalance_every=1, warmup=None, active_start=None, oos_start=None, include_reverse_ls=false, ic_horizon=1, ic_horizons=None, ic_only=false, return_series=false, execution="vwap", fee=None, slippage=None, buy_fee=None, sell_fee=None, buy_slippage=None, sell_slippage=None, fee_schedule=None, booksize=1.0, tradable=true, cutoff=None, max_bytes=None, max_threads=None, cache_dir=None, role_thresholds=None, mr_bootstrap_reps=0, mr_block_len=10.0, mr_seed=42, min_obs_policy="raise"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn backtest_quantiles<'py>(
         &self,
         py: Python<'py>,
@@ -1298,7 +1327,10 @@ impl PyLab {
     /// (including failed ones at `p=1.0`) are idempotently recorded into the Factor Ledger and cumulative
     /// `bh_q_cum` / `by_q_cum` columns are attached automatically.
     #[pyo3(signature = (factors, *, groups=10, rebalance_every=1, warmup=None, active_start=None, oos_start=None, include_reverse_ls=false, ic_horizon=1, ic_horizons=None, ic_only=false, return_series=false, execution="vwap", fee=None, slippage=None, buy_fee=None, sell_fee=None, buy_slippage=None, sell_slippage=None, fee_schedule=None, booksize=1.0, tradable=true, cutoff=None, max_bytes=None, max_threads=None, cache_dir=None, role_thresholds=None, mr_bootstrap_reps=0, mr_block_len=10.0, mr_seed=42, ignore_failures=false, min_obs_policy="raise", ledger_scope=None, ledger_horizon=None))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn backtest_quantiles_many<'py>(
         &self,
         py: Python<'py>,
@@ -1420,7 +1452,10 @@ impl PyLab {
         max_threads=None,
         run_backtest=true,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn run_pipelines(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -1465,7 +1500,10 @@ impl PyLab {
         unknown_initial_policy="error",
         max_threads=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn predict_live(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -1509,7 +1547,10 @@ impl PyLab {
         max_threads=None,
         universes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn audit_truncation(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
@@ -1560,7 +1601,10 @@ impl PyLab {
         execution=None,
         matching_symbol_field=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn run_pseudo_prod<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1606,7 +1650,10 @@ impl PyLab {
         execution=None,
         max_threads=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn audit_parity<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1678,7 +1725,10 @@ impl PyLab {
         ic_horizons=None,
         execution=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn configure_factor_warehouse(
         &self,
         config: Option<&Bound<'_, PyAny>>,
@@ -1716,83 +1766,31 @@ impl PyLab {
             || ic_horizons.is_some()
             || execution.is_some();
 
-        let Some(cfg_obj) = config.filter(|o| !o.is_none()) else {
-            if !has_overrides {
-                let mut lab = checked_lab(&self.inner)?;
-                lab.clear_declarative_factor_warehouse();
-                return Ok(());
+        let mut inner = match config.filter(|o| !o.is_none()) {
+            None => {
+                if !has_overrides {
+                    let mut lab = checked_lab(&self.inner)?;
+                    lab.clear_declarative_factor_warehouse();
+                    return Ok(());
+                }
+                let dir = crate::declarative_warehouse::resolve_store_dir_arg(None)?;
+                alfars_lab::DeclarativeWarehouseConfig {
+                    store_dir: dir,
+                    ..Default::default()
+                }
             }
-            let dir = crate::declarative_warehouse::resolve_store_dir_arg(None)?;
-            let mut inner = alfars_lab::DeclarativeWarehouseConfig {
-                store_dir: dir,
-                ..Default::default()
-            };
-            if let Some(ac) = asset_class {
-                inner.asset_class = ac.to_string();
-            }
-            if let Some(d) = crate::declarative_warehouse::parse_opt_iso_date(
-                is_val_max_date,
-                "is_val_max_date",
-            )? {
-                inner.is_val_max_date = Some(d);
-            }
-            if let Some(m) = fdr_method {
-                inner.fdr_method = m.to_string();
-            }
-            if let Some(a) = fdr_alpha {
-                inner.fdr_alpha = a;
-            }
-            if let Some(e) = minimum_effect {
-                inner.minimum_effect = e;
-            }
-            if let Some(p) = desired_power {
-                inner.desired_power = p;
-            }
-            if let Some(m) = min_monotonicity {
-                inner.min_monotonicity = m;
-            }
-            if let Some(c) = min_coverage {
-                inner.min_coverage = c;
-            }
-            if let Some(f) = min_finite_ratio {
-                inner.min_finite_ratio = f;
-            }
-            if let Some(r) = require_truncation_audit {
-                inner.require_truncation_audit = r;
-            }
-            if let Some(a) = actor {
-                inner.actor = a.to_string();
-            }
-            if let Some(f) = family {
-                inner.family = f.to_string();
-            }
-            if let Some(g) = groups {
-                inner.groups = g;
-            }
-            if let Some(h) = ic_horizon {
-                inner.ic_horizon = h;
-            }
-            if let Some(hs) = ic_horizons {
-                inner.ic_horizons = hs;
-            }
-            if let Some(ex) = execution {
-                inner.execution = ex.to_string();
-            }
-            let mut lab = checked_lab(&self.inner)?;
-            return lab
-                .set_declarative_factor_warehouse(inner)
-                .map_err(|e| PyValueError::new_err(e.to_string()));
-        };
-
-        let mut inner = if let Ok(cfg) =
-            cfg_obj.extract::<PyRef<'_, crate::declarative_warehouse::PyFactorWarehouseConfig>>()
-        {
-            cfg.inner.clone()
-        } else {
-            let dir = crate::declarative_warehouse::resolve_store_dir_arg(Some(cfg_obj))?;
-            alfars_lab::DeclarativeWarehouseConfig {
-                store_dir: dir,
-                ..Default::default()
+            Some(cfg_obj) => {
+                if let Ok(cfg) = cfg_obj
+                    .extract::<PyRef<'_, crate::declarative_warehouse::PyFactorWarehouseConfig>>()
+                {
+                    cfg.inner.clone()
+                } else {
+                    let dir = crate::declarative_warehouse::resolve_store_dir_arg(Some(cfg_obj))?;
+                    alfars_lab::DeclarativeWarehouseConfig {
+                        store_dir: dir,
+                        ..Default::default()
+                    }
+                }
             }
         };
 
@@ -1882,7 +1880,10 @@ impl PyLab {
         p_value,
         dataset_fingerprint=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn record_factor_trial(
         &self,
         scope_window: &Bound<'_, PyAny>,
@@ -1940,7 +1941,10 @@ impl PyLab {
         excess_kurtosis=0.0,
         dataset_fingerprint=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python AlfarsLab API signature"
+    )]
     fn record_strategy_trial(
         &self,
         scope_window: &Bound<'_, PyAny>,
@@ -2023,5 +2027,26 @@ impl PyLab {
             .query_test_unseals(asset_class)
             .map_err(map_ledger_err)?;
         test_unseal_summary_to_py(py, summary)
+    }
+
+    fn __repr__(&self) -> String {
+        match self.inner.lock() {
+            Ok(lab) => {
+                if lab.is_closed() {
+                    return "AlfarsLab(closed=True)".to_string();
+                }
+                match lab.epoch_snapshot() {
+                    Some((ts, generation)) => {
+                        let last_micros = ts.micros().saturating_sub(1);
+                        let cutoff = chrono::DateTime::from_timestamp_micros(last_micros as i64)
+                            .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string())
+                            .unwrap_or_else(|| ts.micros().to_string());
+                        format!("AlfarsLab(cutoff={cutoff:?}, generation={generation})")
+                    }
+                    None => "AlfarsLab(cutoff=None)".to_string(),
+                }
+            }
+            Err(_) => "AlfarsLab(poisoned=True)".to_string(),
+        }
     }
 }

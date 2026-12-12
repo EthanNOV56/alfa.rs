@@ -55,6 +55,14 @@ impl ArrowStreamExport {
             .map_err(|e| PyValueError::new_err(format!("invalid capsule name: {e}")))?;
         PyCapsule::new(py, stream, Some(name))
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "_ArrowStreamExport(rows={}, cols={})",
+            self.batch.num_rows(),
+            self.batch.num_columns()
+        )
+    }
 }
 
 /// Consume a Python object implementing `__arrow_c_stream__` zero-copy into a Rust `RecordBatch`.
@@ -71,12 +79,15 @@ fn import_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<RecordB
         .map_err(|e| PyRuntimeError::new_err(format!("invalid arrow_array_stream PyCapsule: {e}")))?
         .cast::<FFI_ArrowArrayStream>();
 
+    #[allow(
+        unsafe_code,
+        reason = "Arrow C Stream PyCapsule ABI requires ptr::replace ownership transfer after pointer_checked validation"
+    )]
     // SAFETY: Required by the Arrow C Stream PyCapsule ABI specification.
     // `pointer_checked(Some(c"arrow_array_stream"))` verified both non-null pointer and exact
     // capsule name. Moving the `FFI_ArrowArrayStream` out via `ptr::replace(..., empty())`
     // transfers ownership to `ArrowArrayStreamReader` and sets the capsule's `release`
     // callback to NULL so Python GC performs a safe no-op without double-freeing.
-    #[allow(unsafe_code)]
     let ffi_stream = unsafe { std::ptr::replace(ptr.as_ptr(), FFI_ArrowArrayStream::empty()) };
 
     let reader = ArrowArrayStreamReader::try_new(ffi_stream)

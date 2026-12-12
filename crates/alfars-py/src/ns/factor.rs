@@ -539,7 +539,10 @@ impl PyFactorNS {
         max_threads=None,
         cache_dir=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn eval(
         &self,
         py: Python<'_>,
@@ -583,7 +586,10 @@ impl PyFactorNS {
         max_bytes=None,
         max_threads=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn eval_raw(
         &self,
         py: Python<'_>,
@@ -674,7 +680,10 @@ impl PyFactorNS {
         cache_dir=None,
         strict=false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn eval_many(
         &self,
         py: Python<'_>,
@@ -727,7 +736,10 @@ impl PyFactorNS {
         max_bytes=None,
         max_threads=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn eval_many_raw(
         &self,
         py: Python<'_>,
@@ -822,7 +834,11 @@ impl PyFactorNS {
     }
 
     #[pyo3(signature = (dates, codes, values, *, name="custom", direction="long", already_lagged=false, market="CN"))]
-    #[allow(clippy::too_many_arguments, clippy::wrong_self_convention)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::wrong_self_convention,
+        reason = "PyO3 namespace method `from_*` takes `&self` (namespace handle) and public keyword args"
+    )]
     fn from_matrix(
         &self,
         py: Python<'_>,
@@ -899,7 +915,11 @@ impl PyFactorNS {
         already_lagged=false,
         market="CN",
     ))]
-    #[allow(clippy::too_many_arguments, clippy::wrong_self_convention)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::wrong_self_convention,
+        reason = "PyO3 namespace method `from_*` takes `&self` (namespace handle) and public keyword args"
+    )]
     fn from_polars(
         &self,
         py: Python<'_>,
@@ -1033,7 +1053,10 @@ impl PyFactorNS {
         max_threads=None,
         cache_dir=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn postprocess(
         &self,
         py: Python<'_>,
@@ -1127,7 +1150,10 @@ impl PyFactorNS {
         max_threads=None,
         cache_dir=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn postprocess_many<'py>(
         &self,
         py: Python<'py>,
@@ -1236,7 +1262,10 @@ impl PyFactorNS {
         cutoff=None,
         max_threads=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn corr_matrix(
         &self,
         py: Python<'_>,
@@ -1512,7 +1541,10 @@ impl PyFactorNS {
         actor=None,
         family=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn test_batch(
         &self,
         py: Python<'_>,
@@ -1643,7 +1675,10 @@ impl PyFactorNS {
         max_task_allocation_bytes=None,
         min_monotonicity=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn revise_policy(
         &self,
         py: Python<'_>,
@@ -1873,7 +1908,10 @@ impl PyFactorNS {
         pillar=None,
         search=None
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python FactorNS API signature"
+    )]
     fn list(
         &self,
         py: Python<'_>,
@@ -2016,5 +2054,9 @@ impl PyFactorNS {
             })?;
         }
         Ok(rendered)
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "FactorNS()"
     }
 }

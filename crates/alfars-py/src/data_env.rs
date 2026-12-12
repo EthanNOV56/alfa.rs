@@ -11,6 +11,7 @@ use super::tasks::{PyRetryPolicy, PyTaskSpec};
 // cr-046 (T6 batch 2): B5 29-class completion (lib-surface §1.1 roster; single-source reuse of Rust types)
 // ---------------------------------------------------------------------------
 
+/// Declarative market data source specification rejecting credential-like parameter keys (`I-14`).
 #[pyclass(name = "DataSource", from_py_object)]
 #[derive(Clone)]
 pub struct PyDataSource {
@@ -59,8 +60,15 @@ impl PyDataSource {
     fn capabilities(&self) -> Vec<String> {
         self.capabilities.clone()
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "DataSource(name={:?}, kind={:?}, capabilities={:?})",
+            self.name, self.kind, self.capabilities
+        )
+    }
 }
 
+/// Session data-environment declaration mapping research/production scope, sources, calendars, and frequency routes.
 #[pyclass(name = "DataEnv", from_py_object)]
 #[derive(Clone)]
 pub struct PyDataEnv {
@@ -83,7 +91,10 @@ pub struct PyDataEnv {
 impl PyDataEnv {
     #[new]
     #[pyo3(signature = (scope, sources, default_1d, default_tick, calendar_source, master_source, routes=None))]
-    #[allow(clippy::too_many_arguments)] // binding mirrors the spec DataEnv surface
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataEnv signature"
+    )]
     fn new(
         scope: String,
         sources: Vec<PyDataSource>,
@@ -171,6 +182,14 @@ impl PyDataEnv {
             .get(&frequency)
             .cloned()
             .ok_or_else(|| PyValueError::new_err(format!("unsupported frequency '{frequency}'")))
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "DataEnv(scope={:?}, sources={}, routes={:?})",
+            self.scope,
+            self.sources.len(),
+            self.routes
+        )
     }
 }
 
@@ -266,6 +285,13 @@ impl PyDataSyncConfig {
                 },
             },
             vec![],
+        )
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DataSyncConfig(dataset={:?}, mode={:?}, window={:?})",
+            self.dataset, self.mode, self.window
         )
     }
 }

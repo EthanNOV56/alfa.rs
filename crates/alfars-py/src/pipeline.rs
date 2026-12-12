@@ -436,7 +436,10 @@ impl PyLinearSpec {
         min_feature_weight=None,
         max_feature_weight=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+    )]
     fn new(
         model: &str,
         label: Option<&str>,
@@ -837,7 +840,10 @@ impl PyLgbmSpec {
         features=None,
         monotone_constraints=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+    )]
     fn new(
         label: Option<String>,
         mask: Option<String>,
@@ -1165,7 +1171,10 @@ impl PyOnlineExpertSpec {
         post_zscore=false,
         features=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+    )]
     fn new(
         method: &str,
         eta: f64,
@@ -1576,7 +1585,10 @@ impl PyPipeline {
         execution=None,
         name=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+    )]
     fn new(
         py: Python<'_>,
         factors: Option<&Bound<'_, PyAny>>,
@@ -3356,7 +3368,10 @@ pub(crate) fn run_pipeline_for_lab(
 ///
 /// Thin PyO3 bridge delegating shared-factor deduplication, batch execution, and
 /// `TrialLedger` `n_eff` / `dsr_cum` accounting to `PipelineRunner::run_pipelines_batch`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+)]
 pub(crate) fn run_pipelines_for_lab(
     py: Python<'_>,
     lab: &Bound<'_, PyAny>,
@@ -3664,7 +3679,10 @@ fn extract_callback_factors(
 }
 
 /// Shared sequential callback and/or universe-only physical future-truncation auditor (`AF-100`).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+)]
 fn audit_truncation_callback_or_universes_for_lab(
     py: Python<'_>,
     lab_bound: &Bound<'_, PyLab>,
@@ -4007,7 +4025,10 @@ fn audit_truncation_callback_or_universes_for_lab(
 ///
 /// Accepts a `Pipeline`, a callable `builder_fn(lab) -> Factor | Mapping[str, Factor]`, or
 /// `None` (when `universes=` is supplied) and verifies physical future-truncation invariance.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+)]
 pub(crate) fn audit_truncation_for_lab(
     py: Python<'_>,
     lab_bound: &Bound<'_, PyLab>,
@@ -4343,7 +4364,10 @@ impl PyLivePrediction {
 
 /// Evaluate an unlagged (`lag_sessions = 0`) bar-`as_of <= cutoff` live prediction
 /// for `T+1 Open` order generation (`AF-058`, `AF-092`..`AF-095`, `AF-104`, `AF-126`, `AF-128`, `AF-132`, `AF-133`).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+)]
 pub(crate) fn predict_live_for_lab(
     py: Python<'_>,
     lab: &Bound<'_, PyAny>,
@@ -4918,7 +4942,10 @@ fn extract_intraday_matching_sources<'py>(
 /// Thin PyO3 shell extracting Python arguments and delegating the full hoisted chronological
 /// replay, settlement, routing, intraday matching, and target-weight caching engine to pure-Rust
 /// `PipelineRunner::run_pseudo_prod`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+)]
 pub(crate) fn run_pseudo_prod_for_lab<'py>(
     py: Python<'py>,
     lab: &Bound<'py, PyAny>,
@@ -5121,7 +5148,10 @@ fn parity_report_to_py_dict(
 ///
 /// Thin PyO3 bridge delegating Matrix + bar-mode Pseudo-Prod alignment and parity
 /// diagnostics to pure-Rust `PipelineRunner::audit_parity_for_lab`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 pipeline constructor/runner bridge mirrors public Python Pipeline API keyword arguments"
+)]
 pub(crate) fn audit_parity_for_lab<'py>(
     py: Python<'py>,
     lab: &Bound<'py, PyAny>,

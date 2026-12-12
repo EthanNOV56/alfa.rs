@@ -482,14 +482,10 @@ def test_stub_member_and_signature_sync():
 
 
 def test_run_dispatch():
-    """I-02: dispatch table is locked. B4 = empty table (FactorPanel/Book land
-    with B5 wiring): every target is rejected with TypeError."""
+    """ADR-020 Stage 3: dead B4 stub AlfarsLab.run() has been removed."""
     lab = al.AlfarsLab.from_env()
-    for target in (None, "x", {}, [], 42):
-        with pytest.raises(TypeError):
-            lab.run(target)
-        with pytest.raises(TypeError):
-            lab.run(target, env=None)
+    assert not hasattr(lab, "run")
+    lab.close()
 
 
 def test_config_error_to_exception():

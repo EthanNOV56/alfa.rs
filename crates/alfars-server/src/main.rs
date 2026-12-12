@@ -2,7 +2,16 @@
 //! factor-board endpoints over the native Rust persistence and audit backends.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+    )
+)]
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -40,11 +49,49 @@ fn lock_lab(lab: &SharedLab) -> Result<MutexGuard<'_, AlfarsLab>, (StatusCode, S
 
 fn lab_err_status(e: LabError) -> (StatusCode, String) {
     match e {
-        LabError::GateBlocked { .. } | LabError::IdempotencyConflict { .. } => {
-            (StatusCode::BAD_REQUEST, format!("{e:?}"))
-        }
+        LabError::GateBlocked { .. }
+        | LabError::IdempotencyConflict { .. }
+        | LabError::Lookahead { .. }
+        | LabError::Universe { .. }
+        | LabError::UnsupportedFormat { .. } => (StatusCode::BAD_REQUEST, e.to_string()),
         LabError::TaskNotFound => (StatusCode::NOT_FOUND, "task not found".into()),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")),
+        LabError::ResourceLimit { .. } => (StatusCode::TOO_MANY_REQUESTS, e.to_string()),
+        other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+fn parse_gate_kind(raw: &str) -> Result<GateKind, (StatusCode, String)> {
+    match raw {
+        "SubmitGate" => Ok(GateKind::SubmitGate),
+        "PreFlight" => Ok(GateKind::PreFlight),
+        "ChannelSmoke" => Ok(GateKind::ChannelSmoke),
+        "ParamConsistency" => Ok(GateKind::ParamConsistency),
+        "CapacityMatch" => Ok(GateKind::CapacityMatch),
+        "PreMarketSummary" => Ok(GateKind::PreMarketSummary),
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("unknown GateKind '{other}'"),
+        )),
+    }
+}
+
+fn format_bind_addr(host: &str, port_raw: &str) -> Result<String, String> {
+    let trimmed_host = host.trim();
+    if trimmed_host.is_empty() {
+        return Err("ALFARS_HOST must not be empty".to_string());
+    }
+    let port: u16 = port_raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid ALFARS_PORT {port_raw:?}: {e}"))?;
+    let bare = trimmed_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed_host);
+    if bare.contains(':') {
+        Ok(format!("[{bare}]:{port}"))
+    } else {
+        Ok(format!("{bare}:{port}"))
     }
 }
 
@@ -206,7 +253,7 @@ async fn health() -> Json<HealthResp> {
     Json(HealthResp {
         status: "ok",
         module: "lab",
-        version: "0.5.0",
+        version: env!("CARGO_PKG_VERSION"),
     })
 }
 
@@ -287,15 +334,7 @@ async fn gate(
     State(lab): State<SharedLab>,
     Json(req): Json<GateReq>,
 ) -> Result<Json<GateResp>, (StatusCode, String)> {
-    let kind = match req.kind.as_str() {
-        "SubmitGate" => GateKind::SubmitGate,
-        "PreFlight" => GateKind::PreFlight,
-        "ChannelSmoke" => GateKind::ChannelSmoke,
-        "ParamConsistency" => GateKind::ParamConsistency,
-        "CapacityMatch" => GateKind::CapacityMatch,
-        "PreMarketSummary" => GateKind::PreMarketSummary,
-        _ => GateKind::SubmitGate,
-    };
+    let kind = parse_gate_kind(&req.kind)?;
     let report = lock_lab(&lab)?.gate(&GateRequest {
         kind,
         inputs: req.inputs,
@@ -483,7 +522,7 @@ async fn pull(
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state: SharedLab = Arc::new(Mutex::new(build_lab()));
     let app = Router::new()
         .route("/health", get(health))
@@ -500,9 +539,85 @@ async fn main() {
         .route("/api/approve", post(approve))
         .route("/api/pull", post(pull))
         .with_state(state);
+    let host = std::env::var("ALFARS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("ALFARS_PORT").unwrap_or_else(|_| "8000".to_string());
-    let addr = format!("0.0.0.0:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
-    println!("server listening on {addr}");
-    axum::serve(listener, app).await.expect("serve");
+    let addr = format_bind_addr(&host, &port)?;
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    tracing::info!(
+        addr = %addr,
+        version = env!("CARGO_PKG_VERSION"),
+        "alfars-server listening"
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_uses_cargo_pkg_version() {
+        let Json(resp) = health().await;
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.module, "lab");
+        assert_eq!(resp.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn parse_gate_kind_rejects_unknown_with_400() {
+        assert_eq!(parse_gate_kind("SubmitGate"), Ok(GateKind::SubmitGate));
+        assert_eq!(parse_gate_kind("PreFlight"), Ok(GateKind::PreFlight));
+        assert_eq!(
+            parse_gate_kind("PreMarketSummary"),
+            Ok(GateKind::PreMarketSummary)
+        );
+        let err = parse_gate_kind("NotAGate").expect_err("unknown GateKind must return 400");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("NotAGate"));
+    }
+
+    #[test]
+    fn lab_err_status_maps_client_and_rate_limit_codes() {
+        assert_eq!(
+            lab_err_status(LabError::Lookahead {
+                detail: "cutoff".into()
+            })
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            lab_err_status(LabError::Universe {
+                detail: "missing".into()
+            })
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            lab_err_status(LabError::TaskNotFound).0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            lab_err_status(LabError::ResourceLimit {
+                detail: "budget".into()
+            })
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[test]
+    fn format_bind_addr_handles_ipv4_ipv6_and_invalid_ports() {
+        assert_eq!(
+            format_bind_addr("127.0.0.1", "8000").expect("ipv4"),
+            "127.0.0.1:8000"
+        );
+        assert_eq!(format_bind_addr("::1", "8080").expect("ipv6"), "[::1]:8080");
+        assert_eq!(
+            format_bind_addr("[::1]", "8080").expect("bracketed ipv6"),
+            "[::1]:8080"
+        );
+        assert!(format_bind_addr("127.0.0.1", "not-a-port").is_err());
+        assert!(format_bind_addr("  ", "8000").is_err());
+    }
 }

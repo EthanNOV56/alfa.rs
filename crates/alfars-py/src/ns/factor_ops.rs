@@ -16,7 +16,10 @@ use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
 
 /// Shared internal helper: evaluate a single Expr DSL expression into a lagged `PyFactor`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 factor evaluation bridge forwards public Python FactorNS keyword arguments"
+)]
 pub(crate) fn eval_factor_inner(
     lab_ref: &PyLab,
     expression: String,
@@ -95,7 +98,10 @@ fn map_factor_matrix_err(err: LabError) -> PyErr {
 /// Shared internal helper: evaluate many Expr DSL expressions in field-subset chunks,
 /// delegating budget-aware chunk planning & fault-isolation retry to
 /// `AlfarsLab::eval_factors_chunked`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 factor evaluation bridge forwards public Python FactorNS keyword arguments"
+)]
 pub(crate) fn eval_factors_inner(
     py: Python<'_>,
     inner_arc: Arc<Mutex<alfars_lab::AlfarsLab>>,
@@ -263,7 +269,10 @@ pub(crate) fn eval_factors_inner(
     Ok(out.into_any().unbind())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 factor evaluation bridge forwards public Python FactorNS keyword arguments"
+)]
 pub(crate) fn factor_from_matrix_raw(
     lab_ref: &PyLab,
     date_strs: Vec<String>,

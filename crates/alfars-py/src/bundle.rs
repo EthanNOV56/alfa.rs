@@ -13,6 +13,7 @@ use super::backtest_records::{PyBacktestRunRecord, PyBacktestRunRecordInner};
 use super::opt::PyOptRun;
 use super::strat::PyStrat;
 
+/// Immutable research release package binding metadata and serialized artifacts for staging/production exchange.
 #[pyclass(name = "ResearchPackage", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchPackage {
@@ -36,8 +37,15 @@ impl PyResearchPackage {
     fn to_json(&self) -> String {
         serde_json::to_string(&self.inner).unwrap_or_else(|_| "{}".into())
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "ResearchPackage(package_id={:?}, version={:?}, author={:?})",
+            self.inner.package_id, self.inner.version, self.inner.author
+        )
+    }
 }
 
+/// Root artifact reference (`strat_run`, `opt_run`, or `account_backtest`) anchoring a research bundle export/import.
 #[pyclass(name = "ResearchBundleRoot", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchBundleRoot {
@@ -89,8 +97,17 @@ impl PyResearchBundleRoot {
             ResearchBundleRoot::AccountBacktest { id } => id.as_str().to_string(),
         }
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResearchBundleRoot(kind={:?}, id={:?})",
+            self.kind(),
+            self.id()
+        )
+    }
 }
 
+/// Verified manifest describing a portable research bundle's platform profile, roots, graph size, and payload bytes.
 #[pyclass(name = "ResearchBundleManifest", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchBundleManifest {
@@ -197,8 +214,20 @@ impl PyResearchBundleManifest {
     fn payload_bytes(&self) -> u64 {
         self.inner.payload_bytes
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResearchBundleManifest(bundle_id={:?}, roots={}, owners={}, blobs={}, payload_bytes={})",
+            self.inner.bundle_id,
+            self.inner.roots.len(),
+            self.inner.owners.len(),
+            self.inner.blob_count,
+            self.inner.payload_bytes
+        )
+    }
 }
 
+/// Receipt returned after verifying and importing a research bundle into a local research store.
 #[pyclass(name = "ResearchBundleImportReceipt", from_py_object)]
 #[derive(Clone)]
 pub struct PyResearchBundleImportReceipt {
@@ -245,5 +274,15 @@ impl PyResearchBundleImportReceipt {
     #[getter]
     fn payload_bytes(&self) -> u64 {
         self.inner.payload_bytes
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ResearchBundleImportReceipt(bundle_id={:?}, inserted_owners={}, reused_owners={}, verified_blobs={})",
+            self.inner.bundle_id,
+            self.inner.inserted_owners,
+            self.inner.reused_owners,
+            self.inner.verified_blobs
+        )
     }
 }

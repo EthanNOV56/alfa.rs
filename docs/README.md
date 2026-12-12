@@ -2,7 +2,7 @@
 
 Documentation is split strictly by audience into two top-level entry points: **User Guide** (`user-guide/`) for quantitative researchers and end users, and **Developer Documentation** (`developer/`) for contributors and maintainers.
 
-> **Status note**: These documents reflect the **21-crate** pure virtual workspace architecture (`ADR-005`–`ADR-016` — **100% of L0, L1 & 7/7 L2 Route B complete**): strict 3-crate L0 (`ADR-007`), bidirectionally independent L1 data & control planes (`ADR-008`, `ADR-009`), and all 7 pure-compute L2 planes (`alfars-expr` through `alfars-diag`, `ADR-010`–`ADR-016`, with `alfars-risk` 100% legacy-free and zero `statrs` workspace-wide).
+> **Status note**: These documents reflect the **21-crate** pure virtual workspace architecture (`ADR-005`–`ADR-020` — **100% of L0, L1, 7/7 L2 Route B & 4/5 L3 planes complete**, with **15/21** crates locked in `[strict_lint_ratchet]`): strict 3-crate L0 (`ADR-007`), bidirectionally independent L1 data & control planes (`ADR-008`, `ADR-009`), all 7 pure-compute L2 planes (`alfars-expr` through `alfars-diag`, `ADR-010`–`ADR-016`), and L3 `alfars-audit` (`ADR-017`), `alfars-warehouse` (`ADR-018`), `alfars-mine` (`ADR-019`), and `alfars-lab` (`ADR-020`).
 
 ## User Guide (`docs/user-guide/`)
 
@@ -22,10 +22,10 @@ See [docs/developer/README.md](developer/README.md) for the full developer index
 | Document | Scope |
 |---|---|
 | [Workspace Architecture](developer/architecture/overview.md) | 21-crate L0→L4 acyclic workspace DAG, dependency isolation, Python/Rust boundary, known trade-offs |
-| [Module Architectures](developer/architecture/modules/README.md) | Per-module architecture boundaries & Rust 2024 topology organized by layer (`ADR-007`–`ADR-016`) |
+| [Module Architectures](developer/architecture/modules/README.md) | Per-module architecture boundaries & Rust 2024 topology organized by layer (`ADR-007`–`ADR-020`) |
 | [Module Specifications](developer/specifications/README.md) | Public interface contracts, invariants, truth tables, and wire/serialization specifications |
 | [Algorithms & Data Structures](developer/algorithms/README.md) | Computer-science algorithms, index layouts, complexity bounds, and parsing/framing state machines |
-| [Decision Records](developer/decisions/README.md) | Append-only timeline of irreversible architecture, specification, and algorithm trade-offs (`ADR-001`–`ADR-016`) |
+| [Decision Records](developer/decisions/README.md) | Append-only timeline of irreversible architecture, specification, and algorithm trade-offs (`ADR-001`–`ADR-020`) |
 | [Verification & Oracles](developer/architecture/verification-and-oracles.md) | Independent Python mathematical oracles (`py-alfars/tests/oracles/`), external-library cross-checks, policy guard (`tools/check_policy.py`) |
 | [Engineering Workflow & Roadmap](developer/architecture/engineering-workflow.md) | Human-in-the-loop (carbon-silicon) development discipline and Phase 2 subsystem ownership & refactoring roadmap |
 | [Financial & Matching References](developer/reference/finmath-models.md) | Scalar financial math formulations ([`finmath-models.md`](developer/reference/finmath-models.md)) and LOB matching assumptions ([`lob-experiment.md`](developer/reference/lob-experiment.md)) |

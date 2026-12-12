@@ -153,7 +153,10 @@ fn pick<T>(val: OptArg<T>, default: T) -> T {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 backtest bridge forwards public Python AlfarsLab.backtest keyword arguments"
+)]
 fn run_closed_loop_opt_dict(
     py: Python<'_>,
     lab_ref: &PyLab,
@@ -310,7 +313,10 @@ fn run_closed_loop_opt_dict(
     Ok(dict.clone().into_any().unbind())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 backtest bridge forwards public Python AlfarsLab.backtest keyword arguments"
+)]
 fn run_signal_backtest_dict(
     py: Python<'_>,
     lab_ref: &PyLab,
@@ -463,7 +469,10 @@ fn run_signal_backtest_dict(
     explicit_report_to_py_dict(py, &report)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 backtest bridge forwards public Python AlfarsLab.backtest keyword arguments"
+)]
 fn run_explicit_weights_dict(
     py: Python<'_>,
     lab_ref: &PyLab,
@@ -699,7 +708,10 @@ fn run_explicit_weights_dict(
 }
 
 /// Polymorphic `lab.backtest(...)` implementation returning a native `BacktestResult`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 backtest bridge forwards public Python AlfarsLab.backtest keyword arguments"
+)]
 pub(crate) fn backtest_impl<'py>(
     py: Python<'py>,
     lab_ref: &PyLab,
@@ -1179,7 +1191,10 @@ pub(crate) fn backtest_impl<'py>(
 }
 
 /// Frictionless equal-weight benchmark (`lab.benchmark`).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 backtest bridge forwards public Python AlfarsLab.backtest keyword arguments"
+)]
 pub(crate) fn benchmark_impl<'py>(
     py: Python<'py>,
     lab_ref: &PyLab,

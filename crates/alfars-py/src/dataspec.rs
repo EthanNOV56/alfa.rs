@@ -332,6 +332,7 @@ fn opt_store(obj: Option<&Bound<'_, PyAny>>) -> Option<Arc<Py<PyAny>>> {
 // 1. UniverseSpec
 // ---------------------------------------------------------------------------
 
+/// Named declarative PIT universe specification with optional base, exclusions, and liquidity filter.
 #[pyclass(name = "UniverseSpec", from_py_object, frozen)]
 #[derive(Debug, Clone)]
 pub struct PyUniverseSpec {
@@ -630,6 +631,7 @@ impl PySessionClock {
 // 2. TableSource
 // ---------------------------------------------------------------------------
 
+/// Declarative primary or sidecar tabular market data source (`Parquet`, DataFrame, or Hive tree).
 #[pyclass(name = "TableSource", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyTableSource {
@@ -650,7 +652,10 @@ impl PyTableSource {
         timestamp_col=None,
         session_clock=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         path: &Bound<'_, PyAny>,
@@ -722,7 +727,10 @@ impl PyTableSource {
         timestamp_col=None,
         session_clock=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn from_clickhouse(
         cls: &Bound<'_, PyType>,
         table: &str,
@@ -910,6 +918,7 @@ impl PyTableSource {
 // 3. TableJoin
 // ---------------------------------------------------------------------------
 
+/// Exact-key tabular left join aligning sidecar columns onto the primary market panel.
 #[pyclass(name = "TableJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyTableJoin {
@@ -1002,6 +1011,7 @@ impl PyTableJoin {
 // 4. StaticJoin
 // ---------------------------------------------------------------------------
 
+/// Static instrument-level metadata left join (e.g., sector, listing date, or contract spec).
 #[pyclass(name = "StaticJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyStaticJoin {
@@ -1083,6 +1093,7 @@ impl PyStaticJoin {
 // 5. AsofJoin
 // ---------------------------------------------------------------------------
 
+/// Point-in-time backward as-of join aligning timestamped or disclosure-dated records without look-ahead.
 #[pyclass(name = "AsofJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyAsofJoin {
@@ -1111,7 +1122,10 @@ impl PyAsofJoin {
         date_offset_days=0,
         vintage_date=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -1265,6 +1279,7 @@ impl PyAsofJoin {
 // 6. EventTriggerJoin
 // ---------------------------------------------------------------------------
 
+/// Point-in-time event trigger indicator join marking trading sessions within a causal post-event window.
 #[pyclass(name = "EventTriggerJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyEventTriggerJoin {
@@ -1286,7 +1301,10 @@ impl PyEventTriggerJoin {
         left_on=None,
         right_on=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -1384,6 +1402,7 @@ impl PyEventTriggerJoin {
 // 7. EventCountJoin
 // ---------------------------------------------------------------------------
 
+/// Point-in-time rolling event-count join tallying disclosed events within a backward lookback window.
 #[pyclass(name = "EventCountJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyEventCountJoin {
@@ -1405,7 +1424,10 @@ impl PyEventCountJoin {
         left_on=None,
         right_on=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -1503,6 +1525,7 @@ impl PyEventCountJoin {
 // 7b. EventAggJoin (AF-053)
 // ---------------------------------------------------------------------------
 
+/// Point-in-time rolling event aggregation join (`sum`, `mean`, `min`, `max`, `last`) over causal lookback windows.
 #[pyclass(name = "EventAggJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyEventAggJoin {
@@ -1528,7 +1551,10 @@ impl PyEventAggJoin {
         target_date=None,
         target_window_days=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -1756,6 +1782,7 @@ impl PyEventAggJoin {
 // 8. IntervalJoin
 // ---------------------------------------------------------------------------
 
+/// Point-in-time validity-interval join matching `[effective_start, effective_end]` spans causally.
 #[pyclass(name = "IntervalJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyIntervalJoin {
@@ -1782,7 +1809,10 @@ impl PyIntervalJoin {
         right_on=None,
         ann_date=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -1913,6 +1943,7 @@ impl PyIntervalJoin {
 // 9. DateAsofJoin
 // ---------------------------------------------------------------------------
 
+/// Point-in-time calendar-date as-of join broadcasting macro or cross-market series onto trading dates.
 #[pyclass(name = "DateAsofJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyDateAsofJoin {
@@ -1937,7 +1968,10 @@ impl PyDateAsofJoin {
         date_offset_days=0,
         vintage_date=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -2121,6 +2155,7 @@ fn extract_quarter_lags(obj: Option<&Bound<'_, PyAny>>) -> PyResult<BTreeMap<Str
     Ok(out)
 }
 
+/// Point-in-time financial-statement as-of join enforcing disclosure-date visibility and period deduplication.
 #[pyclass(name = "FundamentalAsofJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyFundamentalAsofJoin {
@@ -2152,7 +2187,10 @@ impl PyFundamentalAsofJoin {
         filter=None,
         freshness_days=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -2333,6 +2371,7 @@ impl PyFundamentalAsofJoin {
 // 9c. EventStateJoin (AF-076)
 // ---------------------------------------------------------------------------
 
+/// Point-in-time stateful event join tracking active state transitions (e.g., ST, pledge, or halt flags).
 #[pyclass(name = "EventStateJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyEventStateJoin {
@@ -2361,7 +2400,10 @@ impl PyEventStateJoin {
         filter=None,
         map_non_trading_to=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -2561,6 +2603,7 @@ fn extract_ordered_str_pairs(
     Ok(out)
 }
 
+/// Intraday bar/tick rollup join aggregating sub-daily market data onto daily trading sessions.
 #[pyclass(name = "IntradayRollupJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyIntradayRollupJoin {
@@ -2583,7 +2626,10 @@ impl PyIntradayRollupJoin {
         filter=None,
         session_clock=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -2723,7 +2769,10 @@ impl PyFuturesRollJoin {
         compute_roll_adjusted_ret=true,
         filter=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -2886,6 +2935,7 @@ impl PyFuturesRollJoin {
 // 9f. OptionSurfaceJoin (AF-087)
 // ---------------------------------------------------------------------------
 
+/// Option implied-volatility surface rollup join projecting term/moneyness slices onto daily underlyings.
 #[pyclass(name = "OptionSurfaceJoin", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyOptionSurfaceJoin {
@@ -2917,7 +2967,10 @@ impl PyOptionSurfaceJoin {
         div_yield_field=None,
         filter=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -3117,6 +3170,7 @@ impl PyOptionSurfaceJoin {
 // 10. ForeignAsset
 // ---------------------------------------------------------------------------
 
+/// Secondary asset-class reference (`DataSpec` + field bindings) joined into a multi-asset panel.
 #[pyclass(name = "ForeignAsset", from_py_object, frozen)]
 #[derive(Clone)]
 pub struct PyForeignAsset {
@@ -3135,7 +3189,10 @@ impl PyForeignAsset {
         project_universes=None,
         lookback_days=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         data: &Bound<'_, PyAny>,
         foreign_key: &str,
@@ -3334,7 +3391,10 @@ impl PyDataSpec {
         post_derived=None,
         sanitize_adj_factor="ffill_or_one",
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python DataSpec join specification signature"
+    )]
     fn new(
         py: Python<'_>,
         primary: &Bound<'_, PyAny>,

@@ -24,7 +24,10 @@ pub struct PyBundleNS {
 #[pymethods]
 impl PyBundleNS {
     #[pyo3(signature = (roots, destination, *, max_roots, max_entries, max_edges, max_code_hashes, max_depth, max_name_bytes, max_manifest_bytes, max_blob_bytes, max_archive_bytes, max_payload_bytes, max_task_allocation_bytes))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python BundleNS export/import limits signature"
+    )]
     fn export(
         &self,
         py: Python<'_>,
@@ -67,7 +70,10 @@ impl PyBundleNS {
     }
 
     #[pyo3(signature = (source, *, max_roots, max_entries, max_edges, max_code_hashes, max_depth, max_name_bytes, max_manifest_bytes, max_blob_bytes, max_archive_bytes, max_payload_bytes, max_task_allocation_bytes))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python BundleNS export/import limits signature"
+    )]
     fn import_file(
         &self,
         py: Python<'_>,
@@ -164,5 +170,9 @@ impl PyBundleNS {
             .into_any(),
         };
         Ok(value.unbind())
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "BundleNS()"
     }
 }

@@ -25,6 +25,7 @@ use super::conversions::*;
 // Factor-warehouse strategy declaration: stable release ids -> Strat.
 // ---------------------------------------------------------------------------
 
+/// Factor-warehouse strategy synthesis configuration mapping stable factor release IDs into a `Strat` run.
 #[pyclass(name = "SynthesizeConfig", from_py_object)]
 #[derive(Clone)]
 pub struct PySynthesizeConfig {
@@ -82,7 +83,10 @@ impl PySynthesizeConfig {
     #[new]
     // This is the exact public Python configuration surface: collapsing these
     // fields into an opaque bag would weaken PyO3's type and keyword checks.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 constructor mirrors public Python SynthesizeConfig keyword signature"
+    )]
     #[pyo3(signature = (
         release_ids,
         method,
@@ -300,8 +304,19 @@ impl PySynthesizeConfig {
     fn inference_window(&self) -> (String, String) {
         format_factor_research_range(self.inner.inference_window)
     }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SynthesizeConfig(method={:?}, releases={}, fit_window={:?}, inference_window={:?})",
+            self.method(),
+            self.inner.release_ids.len(),
+            self.fit_window(),
+            self.inference_window()
+        )
+    }
 }
 
+/// Prepared factor-warehouse input bundle produced prior to strategy synthesis (`CR-082`).
 #[pyclass(name = "StratPreparation", from_py_object)]
 #[derive(Clone)]
 pub struct PyStratPreparation {
@@ -326,6 +341,14 @@ impl PyStratPreparation {
                 })
             })
             .transpose()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "StratPreparation(preparation_id={:?}, has_reference_batch={})",
+            self.inner.preparation_id,
+            self.inner.reference_batch.is_some()
+        )
     }
 }
 
@@ -411,18 +434,21 @@ impl PyStratBenchmarkComparison {
     }
 }
 
+/// Synthesized alpha strategy record with causal signal panel, model versions, and benchmark comparison link.
 #[pyclass(name = "Strat", from_py_object)]
 #[derive(Clone)]
 pub struct PyStrat {
     pub(super) inner: StratRecord,
 }
 
+/// Lightweight in-memory multi-factor blend preview signal (`lab.strat.preview`).
 #[pyclass(name = "StratPreview", frozen)]
 pub struct PyStratPreview {
     pub(super) inner: alfars_lab::StratPreview,
     pub(super) symbols: Option<Vec<String>>,
 }
 
+/// Factor-library subset selection summary returned by `lab.strat.select_library`.
 #[pyclass(name = "StratLibrarySelection", frozen)]
 pub struct PyStratLibrarySelection {
     pub(super) inner: StratLibrarySelection,
@@ -434,8 +460,18 @@ impl PyStratLibrarySelection {
     fn summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         serde_to_py_dict(py, self.inner.summary())
     }
+    fn __repr__(&self) -> String {
+        let s = self.inner.summary();
+        format!(
+            "StratLibrarySelection(plan_id={:?}, selected={}, excluded={})",
+            s.plan_id,
+            s.selected.len(),
+            s.excluded.len(),
+        )
+    }
 }
 
+/// Factor-catalog subset selection summary returned by `lab.strat.select_catalog`.
 #[pyclass(name = "StratCatalogSelection", frozen)]
 pub struct PyStratCatalogSelection {
     pub(super) inner: StratCatalogSelection,
@@ -447,8 +483,18 @@ impl PyStratCatalogSelection {
     fn summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         serde_to_py_dict(py, self.inner.summary())
     }
+    fn __repr__(&self) -> String {
+        let s = self.inner.summary();
+        format!(
+            "StratCatalogSelection(plan_id={:?}, selected={}, excluded={})",
+            s.plan_id,
+            s.selected.len(),
+            s.excluded.len(),
+        )
+    }
 }
 
+/// Strategy research backtest outcome containing daily PnL, cost, turnover, NAV, and benchmark excess curves.
 #[pyclass(name = "StratResearchBacktest", frozen)]
 pub struct PyStratResearchBacktest {
     pub(super) inner: StratResearchBacktest,
@@ -505,8 +551,16 @@ impl PyStratResearchBacktest {
     fn excess(&self) -> Vec<f64> {
         self.inner.excess().to_vec()
     }
+    fn __repr__(&self) -> String {
+        format!(
+            "StratResearchBacktest(dates={}, final_nav={:.4})",
+            self.inner.dates().len(),
+            self.inner.nav().last().copied().unwrap_or(1.0),
+        )
+    }
 }
 
+/// Pair of baseline factor-synthesis benchmarks (`equal_weight` and `ic_weighted`).
 #[pyclass(name = "StratFactorBenchmarks", frozen)]
 pub struct PyStratFactorBenchmarks {
     pub(super) inner: StratFactorBenchmarks,
@@ -526,8 +580,12 @@ impl PyStratFactorBenchmarks {
             inner: self.inner.ic_weighted_handle(),
         }
     }
+    fn __repr__(&self) -> &'static str {
+        "StratFactorBenchmarks(benchmarks=['equal_weight', 'ic_weighted'])"
+    }
 }
 
+/// Single baseline factor-synthesis benchmark panel carrying fitted/inference signals and evaluation summary.
 #[pyclass(name = "StratFactorBenchmark", frozen)]
 pub struct PyStratFactorBenchmark {
     pub(super) inner: Arc<StratFactorBenchmark>,
@@ -643,8 +701,18 @@ impl PyStratFactorBenchmark {
     fn estimated_allocation_bytes(&self) -> usize {
         self.inner.estimated_allocation_bytes()
     }
+    fn __repr__(&self) -> String {
+        let sig = &self.inner.baseline().signal;
+        format!(
+            "StratFactorBenchmark(dates={}, assets={}, fitted_dates={})",
+            sig.rows.len(),
+            sig.instruments.len(),
+            self.inner.fitted_dates().len(),
+        )
+    }
 }
 
+/// Walk-forward LightGBM alpha research output carrying out-of-sample predictions, windows, and feature importances.
 #[pyclass(name = "StratLgbmResearch", frozen)]
 pub struct PyStratLgbmResearch {
     pub(super) inner: alfars_lab::StratLgbmResearch,
@@ -940,15 +1008,17 @@ impl PyStratLgbmResearch {
         let out = pyo3::types::PyList::empty(py);
         for w in self.inner.windows() {
             let d = PyDict::new(py);
-            let fmt = |days: u64| {
-                alfars_lab::execution::t2_weights::format_ymd(alfars_core::time::Date::from_days(
-                    days as u32,
+            let fmt = |days: u64| -> PyResult<String> {
+                let d = u32::try_from(days)
+                    .map_err(|_| PyValueError::new_err("window day index out of u32 range"))?;
+                Ok(alfars_lab::execution::t2_weights::format_ymd(
+                    alfars_core::time::Date::from_days(d),
                 ))
             };
-            d.set_item("training_start", fmt(w.training_start))?;
-            d.set_item("training_end", fmt(w.training_end))?;
-            d.set_item("inference_start", fmt(w.inference_start))?;
-            d.set_item("inference_end", fmt(w.inference_end))?;
+            d.set_item("training_start", fmt(w.training_start)?)?;
+            d.set_item("training_end", fmt(w.training_end)?)?;
+            d.set_item("inference_start", fmt(w.inference_start)?)?;
+            d.set_item("inference_end", fmt(w.inference_end)?)?;
             d.set_item("training_samples", w.training_samples)?;
             d.set_item("model_text", &w.model_text)?;
             let fi_map = PyDict::new(py);
@@ -1022,8 +1092,19 @@ impl PyStratLgbmResearch {
         let factor = self.to_factor(None, include_fitted)?;
         factor.to_pandas(py, symbols, "lagged")
     }
+    fn __repr__(&self) -> String {
+        let sig = &self.inner.baseline().signal;
+        format!(
+            "StratLgbmResearch(dates={}, assets={}, windows={}, features={})",
+            sig.rows.len(),
+            sig.instruments.len(),
+            self.inner.windows().len(),
+            self.inner.feature_names().len(),
+        )
+    }
 }
 
+/// Walk-forward linear alpha research output (`OLS`/`Ridge`/`Lasso`/`ElasticNet`) carrying predictions and window weights.
 #[pyclass(name = "StratLinearResearch", frozen)]
 pub struct PyStratLinearResearch {
     pub(super) inner: alfars_lab::StratLinearResearch,
@@ -1220,15 +1301,17 @@ impl PyStratLinearResearch {
         let out = pyo3::types::PyList::empty(py);
         for w in self.inner.windows() {
             let d = PyDict::new(py);
-            let fmt = |days: u64| {
-                alfars_lab::execution::t2_weights::format_ymd(alfars_core::time::Date::from_days(
-                    days as u32,
+            let fmt = |days: u64| -> PyResult<String> {
+                let d = u32::try_from(days)
+                    .map_err(|_| PyValueError::new_err("window day index out of u32 range"))?;
+                Ok(alfars_lab::execution::t2_weights::format_ymd(
+                    alfars_core::time::Date::from_days(d),
                 ))
             };
-            d.set_item("training_start", fmt(w.training_start))?;
-            d.set_item("training_end", fmt(w.training_end))?;
-            d.set_item("inference_start", fmt(w.inference_start))?;
-            d.set_item("inference_end", fmt(w.inference_end))?;
+            d.set_item("training_start", fmt(w.training_start)?)?;
+            d.set_item("training_end", fmt(w.training_end)?)?;
+            d.set_item("inference_start", fmt(w.inference_start)?)?;
+            d.set_item("inference_end", fmt(w.inference_end)?)?;
             d.set_item("training_samples", w.training_samples)?;
             d.set_item("alpha", w.alpha)?;
             d.set_item("intercept", w.intercept)?;
@@ -1276,6 +1359,15 @@ impl PyStratLinearResearch {
     ) -> PyResult<Py<PyAny>> {
         let factor = self.to_factor(None, include_fitted)?;
         factor.to_pandas(py, symbols, "lagged")
+    }
+    fn __repr__(&self) -> String {
+        let sig = &self.inner.baseline().signal;
+        format!(
+            "StratLinearResearch(dates={}, assets={}, windows={})",
+            sig.rows.len(),
+            sig.instruments.len(),
+            self.inner.windows().len(),
+        )
     }
 }
 
@@ -1411,6 +1503,17 @@ impl PyStratPreview {
         let factor = self.to_factor(None)?;
         factor.to_pandas(py, symbols, align)
     }
+
+    fn __repr__(&self) -> String {
+        let sig = &self.inner.signal;
+        format!(
+            "StratPreview(method={:?}, dates={}, assets={}, lag_sessions={})",
+            self.inner.method,
+            sig.rows.len(),
+            sig.instruments.len(),
+            self.inner.lag_sessions,
+        )
+    }
 }
 
 #[pymethods]
@@ -1513,5 +1616,16 @@ impl PyStrat {
     #[getter]
     fn benchmark_comparison_fingerprint(&self) -> String {
         self.inner.benchmark_comparison_fingerprint.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        let fp = &self.inner.deterministic_fingerprint;
+        let fp_short = &fp[..fp.len().min(12)];
+        format!(
+            "Strat(method={:?}, dates={}, assets={}, fingerprint={fp_short:?})",
+            self.method(),
+            self.inner.signal.rows.len(),
+            self.inner.signal.instruments.len(),
+        )
     }
 }

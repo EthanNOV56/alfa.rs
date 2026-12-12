@@ -67,7 +67,10 @@ fn canonical_expr_hash_for_signal(name: &str, sig: &Bound<'_, PyAny>) -> String 
 }
 
 /// Native Rust quantile (`Q1..Q{groups}`) backtest returning `QuantileReport`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 quantile backtest bridge mirrors public Python AlfarsLab.backtest_quantiles* keyword arguments"
+)]
 pub(crate) fn backtest_quantiles_impl<'py>(
     py: Python<'py>,
     lab_ref: &PyLab,
@@ -217,7 +220,10 @@ pub(crate) fn backtest_quantiles_impl<'py>(
 }
 
 /// Parallel batch quantile evaluation returning `QuantileReportCollection`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 quantile backtest bridge mirrors public Python AlfarsLab.backtest_quantiles* keyword arguments"
+)]
 pub(crate) fn backtest_quantiles_many_impl<'py>(
     py: Python<'py>,
     lab_ref: &PyLab,

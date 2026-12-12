@@ -92,7 +92,10 @@ impl PyUniverseNS {
     }
 
     #[pyo3(signature = (name_or_field, mask_expr=None, *, set_default=false))]
-    #[allow(clippy::wrong_self_convention)]
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "PyO3 namespace method `from_field` takes `&self` (UniverseNS handle)"
+    )]
     fn from_field(
         &self,
         py: Python<'_>,
@@ -315,5 +318,9 @@ impl PyUniverseNS {
         let lab_ref = self.lab.borrow(py);
         let lab = checked_lab(&lab_ref.inner)?;
         Ok(lab.universe())
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "UniverseNS()"
     }
 }

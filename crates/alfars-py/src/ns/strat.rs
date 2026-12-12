@@ -380,7 +380,10 @@ impl PyStratNS {
         missing_policy="renormalize",
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn preview(
         &self,
         py: Python<'_>,
@@ -521,7 +524,10 @@ impl PyStratNS {
         max_task_allocation_bytes=None,
         share_exchange_catalog=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn plan_catalog(
         &self,
         py: Python<'_>,
@@ -574,7 +580,10 @@ impl PyStratNS {
         n_estimators=64,
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn research_lgbm_catalog(
         &self,
         py: Python<'_>,
@@ -641,7 +650,10 @@ impl PyStratNS {
         cadence_days=25,
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn research_factor_benchmarks(
         &self,
         py: Python<'_>,
@@ -701,7 +713,10 @@ impl PyStratNS {
         n_estimators=64,
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn research_lgbm_library(
         &self,
         py: Python<'_>,
@@ -781,7 +796,10 @@ impl PyStratNS {
         max_threads=None,
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn research_lgbm(
         &self,
         py: Python<'_>,
@@ -934,7 +952,10 @@ impl PyStratNS {
         max_threads=None,
         max_task_allocation_bytes=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn research_linear(
         &self,
         py: Python<'_>,
@@ -1093,7 +1114,10 @@ impl PyStratNS {
         max_bytes=None,
         max_threads=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors public Python StratNS API signature"
+    )]
     fn research_online(
         &self,
         py: Python<'_>,
@@ -1202,5 +1226,9 @@ impl PyStratNS {
         Ok(PyStratBenchmarkComparison {
             inner: lab.get_strat_comparison(&fingerprint).map_err(lab_err)?,
         })
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "StratNS()"
     }
 }

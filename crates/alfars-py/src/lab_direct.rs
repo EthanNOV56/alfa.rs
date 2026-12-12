@@ -301,7 +301,10 @@ fn detect_physical_date_col(
 // Direct Factory Implementations called by PyLab
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 direct-boot bridge mirrors public Python AlfarsLab.from_{parquet,dataframe,data_spec} keyword arguments"
+)]
 pub(super) fn from_parquet_direct_impl(
     py: Python<'_>,
     path: &Bound<'_, PyAny>,
@@ -412,7 +415,10 @@ pub(super) fn from_parquet_direct_impl(
     Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 direct-boot bridge mirrors public Python AlfarsLab.from_{parquet,dataframe,data_spec} keyword arguments"
+)]
 pub(super) fn from_dataframe_direct_impl(
     py: Python<'_>,
     df: &Bound<'_, PyAny>,
@@ -542,7 +548,10 @@ pub(super) fn from_dataframe_direct_impl(
     Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyO3 direct-boot bridge mirrors public Python AlfarsLab.from_{parquet,dataframe,data_spec} keyword arguments"
+)]
 pub(super) fn from_data_spec_direct_impl(
     py: Python<'_>,
     spec: &Bound<'_, PyAny>,

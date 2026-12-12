@@ -1,7 +1,7 @@
 # `alfars-lab` Architecture
 
-> Layer: **L3 Business / Session & Workflow Orchestrator (`alfars-lab`, Depth-2 L3 Crate · Fourth Decomposed L3 Crate)** · Governing ADR: [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md) (**Accepted — Phase 0A Architecture Ratified**)
-> Scope: **Target architecture & boundaries (ADR-020 Phase 0A)** contrasted against the verified pre-ADR-020 baseline (`a268b93`). Caller-first behavioral specifications and algorithm design notes are authored in Phase 0B prior to Stage 1a implementation.
+> Layer: **L3 Business / Session & Workflow Orchestrator (`alfars-lab`, Depth-2 L3 Crate · Fourth Decomposed L3 Crate)** · Governing ADR: [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md) (**Implemented — Stages 1a–3 Complete · 15th / 21 7/7 `[strict_lint_ratchet]` Crate**)
+> Scope: **Implemented living architecture & boundaries (ADR-020 Stages 1a–3)** contrasted against the verified pre-ADR-020 baseline (`a268b93`). Caller-first behavioral specifications live in [`specifications/l3/alfars-lab/`](../../../specifications/l3/alfars-lab/core-session-pipeline-and-governance.md) and algorithm/oracle design notes in [`algorithms/l3/alfars-lab/`](../../../algorithms/l3/alfars-lab/factor-board-ledger-ml-bundle-and-oracle.md).
 
 ## Purpose & Responsibility Boundaries
 
@@ -26,18 +26,18 @@
   - **Distributed coordinator/worker HTTP dispatch & cluster leases** → owned strictly by sibling L3 `alfars-distributed` (`tokio`/`reqwest` remain strictly outside `alfars-lab`).
   - **Python PyO3 DTO wrappers/projections, Axum HTTP routing & write-side vendor CLI ingest** → owned strictly by L4 `alfars-py`, `alfars-server`, and `alfars-cli` (`pyo3`/`numpy`/`axum` permanently forbidden in `alfars-lab`).
 
-## Pre-ADR-020 Baseline (`a268b93`) vs. Target Architecture (ADR-020)
+## Pre-ADR-020 Baseline (`a268b93`) vs. Implemented Architecture (ADR-020 Stages 1a–3)
 
-> **Status**: `ADR-020` is **Accepted (Phase 0A — Architecture Ratified)**. The left column records the verified baseline (`crates/alfars-lab` at commit `a268b93`); the right column specifies the target architecture across Stages `1a → 1b → 2 → 3`.
+> **Status**: `ADR-020` is **Implemented (Stages 1a–3 Complete)**. The left column records the verified pre-ADR-020 baseline (`crates/alfars-lab` at commit `a268b93`); the right column records the verified live implementation across Stages `1a → 1b → 2 → 3`.
 
-| Dimension | Pre-ADR-020 Baseline (Verified, `a268b93`) | Target Architecture (ADR-020 Stages 1a–3) |
+| Dimension | Pre-ADR-020 Baseline (Verified, `a268b93`) | Implemented Architecture (ADR-020 Stages 1a–3 Complete) |
 |---|---|---|
-| **Crate Footprint & Bloat** | `91` `src/` files (`131,369` LOC = `91,025` prod + `39,433` `#[cfg(test)]` + `438` `test-support` + `473` orphans) + `9` `tests/` (`5,434` LOC) = **`136,803` Rust LOC**; `10` monoliths `>3,000` LOC (`scheduler.rs` `15,459` down to `research_opt.rs` `3,271`); `~11,555+` LOC dead/orphan/test-only/broken-lake bloat. | **`29` acyclic core domain modules** across `6` strata + **`7` one-way quarantined `legacy/` subtrees** + thin `lib.rs` + `tests/public_api_contract.rs`; `~11,555+` LOC dead/orphan/broken bloat deleted; **`-1,634` LOC** upstream domino deletions; **`~850+` prod LOC** absorbed from `alfars-py` (`Replace-Don't-Append`). |
-| **Internal Module Graph** | **Giant 40/54-module SCC** driven by `3` knots (`error.rs:37`, `22`-file scattered `impl AlfarsLab`, `scheduler → strat_lgbm_research` for `Workers::resolve`); `16` prod `#[path]`; `2` `pub use *` globs. | **Strict acyclic core DAG (`0` cycles)** via `3` surgical cuts (`error`, `parallel`, `session` + `LegacySessionSlots` + `LegacyLab*Ext`); `0` `mod.rs`, `0` `#[path]`, `0` `pub use *`, `0` `core → legacy` edges, `0` inherent core impls in `legacy/` (`legacy_forbid_inherent_impls` locked). |
+| **Crate Footprint & Bloat** | `91` `src/` files (`131,369` LOC = `91,025` prod + `39,433` `#[cfg(test)]` + `438` `test-support` + `473` orphans) + `9` `tests/` (`5,434` LOC) = **`136,803` Rust LOC**; `10` monoliths `>3,000` LOC (`scheduler.rs` `15,459` down to `research_opt.rs` `3,271`); `~11,555+` LOC dead/orphan/test-only/broken-lake bloat. | **`11` top-level files / `69` acyclic core files** (`47,632` prod + `3,736` test = `51,368` LOC; max `1,619` prod LOC, `0` single-file dirs) + **`49` one-way quarantined `legacy/` files across `7` subtrees** (`73,082` LOC) + **`10` integration suites** (`6,818` LOC, `46/46` PASS); `-11,931` LOC pruned in Stage 1a-i; **`-1,751` LOC** upstream domino deletions; **`-1,485` prod LOC** absorbed from `alfars-py` (`-48` net workspace prod LOC). |
+| **Internal Module Graph** | **Giant 40/54-module SCC** driven by `3` knots (`error.rs:37`, `22`-file scattered `impl AlfarsLab`, `scheduler → strat_lgbm_research` for `Workers::resolve`); `16` prod `#[path]`; `2` `pub use *` globs. | **Strict acyclic core DAG (`0` cycles across all `69` core files)** via `3` surgical cuts (`error`, `parallel`, `session` + `LegacySessionSlots` + `TushareLegacyHooks` + `LegacyLab*Ext`); `0` `mod.rs`, `0` `#[path]`, `0` `pub use *`, `0` `core → legacy` edges, `0` inherent core impls in `legacy/` (**`210`** core nominal types locked in `legacy_forbid_inherent_impls`). |
 | **Cargo Dependency Profile** | **`33` prod deps / `5` dev deps** (`4` unused prod, `5` replaceable prod incl. `alfars-finmath`/`sha2`, `1` test-only `parquet`, `2` unconditional Linux-only `zip`/`crc32fast`; `3` unused dev); dead `alfars-cli → alfars-lab` dep. | **`23` prod deps (`21` cross-platform + `2` Linux-only `zip`/`crc32fast`) / `3` dev deps** (`-10` prod on Linux / `-12` non-Linux, `-2` dev); `anyhow`/`csv`/`ndarray`/`parking_lot`/`sha2`/`ahash`/`regex`/`uuid`/`alfars-finmath` dropped; `parquet` demoted to dev; dead `alfars-cli` dep removed. |
-| **Legacy Quarantine Hygiene** | Consumes **`19 / 23`** workspace `[architecture.legacy_quarantine]` allowlists (sole consumer of `6`); `4` legacy-typed caches inline on `AlfarsLab` + `~10` legacy seams in core modules. | **2 upstream domino deletions** (`alfars_persistence::legacy::lab_compat` [`-134` LOC] & `alfars_book::legacy::optimizer` [`-1,500` LOC] 100% deleted; workspace allowlists `23 → 21`); **`0 / 19` legacy allowlists in core**; `17` remaining allowlists strictly inside `alfars_lab::legacy::*` (`["alfars", "alfars-distributed", "alfars-py", "alfars-server"]`). |
-| **Concurrency, HTTP Security & Raw-FS Hygiene** | **`9` critical defects**: `6` in `factor_board.rs` (leaked threads, accept-thread `503` deadlock, wake hang, Slowloris/$O(N^2)$ scan, cache races/leaks/poison, HTTP/1.1 `Host`/EOF/overshoot/`EINTR`/IPv6 bugs), racy `t2_weights.rs:337` `atomic_write`, `0o644` `private_key.json` + TOCTOU in `ml_bundle.rs`, missing cross-process lock in `trial_ledger.rs` + non-atomic `research_termination.rs`. | All **`9/9` defects closed** via tracked worker shutdown, bounded HTTP/1.1 parser & `Host` guard, `Arc::ptr_eq` atomic cache snapshots, L1 `write_bytes_atomic` (`0o600` + `O_NOFOLLOW`), and L1 cross-process `ExclusiveFileLock`, backed by stress & regression tests. |
-| **Lint Ratchet, CI, Python & Oracle** | `44` prod `.expect()`, `28` `eprintln!`, `20` `unreachable!`, `123` bare `#[allow]`, `~163` `unreachable_pub`, `7` `unused_self`, `8` unused deps; `--lib` omitted from CI (`7` compile-blocker categories + `61` real-lake tests); `~850+` prod LOC orchestration leaked in `alfars-py`; `0` orchestration oracle. | `#![forbid(unsafe_code)]` + **`15th / 21` 7/7 `[strict_lint_ratchet]` crate (4th L3 crate)**; offline `alfars-lab --lib` + `public_api_contract.rs` green in `Makefile` & CI; `5` `alfars-py` clusters absorbed; `alfars-py` (`91` reasoned `#[allow]`, classes, `.pyi`) & `alfars-server` repaired; stdlib-only `lab_orchestration_oracle.py` + CI-gated `test_lab_core.py` & enrolled offline suites. |
+| **Legacy Quarantine Hygiene** | Consumes **`19 / 23`** workspace `[architecture.legacy_quarantine]` allowlists (sole consumer of `6`); `4` legacy-typed caches inline on `AlfarsLab` + `~10` legacy seams in core modules. | **2 upstream domino deletions** (`alfars_persistence::legacy::lab_compat` [`-135` LOC] & `alfars_book::legacy::optimizer` [`-1,616` LOC] 100% deleted); **`0 / 19` legacy allowlists in core**; `17` remaining upstream allowlists strictly inside `alfars_lab::legacy::*` (`7` quarantined subtrees allowlisted strictly to minimal consumers in `["alfars", "alfars-distributed", "alfars-py", "alfars-server"]`). |
+| **Concurrency, HTTP Security & Raw-FS Hygiene** | **`9` critical defects**: `6` in `factor_board.rs` (leaked threads, accept-thread `503` deadlock, wake hang, Slowloris/$O(N^2)$ scan, cache races/leaks/poison, HTTP/1.1 `Host`/EOF/overshoot/`EINTR`/IPv6 bugs), racy `t2_weights.rs:337` `atomic_write`, `0o644` `private_key.json` + TOCTOU in `ml_bundle.rs`, missing cross-process lock in `trial_ledger.rs` + non-atomic `research_termination.rs`. | All **`9/9` defects closed** via `WorkerRegistry` + `RunningGuard` + `250ms` `503`, `5s` Slowloris + $O(N)$ scan + RFC 9112 `Host` guard, single-snapshot `DeclarativeFactorWarehouse` reads + `Arc::ptr_eq`/`404` eviction, L1 `write_bytes_atomic` (`0o600` + `UnixDirectoryChain`/`read_secret_bytes` `O_NOFOLLOW`), and L1 cross-process `ExclusiveFileLock`, backed by stress & regression tests. |
+| **Lint Ratchet, CI, Python & Oracle** | `44` prod `.expect()`, `28` `eprintln!`, `20` `unreachable!`, `123` bare `#[allow]`, `~163` `unreachable_pub`, `7` `unused_self`, `8` unused deps; `--lib` omitted from CI (`7` compile-blocker categories + `61` real-lake tests); `~850+` prod LOC orchestration leaked in `alfars-py`; `0` orchestration oracle. | `#![forbid(unsafe_code)]` + **`15th / 21` 7/7 `[strict_lint_ratchet]` crate (4th L3 crate)**; offline `alfars-lab --lib` (`171/171` PASS) + `public_api_contract.rs` (`12/12` PASS) green in `Makefile` & CI; `5` `alfars-py` clusters absorbed (`-1,485` prod LOC); `alfars-py` (`0` bare `#[allow]`, `28` `__repr__`, `35` docstrings, `8` `u32::try_from`, dead `run()` removed, `.pyi` synced) & `alfars-server` (`4/4` tests) repaired; stdlib-only `lab_orchestration_oracle.py` (`1,393` LOC) + CI-gated `test_lab_core.py` (`8/8` PASS) & `9` newly enrolled offline suites (`28` CI Python suites). |
 
 ## Cross-Layer Seam: L3 Depth-2 Session Orchestrator (`alfars-lab` ↔ L0/L1/L2/L3/L4)
 
@@ -176,11 +176,12 @@ crates/alfars-lab/src/               # Reorganized Rust 2024 Layout (11 top-leve
 ├── parallel.rs                      # [Pure Leaf] `Workers`, `ResearchPool` thread-budgeting lifted from `strat_lgbm_research`
 │
 ├── session.rs                       # Session domain facade (`AlfarsLab`, caches, `LegacySessionSlots`, `TushareLegacyHooks`)
-├── session/                         # 5 cohesive subfiles (0 single-file dirs)
+├── session/                         # 6 cohesive subfiles (0 single-file dirs)
 │   ├── gates.rs                     # Operational gate verdicts, preflight checks & reports
-│   ├── runtime.rs                   # Telemetry/watchdog/incident (`ops`), release/rollback records, and termination sidecar helpers
-│   ├── state.rs                     # Session cache/hook/slot state carriers (`DynamicUniverseDef`, `IndustrySpec`, `CachedMarket`, `LegacySessionSlots`, `TushareLegacyHooks`)
+│   ├── runtime.rs                   # Telemetry/watchdog/incident (`ops`), release/rollback records, and L1 atomic termination sidecar
+│   ├── state.rs                     # Session cache/hook/slot state carriers (`DynamicUniverseDef`, `InMemoryLabState`, `DataSpecOrigin`, `IndustrySpec`, `LegacySessionSlots`, `TushareLegacyHooks`)
 │   ├── lab.rs                       # `AlfarsLab` struct, constructors (`new`, `from_data_spec_direct`, `from_parquet_direct`, `from_data_table`), internal accessors
+│   ├── in_memory.rs                 # Stage-2 absorbed zero-disk `attach_sidecar_table` & `clone_truncated_in_memory`
 │   └── lifecycle.rs                 # PIT `cutoff`/`generation` & window lifecycle, caches (`clear_session_caches`), gates/deploy/watchdog, catalog/styles/ledger/warehouse hooks, prod modes
 │
 ├── data.rs                          # Declarative data domain facade
@@ -197,11 +198,12 @@ crates/alfars-lab/src/               # Reorganized Rust 2024 Layout (11 top-leve
 │   ├── library.rs                   # Curated static factor library catalog assets (`assets/factor_library/daily-v1.json`)
 │   ├── cache.rs                     # Content-addressed `.afac` factor disk cache (L0a `Sha256Sink` + L1 LZ4/atomic writes)
 │   ├── matrix.rs                    # Parallel multi-factor matrix & dynamic universe facade
-│   ├── matrix/                      # 4 cohesive subfiles (`types <- universe <- {eval, raw}`)
+│   ├── matrix/                      # 5 cohesive subfiles (`types <- universe <- {eval, raw} <- chunked`)
 │   │   ├── types.rs                 # Request/outcome DTOs, label-only operator firewall, budget sizing & fingerprinting
 │   │   ├── universe.rs              # Primary OHLCV presence masking, inline dynamic universe planning & `eval_universe_mask(s)_matrix`
 │   │   ├── eval.rs                  # Shared-panel parallel `run_factor_matrix` evaluator
-│   │   └── raw.rs                   # Unlagged `eval_raw_factor_matrix(_many)`, `plan_field_chunks`, lagged alignment & dynamic members
+│   │   ├── raw.rs                   # Unlagged `eval_raw_factor_matrix(_many)`, `plan_field_chunks`, lagged alignment & dynamic members
+│   │   └── chunked.rs               # Stage-2 absorbed `plan_budgeted_factor_chunks` & `eval_factors_chunked` fault-isolating retry loop
 │   ├── postprocess_kernel.rs        # Pure stateless postprocess specs, $O(N)$ FWL row kernels & folded `daily_styles` preconditions
 │   ├── postprocess.rs               # Session-bound cross-sectional postprocessing orchestration (`postprocess_factor*`, `resolve_strat_mask`)
 │   └── corr.rs                      # Pairwise cross-sectional factor correlation matrix computation & report
@@ -246,7 +248,7 @@ crates/alfars-lab/src/               # Reorganized Rust 2024 Layout (11 top-leve
 │   ├── spec.rs                      # `PipelineSpec`, model/blend/universe DTOs, canonical JSON & matrix comparison helpers
 │   ├── live_predict.rs              # Live prediction result canonicalization, max-weight caps & single-step opt solver
 │   ├── runner.rs                    # Pure-Rust `PipelineRunner` facade
-│   └── runner/                      # 8 cohesive subfiles (`helpers <- {parity, live, pseudo_types, types} <- pseudo_prod / execute <- audit`)
+│   └── runner/                      # 9 cohesive subfiles (`helpers <- {parity, live, pseudo_types, types} <- pseudo_prod / execute <- {audit, batch}`)
 │       ├── helpers.rs               # Book/model/execution spec parsers, external factor alignment & universe registration
 │       ├── parity.rs                # Detailed matrix, universe & callback parity comparators
 │       ├── live.rs                  # `HoistedLiveContext`, `build_hoisted_live_context_pure` & `evaluate_live_step_from_hoisted`
@@ -254,7 +256,8 @@ crates/alfars-lab/src/               # Reorganized Rust 2024 Layout (11 top-leve
 │       ├── pseudo_prod.rs           # Chronological day-by-day `run_pseudo_prod_pure` replay & settlement loop
 │       ├── types.rs                 # `PipelineModelOutput`, `PipelineSignalOutput`, run/live/truncation options & helpers
 │       ├── execute.rs               # `PipelineRunner::run` end-to-end execution stage & signal/opt fingerprinting
-│       └── audit.rs                 # `PipelineRunner::{predict_live, run_pseudo_prod, audit_truncation_table}`
+│       ├── audit.rs                 # `PipelineRunner::{predict_live, run_pseudo_prod, audit_truncation_table}`
+│       └── batch.rs                 # Stage-2 absorbed `run_pipelines_batch`, `audit_parity_for_lab` & `audit_truncation_for_lab`
 │
 ├── legacy.rs                        # One-way policy-quarantined legacy root (0 core back-edges; `legacy_forbid_inherent_impls` locked)
 └── legacy/                          # 7 quarantined subtrees (17 upstream allowlists confined here)
@@ -271,7 +274,7 @@ crates/alfars-lab/tests/             # Offline external integration suites
 
 ### Internal Acyclic Dependency Rules
 
-- **Strict Acyclic File/Submodule Core DAG (`0` cycles across all `66` core files)**:
+- **Strict Acyclic File/Submodule Core DAG (`0` cycles across all `69` core files)**:
   - **Foundation leaves (`error`, `parallel`)**: `error` has `0` internal deps; `parallel` depends only on `error`.
   - **Data plane (`data/*`)**: `ephemeral_eval <- dataspec`, `data_env <- panel_lineage <- factor_record`, `data_env <- panel_assembly`; depends only on `{error, parallel}`.
   - **Pure cross-domain leaves (`factors::library`, `factors::postprocess_kernel`, `governance::trial_ledger`)**: zero dependency on `session::{lab, lifecycle}` (`postprocess_kernel` imports only `session::state::IndustrySpec`), allowing `session::lifecycle` to orchestrate them with `0` file-level cycles.
@@ -369,9 +372,9 @@ Every verified baseline defect (`a268b93`) maps to a concrete Stage 1b structura
 | **Reserved (Future ADRs)** | Slim `alfars-distributed` authority seam (ADR-021); future retirement of `17` `alfars_lab::legacy` allowlists; `alfars-server` Axum FactorBoard routes | `alfars-distributed`, L4 refactor | Preserved behind clean seams / policy quarantine until dedicated downstream milestones |
 | **Rejected (Wrong Plane / Crate)** | Pure `DataSpec` PyO3 DTO wrappers (`alfars-py/src/dataspec.rs`), PyO3 dict/table projections (`alfars-py/src/reports.rs`), `alfars-cli` write-side ingest, `alfars-distributed` cluster dispatch, moving `zip`/`crc32fast` into L1 `alfars-persistence` | Respective owning crates | Permanently outside `alfars-lab` / `alfars-persistence` |
 
-## 4-Stage Vertical Implementation Roadmap (`1a → 1b → 2 → 3`)
+## 4-Stage Vertical Implementation Summary (`1a → 1b → 2 → 3` — Complete)
 
-Full rationale and exit criteria live in [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md#staged-vertical-implementation-roadmap-phase-0a--planned):
+Full rationale and verified completion records live in [ADR-020](../../../decisions/ADR-020-l3-session-orchestrator-lab-decomposition.md#staged-vertical-implementation-roadmap-stages-1a3--complete):
 
 1. **Stage 1a (Dead/Orphan Pruning, Double Domino Deletion, Manifest Diet, SCC Dissolution & Quarantine)**: Delete `2` orphans (`473` LOC), `6` `local_mine_named*.rs` (`3,540` LOC), `10` broken real-lake test files (`~7,176` LOC), dead B4/B5 scaffolds & 0-caller methods, and dead `alfars-cli` dep; delete `alfars_persistence::legacy::lab_compat` (`-134` LOC) and `alfars_book::legacy::optimizer` (`-1,500` LOC + `crates/alfars/tests/e2e_full_flow.rs`); shrink manifest `33/5 → 23/3` (`ml_bundle.rs` CS delegation drops `alfars-finmath`; `zip`/`crc32fast` Linux-scoped); execute all `3` SCC cuts (`error`, `parallel`, `session` + `LegacySessionSlots`), remove `16` `#[path]` & `2` `pub use *`, and establish `0/19`-legacy core + `7`-subtree `alfars_lab::legacy` (`LegacyLab*Ext` traits, `legacy_forbid_inherent_impls` locked).
 2. **Stage 1b (9 Concurrency/HTTP/FS Fixes, `--lib` CI Wiring & 15th Strict Lint Ratchet)**: Fix all `6` `factor_board.rs` defects + stress tests; migrate `t2_weights.rs:337` & `research_termination.rs:104` to L1 `write_bytes_atomic`; harden `ml_bundle.rs` (`write_bytes_atomic`, `0o600` `private_key.json`, `O_NOFOLLOW`); guard `trial_ledger.rs` with L1 cross-process `ExclusiveFileLock`; eliminate all 7/7 lint debt (`44` `.expect()`, `28` `eprintln!`, `20` `unreachable!`, `123` bare `#[allow]`, `~163` `unreachable_pub`, `7` `unused_self`); resolve all `7` `--lib` compile-blocker categories, add `tests/public_api_contract.rs`, wire `cargo test -p alfars-lab --lib` into `Makefile` & CI, and lock **15th / 21** 7/7 `[strict_lint_ratchet]` crate (**4th L3 crate**).

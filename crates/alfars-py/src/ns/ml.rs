@@ -182,7 +182,10 @@ impl PyRemoteHttpBackend {
         verify_tls=true,
         allow_redirects=false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method / bridge mirrors public Python MlNS API signature"
+    )]
     fn new(
         url: Option<String>,
         url_env: &str,
@@ -463,7 +466,7 @@ pub struct PyMlNS {
 #[pymethods]
 impl PyMlNS {
     /// Export a zero-PII desensitized ML training bundle (`.npy` payloads + `manifest.json`)
-    /// strictly bounded by `lab.cutoff`, saving the inverse permutation key outside `bundle_dir`
+    /// strictly bounded by `lab.epoch.cutoff`, saving the inverse permutation key outside `bundle_dir`
     /// at `key_path`.
     #[pyo3(signature = (
         factors,
@@ -476,7 +479,10 @@ impl PyMlNS {
         transform="cs_rank_gauss",
         seed=42,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method / bridge mirrors public Python MlNS API signature"
+    )]
     fn export_bundle(
         &self,
         py: Python<'_>,
@@ -626,7 +632,10 @@ impl PyMlNS {
         name="external_ml_pred",
         already_lagged=true,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method / bridge mirrors public Python MlNS API signature"
+    )]
     fn submit_bundle(
         &self,
         py: Python<'_>,
@@ -854,7 +863,10 @@ impl PyMlNS {
         bundle_dir=None,
         key_path=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method / bridge mirrors public Python MlNS API signature"
+    )]
     fn run_remote(
         &self,
         py: Python<'_>,
@@ -938,5 +950,9 @@ impl PyMlNS {
             name,
             already_lagged,
         )
+    }
+
+    fn __repr__(&self) -> &'static str {
+        "MlNS()"
     }
 }

@@ -293,7 +293,10 @@ pub(super) fn nonnegative_u64_arg(name: &str, value: &Bound<'_, PyAny>) -> PyRes
         .map_err(|_| PyMemoryError::new_err(format!("{name} cannot fit the byte-count width")))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps all 11 ResearchBundleLimits keyword fields directly from Python bundle.export/import"
+)]
 pub(super) fn research_bundle_limits_from_py(
     max_roots: &Bound<'_, PyAny>,
     max_entries: &Bound<'_, PyAny>,
@@ -542,9 +545,12 @@ pub(super) fn normalize_naive_date(
                 "{arg}: int dates are YYYYMMDD (got {val})"
             )));
         }
-        let y = (val / 10_000) as i32;
-        let m = ((val / 100) % 100) as u32;
-        let d = (val % 100) as u32;
+        let y = i32::try_from(val / 10_000)
+            .map_err(|_| PyValueError::new_err(format!("{arg}: invalid date year {val}")))?;
+        let m = u32::try_from((val / 100) % 100)
+            .map_err(|_| PyValueError::new_err(format!("{arg}: invalid date month {val}")))?;
+        let d = u32::try_from(val % 100)
+            .map_err(|_| PyValueError::new_err(format!("{arg}: invalid date day {val}")))?;
         return chrono::NaiveDate::from_ymd_opt(y, m, d)
             .ok_or_else(|| PyValueError::new_err(format!("{arg}: invalid date {val}")));
     }
@@ -1070,16 +1076,17 @@ pub(crate) fn unwrap_eval_many_envelope<'py>(
     Ok(Some(factors_dict.clone()))
 }
 
+pub(crate) type MonotoneConstraintsParsed = (
+    Option<std::collections::BTreeMap<String, i8>>,
+    Option<Vec<i8>>,
+);
+
 /// Parse `monotone_constraints` as either a name-keyed mapping (`dict[str, int]`) or
 /// positional sequence (`list[int]` / `tuple[int, ...]`), validating all signs in `{-1, 0, 1}`
 /// (`AF-133`).
-#[allow(clippy::type_complexity)]
 pub(crate) fn parse_monotone_constraints_arg(
     obj: Option<&Bound<'_, PyAny>>,
-) -> PyResult<(
-    Option<std::collections::BTreeMap<String, i8>>,
-    Option<Vec<i8>>,
-)> {
+) -> PyResult<MonotoneConstraintsParsed> {
     let Some(val) = obj else {
         return Ok((None, None));
     };
@@ -1305,18 +1312,19 @@ pub(super) fn parse_string_params_dict(
     Ok(out)
 }
 
-#[allow(clippy::type_complexity)]
-pub(super) fn extract_signal_matrix(
-    signal: &Bound<'_, PyAny>,
-    fn_name: &str,
-) -> PyResult<(
+pub(super) type ExtractedSignalMatrix = (
     Vec<alfars_core::time::TradingDate>,
     Vec<alfars_core::ids::InstrumentId>,
     Vec<f64>,
     Vec<bool>,
     Option<Vec<bool>>,
     u8,
-)> {
+);
+
+pub(super) fn extract_signal_matrix(
+    signal: &Bound<'_, PyAny>,
+    fn_name: &str,
+) -> PyResult<ExtractedSignalMatrix> {
     if let Ok(preview) = signal.extract::<PyRef<'_, PyStratPreview>>() {
         let s = &preview.inner.signal;
         let mask: Vec<bool> = s.missing.iter().map(Option::is_none).collect();

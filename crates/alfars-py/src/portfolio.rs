@@ -20,6 +20,7 @@ use super::tasks::PyTaskSpec;
 
 use super::conversions::*;
 
+/// Constructed single-book target weight artifact produced by optimization or legacy book runs.
 #[pyclass(name = "Book", from_py_object)]
 #[derive(Clone)]
 pub struct PyBook {
