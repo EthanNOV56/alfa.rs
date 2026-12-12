@@ -22,7 +22,7 @@ use super::results::{PyPipelineComparison, PyPipelineRun};
 use super::spec::{PyPipeline, external_factor_panels, resolve_pipeline_book_config};
 use crate::conversions::explicit_report_to_py_dict;
 use crate::factor::PyFactor;
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::ns::PyOnlineExpertResult;
 use crate::opt_spec::PyOptResult;
 use crate::reports::{PyBacktestComparison, new_backtest_result_from_mapping};
@@ -314,13 +314,15 @@ pub(crate) fn run_pipeline_for_lab(
     };
 
     let spec_for_run = pipeline_clone.spec.clone();
-    let (outcome, syms) = py.detach(move || {
-        let mut guard = checked_lab(&inner_arc)?;
-        let out =
-            PipelineRunner::run(&mut guard, &spec_for_run, &run_opts).map_err(pipeline_lab_err)?;
-        let syms = resolve_pipeline_run_symbols(&guard, &out);
-        Ok::<_, PyErr>((out, syms))
-    })?;
+    let (outcome, syms) = py
+        .detach(move || {
+            let mut guard = checked_lab_detached(&inner_arc)?;
+            let out = PipelineRunner::run(&mut guard, &spec_for_run, &run_opts)
+                .map_err(DetachedLabError::Lab)?;
+            let syms = resolve_pipeline_run_symbols(&guard, &out);
+            Ok((out, syms))
+        })
+        .map_err(|err: DetachedLabError| err.into_py_err(pipeline_lab_err))?;
 
     wrap_pipeline_run_outcome(
         py,
@@ -483,9 +485,9 @@ pub(crate) fn run_pipelines_for_lab(
         })
         .collect();
 
-    let (batch_outcome, sym_list): (PipelineBatchOutcome, Vec<ResolvedRunSymbols>) =
-        py.detach(move || {
-            let mut guard = checked_lab(&inner_arc)?;
+    let (batch_outcome, sym_list): (PipelineBatchOutcome, Vec<ResolvedRunSymbols>) = py
+        .detach(move || {
+            let mut guard = checked_lab_detached(&inner_arc)?;
             let batch_entries: Vec<PipelineBatchEntry<'_>> = owned_entries
                 .iter()
                 .map(|entry| PipelineBatchEntry {
@@ -498,14 +500,15 @@ pub(crate) fn run_pipelines_for_lab(
                 .collect();
             let outcome =
                 PipelineRunner::run_pipelines_batch(&mut guard, &batch_entries, &batch_opts)
-                    .map_err(pipeline_lab_err)?;
+                    .map_err(DetachedLabError::Lab)?;
             let syms: Vec<ResolvedRunSymbols> = outcome
                 .runs
                 .iter()
                 .map(|(_, out)| resolve_pipeline_run_symbols(&guard, out))
                 .collect();
-            Ok::<_, PyErr>((outcome, syms))
-        })?;
+            Ok((outcome, syms))
+        })
+        .map_err(|err: DetachedLabError| err.into_py_err(pipeline_lab_err))?;
 
     let runs_dict = PyDict::new(py);
     let bt_dict = PyDict::new(py);

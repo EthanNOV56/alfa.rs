@@ -35,6 +35,8 @@ const T1_BLOCK: u32 = 256;
 /// scale kernel (`dst = src * factor`) for the device-resident bench row.
 /// FP64 throughout; no fast-math flags are passed to NVRTC, so IEEE FP64
 /// semantics (incl. `fmax` cost terms) are preserved.
+/// Uses `long long` (64-bit signed on both Linux LP64 and Windows LLP64)
+/// for flat offsets and loop counters to match Rust `i64` across platforms.
 const KERNEL_SRC: &str = r#"
 extern "C" __global__ void t1_orig_day(
     const double* __restrict__ W, const double* __restrict__ C,
@@ -43,10 +45,10 @@ extern "C" __global__ void t1_orig_day(
 {
     int t = blockIdx.x;
     if (t >= n_days) return;
-    long base = (long)t * n_assets;
-    long prev = (t > 0) ? base - n_assets : base;  // clamped; guarded below
+    long long base = (long long)t * (long long)n_assets;
+    long long prev = (t > 0) ? base - (long long)n_assets : base;  // clamped; guarded below
     double acc = 0.0;
-    for (int i = threadIdx.x; i < n_assets; i += blockDim.x) {
+    for (long long i = threadIdx.x; i < (long long)n_assets; i += blockDim.x) {
         double w_t = W[base + i];
         double w_p = (t > 0) ? W[prev + i] : 0.0;
         double c_t = C[base + i];
@@ -72,10 +74,14 @@ extern "C" __global__ void t1_orig_day(
 
 extern "C" __global__ void scale_f64(
     const double* __restrict__ src, double* __restrict__ dst,
-    double factor, long n)
+    double factor, long long n)
 {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = src[i] * factor;
+    long long stride = (long long)gridDim.x * (long long)blockDim.x;
+    for (long long i = (long long)blockIdx.x * (long long)blockDim.x + threadIdx.x;
+         i < n;
+         i += stride) {
+        dst[i] = src[i] * factor;
+    }
 }
 "#;
 
@@ -164,7 +170,7 @@ impl GpuT1 {
 
     /// Shape check shared by every entry point: three flat panels, each
     /// exactly `n × n_assets`; axes non-zero; indices fit the kernel's
-    /// `int`/`long` mix (per-day `int` asset loops, `long` flat offsets).
+    /// `int`/`long long` mix (64-bit `long long` loops and flat offsets).
     fn check_shape(cells: usize, n: usize, n_assets: usize) -> Result<(i32, i32), GpuT1Error> {
         if n == 0 || n_assets == 0 {
             return Err(GpuT1Error::Shape("empty panel axes (n/n_assets)".into()));
@@ -183,6 +189,35 @@ impl GpuT1 {
             )));
         }
         Ok((n as i32, n_assets as i32))
+    }
+
+    fn scale_grid_blocks(cells: usize) -> Result<u32, GpuT1Error> {
+        if cells == 0 {
+            return Err(GpuT1Error::Shape("empty panel (cells=0)".into()));
+        }
+        if cells > i64::MAX as usize {
+            return Err(GpuT1Error::Shape(format!(
+                "panel exceeds kernel index range (cells={cells})"
+            )));
+        }
+        let raw_blocks = cells.div_ceil(T1_BLOCK as usize);
+        u32::try_from(raw_blocks)
+            .ok()
+            .filter(|&blocks| blocks > 0 && blocks <= i32::MAX as u32)
+            .ok_or_else(|| {
+                GpuT1Error::Shape(format!(
+                    "scale_f64 grid dimension exceeds CUDA 1D launch limit (cells={cells}, blocks={raw_blocks})"
+                ))
+            })
+    }
+
+    fn check_slice_context<T>(&self, name: &str, slice: &CudaSlice<T>) -> Result<(), GpuT1Error> {
+        if slice.context() != self.stream.context() {
+            return Err(GpuT1Error::Driver(format!(
+                "{name} device buffer belongs to a different CUDA context than this GpuT1 handle"
+            )));
+        }
+        Ok(())
     }
 
     /// Upload the three panels to the device (pageable H2D, blocking on the
@@ -253,6 +288,9 @@ impl GpuT1 {
         n_assets: usize,
         cost: &T1CostDecl,
     ) -> Result<Vec<f64>, GpuT1Error> {
+        self.check_slice_context("weights", weights)?;
+        self.check_slice_context("closes", &panels.closes)?;
+        self.check_slice_context("execs", &panels.execs)?;
         let (n_days, n_assets_i) = Self::check_shape(weights.len(), n, n_assets)?;
         Self::check_shape(panels.closes.len(), n, n_assets)?;
         Self::check_shape(panels.execs.len(), n, n_assets)?;
@@ -293,7 +331,7 @@ impl GpuT1 {
             .map_err(|e| GpuT1Error::Driver(format!("ret D2H failed: {e:?}")))
     }
 
-    /// On-device weight rescale (`scale_f64`, 256-thread grid-stride-free
+    /// On-device weight rescale (`scale_f64`, 256-thread bounded grid-stride
     /// elementwise form): allocates and returns `weights × factor` on the
     /// device. The device-resident 10-bin row's per-bin cost.
     pub fn scale_weights(
@@ -302,9 +340,12 @@ impl GpuT1 {
         factor: f64,
         cells: usize,
     ) -> Result<CudaSlice<f64>, GpuT1Error> {
-        if cells > i64::MAX as usize {
+        self.check_slice_context("weights", weights)?;
+        let blocks = Self::scale_grid_blocks(cells)?;
+        if weights.len() != cells {
             return Err(GpuT1Error::Shape(format!(
-                "panel exceeds kernel index range (cells={cells})"
+                "weights device buffer len {} != cells ({cells})",
+                weights.len()
             )));
         }
         let n_i64 = cells as i64;
@@ -312,7 +353,6 @@ impl GpuT1 {
             .stream
             .alloc_zeros::<f64>(cells)
             .map_err(|e| GpuT1Error::Driver(format!("scaled weights alloc failed: {e:?}")))?;
-        let blocks = (cells as u32).div_ceil(T1_BLOCK);
         let cfg = LaunchConfig {
             grid_dim: (blocks, 1, 1),
             block_dim: (T1_BLOCK, 1, 1),
@@ -325,8 +365,9 @@ impl GpuT1 {
             reason = "cudarc kernel launch FFI; argument types match KERNEL_SRC signature 1:1 and device slices outlive the stream launch"
         )]
         // SAFETY: Same justification as the day-kernel launch: arguments map 1:1 to
-        // `KERNEL_SRC` scale_f64 (2 pointers, 1 double, 1 long), and device buffers
-        // outlive the launch via cudarc stream tracking.
+        // `KERNEL_SRC` scale_f64 (2 pointers, 1 double, 1 long long), `weights.len() == cells`,
+        // all buffers belong to `self.stream.context()`, and device buffers outlive the launch
+        // via cudarc stream tracking.
         unsafe { builder.launch(cfg) }
             .map_err(|e| GpuT1Error::Driver(format!("scale_f64 launch failed: {e:?}")))?;
         Ok(out)
@@ -342,4 +383,44 @@ pub fn compound_nav(ret: &[f64]) -> Vec<f64> {
         nav[t + 1] = nav[t] * (1.0 + r);
     }
     nav
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_kernel_abi_and_grid_bounds_are_sound() {
+        // Every 64-bit integer in KERNEL_SRC must be `long long` (never bare `long`,
+        // which is 32-bit on Windows LLP64).
+        let stripped = KERNEL_SRC.replace("long long", "");
+        assert!(
+            !stripped.contains("long"),
+            "KERNEL_SRC must not contain bare `long` (LLP64 ABI mismatch)"
+        );
+        assert!(KERNEL_SRC.contains("for (long long i = threadIdx.x; i < (long long)n_assets;"));
+        assert!(KERNEL_SRC.contains("double factor, long long n)"));
+
+        // Zero and overflowing cell counts fail closed.
+        assert!(matches!(
+            GpuT1::scale_grid_blocks(0),
+            Err(GpuT1Error::Shape(_))
+        ));
+        assert!(matches!(
+            GpuT1::scale_grid_blocks(usize::MAX),
+            Err(GpuT1Error::Shape(_))
+        ));
+        let max_supported_cells = (i32::MAX as usize) * (T1_BLOCK as usize);
+        assert_eq!(
+            GpuT1::scale_grid_blocks(max_supported_cells).unwrap(),
+            i32::MAX as u32
+        );
+        assert!(matches!(
+            GpuT1::scale_grid_blocks(max_supported_cells + 1),
+            Err(GpuT1Error::Shape(_))
+        ));
+        assert_eq!(GpuT1::scale_grid_blocks(1).unwrap(), 1);
+        assert_eq!(GpuT1::scale_grid_blocks(256).unwrap(), 1);
+        assert_eq!(GpuT1::scale_grid_blocks(257).unwrap(), 2);
+    }
 }

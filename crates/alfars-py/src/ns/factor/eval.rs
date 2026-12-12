@@ -24,7 +24,7 @@ use crate::conversions::{
     normalize_naive_date, permute_matrix_cols,
 };
 use crate::factor::PyFactor;
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::ns::factor_ops::{FactorFromMatrixArgs, factor_from_matrix_raw};
 
 pub(super) fn extract_expr_items(
@@ -350,6 +350,7 @@ pub(super) fn eval_raw_impl(py: Python<'_>, args: EvalRawArgs<'_>) -> PyResult<P
         LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
         other => lab_err(other),
     })?;
+    drop(lab);
     let n_dates = raw.dates.len();
     let n_codes = raw.codes.len();
     let date_strs: Vec<String> = raw.dates.iter().map(fmt_trading_day).collect();
@@ -362,7 +363,7 @@ pub(super) fn eval_raw_impl(py: Python<'_>, args: EvalRawArgs<'_>) -> PyResult<P
             .filter_map(|&i| raw.codes.get(i).cloned())
             .collect(),
     };
-    let sorted_vals = permute_matrix_cols(raw.values, n_dates, n_codes, perm.as_deref());
+    let sorted_vals = permute_matrix_cols(raw.values, n_dates, n_codes, perm.as_deref())?;
     let matrix = Array2::from_shape_vec((n_dates, n_codes), sorted_vals)
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let dict = PyDict::new(py);
@@ -410,27 +411,31 @@ pub(super) fn eval_many_raw_impl(py: Python<'_>, args: EvalManyRawArgs<'_>) -> P
         };
         (m, Arc::clone(&lab_ref.inner))
     };
-    let raw = py.detach(move || {
-        let mut lab = checked_lab(&inner_arc)?;
-        let eff_bytes = max_bytes
-            .or_else(|| lab.budget_max_bytes())
-            .unwrap_or(8_589_934_592);
-        let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-        alfars_lab::factors::matrix::eval_raw_factor_matrix_many(
-            &mut lab,
-            &items,
-            direction,
-            universe.as_deref(),
-            eff_mask.as_deref(),
-            market,
-            eff_bytes,
-            eff_threads,
-        )
-        .map_err(|error| match error {
-            LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-            other => lab_err(other),
+    let raw = py
+        .detach(move || {
+            let mut lab = checked_lab_detached(&inner_arc)?;
+            let eff_bytes = max_bytes
+                .or_else(|| lab.budget_max_bytes())
+                .unwrap_or(8_589_934_592);
+            let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
+            alfars_lab::factors::matrix::eval_raw_factor_matrix_many(
+                &mut lab,
+                &items,
+                direction,
+                universe.as_deref(),
+                eff_mask.as_deref(),
+                market,
+                eff_bytes,
+                eff_threads,
+            )
+            .map_err(DetachedLabError::Lab)
         })
-    })?;
+        .map_err(|err| {
+            err.into_py_err(|error| match error {
+                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+                other => lab_err(other),
+            })
+        })?;
     let n_dates = raw.dates.len();
     let n_codes = raw.codes.len();
     let date_strs: Vec<String> = raw.dates.iter().map(fmt_trading_day).collect();
@@ -446,7 +451,7 @@ pub(super) fn eval_many_raw_impl(py: Python<'_>, args: EvalManyRawArgs<'_>) -> P
     let values_dict = PyDict::new(py);
     let succeeded = raw.values.len();
     for (key, vals) in raw.values {
-        let sorted_vals = permute_matrix_cols(vals, n_dates, n_codes, perm.as_deref());
+        let sorted_vals = permute_matrix_cols(vals, n_dates, n_codes, perm.as_deref())?;
         let matrix = Array2::from_shape_vec((n_dates, n_codes), sorted_vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         values_dict.set_item(key, matrix.into_pyarray(py))?;
@@ -621,6 +626,23 @@ pub(super) fn from_polars_impl(py: Python<'_>, args: FromPolarsArgs<'_>) -> PyRe
 
     let n_dates = unique_days.len();
     let n_codes = unique_codes.len();
+    let budget_bytes = {
+        let lab_ref = lab_py.borrow(py);
+        let lab = checked_lab(&lab_ref.inner)?;
+        lab.budget_max_bytes().unwrap_or(8_589_934_592)
+    };
+    let cells = n_dates.checked_mul(n_codes).ok_or_else(|| {
+        PyMemoryError::new_err("from_polars matrix dimensions overflow address space")
+    })?;
+    let alloc_bytes = u64::try_from(cells)
+        .ok()
+        .and_then(|c| c.checked_mul(std::mem::size_of::<f64>() as u64))
+        .ok_or_else(|| PyMemoryError::new_err("from_polars matrix byte size overflow"))?;
+    if alloc_bytes > budget_bytes {
+        return Err(PyMemoryError::new_err(format!(
+            "from_polars matrix requires {alloc_bytes} bytes ({n_dates} x {n_codes}), exceeding budget {budget_bytes} bytes"
+        )));
+    }
     let day_map: std::collections::HashMap<i32, usize> = unique_days
         .iter()
         .enumerate()
@@ -631,7 +653,13 @@ pub(super) fn from_polars_impl(py: Python<'_>, args: FromPolarsArgs<'_>) -> PyRe
         .enumerate()
         .map(|(j, c)| (c.as_str(), j))
         .collect();
-    let mut mat = vec![f64::NAN; n_dates * n_codes];
+    let mut mat = Vec::new();
+    mat.try_reserve_exact(cells).map_err(|_| {
+        PyMemoryError::new_err(format!(
+            "from_polars failed to allocate {alloc_bytes} bytes ({n_dates} x {n_codes})"
+        ))
+    })?;
+    mat.resize(cells, f64::NAN);
     for (i, ((&vv, &day), &val)) in v_valid
         .iter()
         .zip(days.iter())
@@ -648,14 +676,20 @@ pub(super) fn from_polars_impl(py: Python<'_>, args: FromPolarsArgs<'_>) -> PyRe
         }
     }
     let epoch = chrono::DateTime::UNIX_EPOCH.date_naive();
-    let date_strs: Vec<String> = unique_days
-        .iter()
-        .map(|&d| {
-            (epoch + chrono::Duration::days(i64::from(d)))
-                .format("%Y-%m-%d")
-                .to_string()
-        })
-        .collect();
+    let mut date_strs = Vec::with_capacity(n_dates);
+    for &d in &unique_days {
+        let delta = chrono::TimeDelta::try_days(i64::from(d)).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "{date_col}: Date32 value {d} is out of valid calendar range"
+            ))
+        })?;
+        let nd = epoch.checked_add_signed(delta).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "{date_col}: Date32 value {d} is out of valid calendar range"
+            ))
+        })?;
+        date_strs.push(nd.format("%Y-%m-%d").to_string());
+    }
     let lab_ref = lab_py.borrow(py);
     factor_from_matrix_raw(FactorFromMatrixArgs {
         lab_ref: &lab_ref,
@@ -823,11 +857,20 @@ pub(super) fn postprocess_many_impl<'py>(
         other => lab_err(other),
     })?;
 
+    let resolved: Vec<(String, alfars_lab::FactorValueRecord, Option<Vec<String>>)> = results
+        .into_iter()
+        .zip(named.iter())
+        .map(|((name, rec), (_, orig))| {
+            let symbols = orig.symbols.clone().or_else(|| {
+                alfars_lab::execution::t2_weights::resolve_symbols(&lab, rec.instruments()).ok()
+            });
+            (name, rec, symbols)
+        })
+        .collect();
+    drop(lab);
+
     let out_dict = PyDict::new(py);
-    for ((name, rec), (_, orig)) in results.into_iter().zip(named.iter()) {
-        let symbols = orig.symbols.clone().or_else(|| {
-            alfars_lab::execution::t2_weights::resolve_symbols(&lab, rec.instruments()).ok()
-        });
+    for (name, rec, symbols) in resolved {
         out_dict.set_item(
             name,
             PyFactor {

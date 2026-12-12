@@ -178,11 +178,23 @@ struct CalendarSetInner {
 }
 
 /// Single-market versioned calendar assembly.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CalendarSet {
     inner: Arc<CalendarSetInner>,
     generation: Arc<AtomicU64>,
     latest_trading_version: Arc<AtomicU8>,
+}
+
+impl Clone for CalendarSet {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            generation: Arc::new(AtomicU64::new(self.generation.load(Ordering::Acquire))),
+            latest_trading_version: Arc::new(AtomicU8::new(
+                self.latest_trading_version.load(Ordering::Acquire),
+            )),
+        }
+    }
 }
 
 impl Default for CalendarSet {

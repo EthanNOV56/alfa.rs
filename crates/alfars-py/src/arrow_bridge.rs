@@ -16,9 +16,14 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use pyo3::exceptions::{PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{
+    PyMemoryError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyList};
+
+const MAX_ARROW_IMPORT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const MAX_ARROW_IMPORT_ROWS: usize = 200_000_000;
 
 /// Internal Arrow PyCapsule Interface stream producer (not registered on `_core`).
 ///
@@ -43,7 +48,11 @@ impl ArrowStreamExport {
         py: Python<'py>,
         requested_schema: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let _ = requested_schema;
+        if requested_schema.is_some() {
+            return Err(PyNotImplementedError::new_err(
+                "ArrowStreamExport does not support requested_schema casting",
+            ));
+        }
         let schema = self.batch.schema();
         let reader = RecordBatchIterator::new(vec![Ok(self.batch.clone())].into_iter(), schema);
         let stream = FFI_ArrowArrayStream::new(Box::new(reader));
@@ -64,6 +73,7 @@ fn import_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<RecordB
     if !obj.hasattr("__arrow_c_stream__")? {
         return Ok(None);
     }
+    let py = obj.py();
     let capsule_any = obj.call_method0("__arrow_c_stream__")?;
     let capsule = capsule_any
         .cast::<PyCapsule>()
@@ -72,27 +82,53 @@ fn import_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<RecordB
         .pointer_checked(Some(c"arrow_array_stream"))
         .map_err(|e| PyRuntimeError::new_err(format!("invalid arrow_array_stream PyCapsule: {e}")))?
         .cast::<FFI_ArrowArrayStream>();
+    if !ptr.is_aligned() {
+        return Err(PyValueError::new_err(
+            "arrow_array_stream PyCapsule pointer is misaligned for FFI_ArrowArrayStream",
+        ));
+    }
 
     #[allow(
         unsafe_code,
-        reason = "Arrow C Stream PyCapsule ABI requires ptr::replace ownership transfer after pointer_checked validation"
+        reason = "Arrow C Stream PyCapsule ABI requires ptr::replace ownership transfer after pointer_checked and alignment validation"
     )]
     // SAFETY: Required by the Arrow C Stream PyCapsule ABI specification.
     // `pointer_checked(Some(c"arrow_array_stream"))` verified both non-null pointer and exact
-    // capsule name. Moving the `FFI_ArrowArrayStream` out via `ptr::replace(..., empty())`
-    // transfers ownership to `RecordBatchStreamReader` and sets the capsule's `release`
-    // callback to NULL so Python GC performs a safe no-op without double-freeing.
+    // capsule name, and `ptr.is_aligned()` verified alignment for `FFI_ArrowArrayStream`.
+    // Moving the `FFI_ArrowArrayStream` out via `ptr::replace(..., empty())` transfers
+    // ownership to `RecordBatchStreamReader` and sets the capsule's `release` callback to NULL
+    // so Python GC performs a safe no-op without double-freeing.
     let ffi_stream = unsafe { std::ptr::replace(ptr.as_ptr(), FFI_ArrowArrayStream::empty()) };
 
     let reader = RecordBatchStreamReader::try_new(ffi_stream)
         .map_err(|e| PyRuntimeError::new_err(format!("Arrow C stream reader init failed: {e}")))?;
     let schema = reader.schema();
     let mut batches: Vec<RecordBatch> = Vec::new();
+    let mut total_rows: usize = 0;
+    let mut total_bytes: usize = 0;
     for res in reader {
+        py.check_signals()?;
         let b = res.map_err(|e| {
             PyRuntimeError::new_err(format!("Arrow C stream batch read failed: {e}"))
         })?;
         if b.num_rows() > 0 {
+            total_rows = total_rows.checked_add(b.num_rows()).ok_or_else(|| {
+                PyMemoryError::new_err("Arrow C stream import row count overflow")
+            })?;
+            if total_rows > MAX_ARROW_IMPORT_ROWS {
+                return Err(PyMemoryError::new_err(format!(
+                    "Arrow C stream import exceeds maximum row limit ({total_rows} > {MAX_ARROW_IMPORT_ROWS})"
+                )));
+            }
+            let batch_bytes = b.get_array_memory_size();
+            total_bytes = total_bytes.checked_add(batch_bytes).ok_or_else(|| {
+                PyMemoryError::new_err("Arrow C stream import byte size overflow")
+            })?;
+            if total_bytes > MAX_ARROW_IMPORT_BYTES {
+                return Err(PyMemoryError::new_err(format!(
+                    "Arrow C stream import exceeds maximum memory limit ({total_bytes} > {MAX_ARROW_IMPORT_BYTES} bytes)"
+                )));
+            }
             batches.push(b);
         }
     }
@@ -101,6 +137,7 @@ fn import_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<RecordB
     } else if batches.len() == 1 {
         Ok(batches.into_iter().next())
     } else {
+        py.check_signals()?;
         let merged = concat_batches(&schema, &batches).map_err(|e| {
             PyRuntimeError::new_err(format!("Arrow C stream batch concat failed: {e}"))
         })?;

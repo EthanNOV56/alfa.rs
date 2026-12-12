@@ -56,7 +56,7 @@ pub mod lock {
 
             let abs_parent = crate::fs::windows_lexical_absolute(parent)
                 .map_err(PersistenceError::InvalidConfig)?;
-            let _dir_guard = crate::fs::windows::WindowsStableDirectory::open(&abs_parent)
+            let dir_guard = crate::fs::windows::WindowsStableDirectory::open(&abs_parent)
                 .map_err(PersistenceError::Io)?;
             let target = crate::fs::windows_lexical_absolute(&abs_parent.join(file_name))
                 .map_err(PersistenceError::InvalidConfig)?;
@@ -70,6 +70,15 @@ pub mod lock {
                 .map_err(|error| {
                     PersistenceError::Io(format!("open Windows lock file failed: {error}"))
                 })?;
+            crate::fs::windows::inspect_physical_object(
+                &file,
+                crate::fs::windows::WindowsNodeKind::File,
+                Some(dir_guard.volume_serial()),
+            )
+            .map_err(PersistenceError::Integrity)?;
+            dir_guard
+                .revalidate()
+                .map_err(PersistenceError::Integrity)?;
             Ok((file, target))
         }
 
@@ -276,8 +285,7 @@ fn split_parent_and_name(
 }
 
 /// Atomically writes `bytes` to `path` via an exclusive sibling temp file,
-/// `file.sync_all()`, atomic replacement (with Windows `.bak` rollback), and
-/// parent directory `fsync`.
+/// `file.sync_all()`, single-step atomic replacement, and parent directory `fsync`.
 pub fn write_bytes_atomic(
     path: &Path,
     bytes: &[u8],
@@ -364,34 +372,23 @@ where
             return Err(error);
         }
 
-        // Attempt direct move first; if destination exists, perform backup + swap + rollback.
-        let direct =
-            winsafe::MoveFileEx(
-                temp_path
-                    .to_str()
-                    .ok_or_else(|| PersistenceError::InvalidConfig("non-UTF-8 temp path".into()))?,
-                Some(target_path.to_str().ok_or_else(|| {
-                    PersistenceError::InvalidConfig("non-UTF-8 target path".into())
-                })?),
-                winsafe::co::MOVEFILE::WRITE_THROUGH,
-            );
-        if direct.is_err() {
-            let backup_name = format!(".{target_name}.{}.bak", uuid::Uuid::new_v4().simple());
-            let backup_path = parent_path.join(&backup_name);
-            if let Err(error) = std::fs::rename(&target_path, &backup_path) {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(PersistenceError::Io(format!(
-                    "Windows backup rename failed before atomic replace: {error}"
-                )));
-            }
-            if let Err(error) = std::fs::rename(&temp_path, &target_path) {
-                let _ = std::fs::rename(&backup_path, &target_path);
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(PersistenceError::Io(format!(
-                    "Windows atomic replace failed (rolled back): {error}"
-                )));
-            }
-            let _ = std::fs::remove_file(&backup_path);
+        // Single-step atomic replace via MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)
+        // avoids a non-atomic target-absence window between backup and swap renames.
+        let temp_str = temp_path
+            .to_str()
+            .ok_or_else(|| PersistenceError::InvalidConfig("non-UTF-8 temp path".into()))?;
+        let target_str = target_path
+            .to_str()
+            .ok_or_else(|| PersistenceError::InvalidConfig("non-UTF-8 target path".into()))?;
+        if let Err(error) = winsafe::MoveFileEx(
+            temp_str,
+            Some(target_str),
+            winsafe::co::MOVEFILE::REPLACE_EXISTING | winsafe::co::MOVEFILE::WRITE_THROUGH,
+        ) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(PersistenceError::Io(format!(
+                "Windows atomic replace failed: {error}"
+            )));
         }
         dir_guard
             .revalidate()

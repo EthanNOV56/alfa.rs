@@ -51,6 +51,21 @@ fn stat_to_i64<T: TryInto<i64>>(value: T) -> i64 {
     value.try_into().unwrap_or(0)
 }
 
+fn stat_fs_type_to_u64<T>(value: T) -> u64
+where
+    T: Copy + TryInto<u64> + TryInto<i32>,
+{
+    value.try_into().unwrap_or_else(|_| {
+        value
+            .try_into()
+            .map_or(0, |raw: i32| u64::from(raw.cast_unsigned()))
+    })
+}
+
+/// Default upper bound (256 MiB) for [`UnixDirectoryChain::read_regular_file_verified_with_hook`]
+/// to prevent unbounded heap allocation from unexpectedly large files.
+const MAX_VERIFIED_REGULAR_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 impl UnixStat {
     fn from_stat(stat: &rustix::fs::Stat) -> Self {
         let kind = FileType::from_raw_mode(stat.st_mode);
@@ -305,11 +320,11 @@ pub fn openat_cstr<Fd: AsFd>(
         .map_err(io::Error::from)
 }
 
-/// Internal helper opening a path relative to CWD with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+/// Internal helper opening a path relative to CWD with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 pub(crate) fn open_path_nofollow(path: &Path) -> io::Result<OwnedFd> {
     rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(io::Error::from)
@@ -358,7 +373,7 @@ pub fn statat_nofollow_cstr<Fd: AsFd>(dir_fd: Fd, name: &CStr) -> io::Result<Uni
 pub fn fstatfs_fd<Fd: AsFd>(fd: Fd) -> io::Result<UnixFsStat> {
     let stats = rustix::fs::fstatfs(fd).map_err(io::Error::from)?;
     Ok(UnixFsStat {
-        fs_type: stat_to_i64(stats.f_type) as u64,
+        fs_type: stat_fs_type_to_u64(stats.f_type),
     })
 }
 
@@ -737,7 +752,10 @@ impl UnixStableDirectory {
         let fd = openat_fd(
             &self.fd,
             name,
-            UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+            UnixOpenFlags::RDONLY
+                | UnixOpenFlags::NOFOLLOW
+                | UnixOpenFlags::NONBLOCK
+                | UnixOpenFlags::CLOEXEC,
             0,
         )
         .map_err(|error| {
@@ -1069,6 +1087,22 @@ impl UnixDirectoryChain {
     where
         F: FnOnce(),
     {
+        self.read_regular_file_verified_bounded(
+            relative_components,
+            MAX_VERIFIED_REGULAR_FILE_BYTES,
+            after_open,
+        )
+    }
+
+    fn read_regular_file_verified_bounded<F>(
+        &self,
+        relative_components: &[&OsStr],
+        max_bytes: u64,
+        after_open: F,
+    ) -> Result<Vec<u8>, PersistenceError>
+    where
+        F: FnOnce(),
+    {
         self.revalidate()?;
         let (file_name, relative_directories) =
             relative_components.split_last().ok_or_else(|| {
@@ -1126,18 +1160,40 @@ impl UnixDirectoryChain {
                 "entry is a hard-link alias instead of a unique file".into(),
             ));
         }
+        let declared_size = u64::try_from(before.size)
+            .map_err(|_| PersistenceError::Integrity("regular file has negative size".into()))?;
+        if declared_size > max_bytes {
+            return Err(PersistenceError::LimitExceeded(format!(
+                "regular file size {declared_size} exceeds limit {max_bytes}"
+            )));
+        }
         let mut file = File::from(descriptor);
         after_open();
         self.revalidate()?;
         revalidate_directory_chain(&directories, &identities, &bindings)?;
+        let read_cap = max_bytes.saturating_add(1);
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        (&mut file)
+            .take(read_cap)
+            .read_to_end(&mut bytes)
             .map_err(|error| PersistenceError::Io(format!("read file: {error}")))?;
+        if (bytes.len() as u64) > max_bytes {
+            return Err(PersistenceError::LimitExceeded(format!(
+                "regular file read exceeded limit {max_bytes}"
+            )));
+        }
         file.seek(SeekFrom::Start(0))
             .map_err(|error| PersistenceError::Io(format!("rewind file: {error}")))?;
         let mut repeated = Vec::new();
-        file.read_to_end(&mut repeated)
+        (&mut file)
+            .take(read_cap)
+            .read_to_end(&mut repeated)
             .map_err(|error| PersistenceError::Io(format!("reread file: {error}")))?;
+        if (repeated.len() as u64) > max_bytes {
+            return Err(PersistenceError::LimitExceeded(format!(
+                "regular file reread exceeded limit {max_bytes}"
+            )));
+        }
 
         let after = fstat_fd(&file)
             .map_err(|error| PersistenceError::Io(format!("fstat file after read: {error}")))?;
@@ -1704,5 +1760,54 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn nonblock_open_rejects_fifo_immediately_and_verified_read_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo_path = tmp.path().join("hang.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        // Opening a FIFO without a writer must return immediately with O_NONBLOCK
+        // and fail the regular-file check instead of blocking indefinitely.
+        let root = UnixStableDirectory::open(tmp.path()).unwrap();
+        assert!(matches!(
+            root.open_regular_nofollow("hang.fifo", Some(1024)),
+            Err(PersistenceError::Integrity(_))
+        ));
+
+        let fd = open_path_nofollow(&fifo_path).unwrap();
+        assert!(!fstat_fd(&fd).unwrap().is_file);
+        drop(fd);
+
+        let chain = UnixDirectoryChain::open(tmp.path()).unwrap();
+        assert!(matches!(
+            chain.read_regular_file_verified_with_hook(&[OsStr::new("hang.fifo")], || {}),
+            Err(PersistenceError::Integrity(_))
+        ));
+
+        // Bounded read ceiling rejects oversized regular files cleanly.
+        let big_path = tmp.path().join("big.bin");
+        std::fs::write(&big_path, vec![b'x'; 64]).unwrap();
+        assert!(matches!(
+            chain.read_regular_file_verified_bounded(&[OsStr::new("big.bin")], 16, || {}),
+            Err(PersistenceError::LimitExceeded(_))
+        ));
+        assert_eq!(
+            chain
+                .read_regular_file_verified_bounded(&[OsStr::new("big.bin")], 64, || {})
+                .unwrap()
+                .len(),
+            64
+        );
+
+        // Zero-extension of signed 32-bit filesystem magic preserves exact 32-bit constant.
+        let cifs_signed = 0xff53_4d42_u32 as i32;
+        assert_eq!(stat_fs_type_to_u64(cifs_signed), 0x0000_0000_ff53_4d42_u64);
+        assert_eq!(stat_fs_type_to_u64(0x0000_6969_i64), 0x0000_6969_u64);
     }
 }

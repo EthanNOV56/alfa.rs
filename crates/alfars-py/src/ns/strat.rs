@@ -18,7 +18,7 @@ use crate::conversions::{
     parse_window_pair, permute_matrix_cols, serde_to_py_dict, unwrap_eval_many_envelope,
 };
 use crate::factor::PyFactor;
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::ns::factor_ops::{EvalFactorsArgs, eval_factors_inner};
 use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
 
@@ -43,8 +43,23 @@ fn resolve_window(window: &Bound<'_, PyAny>, arg: &str) -> PyResult<DateRange> {
 
 fn resolve_budget_bytes(lab: &alfars_lab::AlfarsLab, explicit: Option<usize>) -> usize {
     explicit
-        .or_else(|| lab.budget_max_bytes().map(|b| b as usize))
+        .or_else(|| {
+            lab.budget_max_bytes()
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+        })
         .unwrap_or(4 << 30)
+}
+
+fn map_strat_lab_err(error: LabError) -> PyErr {
+    match error {
+        LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
+        LabError::Strat(alfars_strat::StratError::ResourceLimit {
+            requested,
+            limit,
+            stage,
+        }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
+        other => lab_err(other),
+    }
 }
 
 type ResolvedFeatures<'py> = (Vec<Bound<'py, PyAny>>, Option<Vec<String>>);
@@ -239,7 +254,7 @@ impl PyOnlineExpertResult {
             n_rows,
             n_cols,
             perm.as_deref(),
-        );
+        )?;
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(matrix.into_pyarray(py))
@@ -738,36 +753,30 @@ impl PyStratNS {
             max_feature_weight,
         };
         let inner = Arc::clone(&self.lab.borrow(py).inner);
-        let (research, symbols) = py.detach(move || {
-            let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
-            let mut lab = checked_lab(&inner)?;
-            let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
-            let research = alfars_lab::modeling::research_linear(
-                &mut lab,
-                &factor_refs,
-                mask_factor.as_ref(),
-                fit_range,
-                inf_range,
-                cadence_days,
-                options,
-                cap,
-            )
-            .map_err(|error| match error {
-                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                LabError::Strat(alfars_strat::StratError::ResourceLimit {
-                    requested,
-                    limit,
-                    stage,
-                }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
-                other => lab_err(other),
-            })?;
-            let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
-                &lab,
-                &research.baseline().signal.instruments,
-            )
-            .ok();
-            Ok::<_, PyErr>((research, symbols))
-        })?;
+        let (research, symbols) = py
+            .detach(move || {
+                let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
+                let mut lab = checked_lab_detached(&inner)?;
+                let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
+                let research = alfars_lab::modeling::research_linear(
+                    &mut lab,
+                    &factor_refs,
+                    mask_factor.as_ref(),
+                    fit_range,
+                    inf_range,
+                    cadence_days,
+                    options,
+                    cap,
+                )
+                .map_err(DetachedLabError::Lab)?;
+                let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
+                    &lab,
+                    &research.baseline().signal.instruments,
+                )
+                .ok();
+                Ok((research, symbols))
+            })
+            .map_err(|err: DetachedLabError| err.into_py_err(map_strat_lab_err))?;
         Ok(PyStratLinearResearch {
             inner: research,
             symbols,
@@ -856,33 +865,29 @@ impl PyStratNS {
             feature_names,
         };
         let inner = Arc::clone(&self.lab.borrow(py).inner);
-        let (research, symbols) = py.detach(move || {
-            let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
-            let mut lab = checked_lab(&inner)?;
-            let cap = resolve_budget_bytes(&lab, max_bytes);
-            let research = alfars_lab::modeling::research_online(
-                &mut lab,
-                &factor_refs,
-                mask_factor.as_ref(),
-                fit_range,
-                inf_range,
-                options,
-                cap,
-            )
-            .map_err(|error| match error {
-                LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
-                LabError::Strat(alfars_strat::StratError::ResourceLimit {
-                    requested,
-                    limit,
-                    stage,
-                }) => PyMemoryError::new_err(format!("{stage:?}: {requested} exceeds {limit}")),
-                other => lab_err(other),
-            })?;
-            let symbols =
-                alfars_lab::execution::t2_weights::resolve_symbols(&lab, research.instruments())
-                    .ok();
-            Ok::<_, PyErr>((research, symbols))
-        })?;
+        let (research, symbols) = py
+            .detach(move || {
+                let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
+                let mut lab = checked_lab_detached(&inner)?;
+                let cap = resolve_budget_bytes(&lab, max_bytes);
+                let research = alfars_lab::modeling::research_online(
+                    &mut lab,
+                    &factor_refs,
+                    mask_factor.as_ref(),
+                    fit_range,
+                    inf_range,
+                    options,
+                    cap,
+                )
+                .map_err(DetachedLabError::Lab)?;
+                let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
+                    &lab,
+                    research.instruments(),
+                )
+                .ok();
+                Ok((research, symbols))
+            })
+            .map_err(|err: DetachedLabError| err.into_py_err(map_strat_lab_err))?;
         Ok(PyOnlineExpertResult {
             inner: research,
             symbols,

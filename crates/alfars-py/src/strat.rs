@@ -31,7 +31,7 @@ impl PyStratLgbmResearch {
         let n_rows = signal.rows.len();
         let n_cols = signal.instruments.len();
         let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
-        let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref());
+        let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref())?;
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(matrix.into_pyarray(py))
@@ -59,7 +59,7 @@ impl PyStratLgbmResearch {
             n_rows,
             n_cols,
             perm.as_deref(),
-        );
+        )?;
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(matrix.into_pyarray(py))
@@ -317,7 +317,7 @@ impl PyStratLinearResearch {
         let n_rows = signal.rows.len();
         let n_cols = signal.instruments.len();
         let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
-        let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref());
+        let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref())?;
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(matrix.into_pyarray(py))
@@ -345,7 +345,7 @@ impl PyStratLinearResearch {
             n_rows,
             n_cols,
             perm.as_deref(),
-        );
+        )?;
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(matrix.into_pyarray(py))
@@ -618,7 +618,7 @@ impl PyStratPreview {
         let n_rows = signal.rows.len();
         let n_cols = signal.instruments.len();
         let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
-        let vals = permute_matrix_cols(signal.values.clone(), n_rows, n_cols, perm.as_deref());
+        let vals = permute_matrix_cols(signal.values.clone(), n_rows, n_cols, perm.as_deref())?;
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok(matrix.into_pyarray(py))

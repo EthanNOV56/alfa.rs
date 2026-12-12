@@ -28,7 +28,7 @@ use super::spec::{PyPipeline, external_factor_panels, resolve_pipeline_book_conf
 use crate::conversions::{normalize_naive_date, parse_window_pair, unwrap_eval_many_envelope};
 use crate::dataspec::PyUniverseSpec;
 use crate::factor::PyFactor;
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::lab_direct::clone_truncated_in_memory_impl;
 
 /// Resolve `universes` argument (`None`, `"all"`, single registered universe `str`, or
@@ -187,7 +187,10 @@ fn audit_truncation_callback_or_universes_for_lab(
         let g = checked_lab(&inner_arc)?;
         let lc = g.epoch_snapshot().and_then(|(ts, _)| {
             let last_micros = ts.micros().saturating_sub(1);
-            chrono::DateTime::from_timestamp_micros(last_micros as i64).map(|dt| dt.date_naive())
+            i64::try_from(last_micros)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map(|dt| dt.date_naive())
         });
         (
             g.budget_max_bytes(),
@@ -633,17 +636,19 @@ pub(crate) fn audit_truncation_for_lab(
         fingerprint_override: Some(pipe_fp),
     };
     let spec_for_audit = pipe_clone.spec;
-    let outcome: TruncationAuditOutcome = py.detach(move || {
-        let mut guard = checked_lab(&inner_arc)?;
-        PipelineRunner::audit_truncation_for_lab(
-            &mut guard,
-            &spec_for_audit,
-            &norm_trunc,
-            tol,
-            &audit_opts,
-        )
-        .map_err(pipeline_lab_err)
-    })?;
+    let outcome: TruncationAuditOutcome = py
+        .detach(move || {
+            let mut guard = checked_lab_detached(&inner_arc)?;
+            PipelineRunner::audit_truncation_for_lab(
+                &mut guard,
+                &spec_for_audit,
+                &norm_trunc,
+                tol,
+                &audit_opts,
+            )
+            .map_err(DetachedLabError::Lab)
+        })
+        .map_err(|err| err.into_py_err(pipeline_lab_err))?;
 
     Ok(PyTruncationAuditReport {
         inner: outcome.report,

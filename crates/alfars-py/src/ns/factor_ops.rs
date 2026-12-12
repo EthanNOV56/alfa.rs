@@ -13,7 +13,7 @@ use alfars_lab::LabError;
 
 use crate::conversions::lab_err;
 use crate::factor::PyFactor;
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 
 pub(crate) struct EvalFactorArgs<'a> {
     pub(crate) lab_ref: &'a PyLab,
@@ -229,23 +229,23 @@ pub(crate) fn eval_factors_inner(py: Python<'_>, args: EvalFactorsArgs<'_>) -> P
                 strict,
             };
             let inner = Arc::clone(&inner_arc);
-            let chunk_res: PyResult<Result<ChunkedEvalBatch, LabError>> = py.detach(|| {
-                let mut lab = checked_lab(&inner)?;
+            let chunk_res: Result<ChunkedEvalBatch, DetachedLabError> = py.detach(|| {
+                let mut lab = checked_lab_detached(&inner)?;
                 let mut records = Vec::with_capacity(chunk.len());
-                match lab.eval_factors_chunked(&chunk, &chunk_opts, &mut |key, record, syms| {
-                    let bytes = record.estimated_heap_bytes();
-                    records.push((key, record, syms));
-                    Ok(bytes)
-                }) {
-                    Ok(out) => Ok(Ok((out, records))),
-                    Err(err) => Ok(Err(err)),
-                }
+                let out = lab
+                    .eval_factors_chunked(&chunk, &chunk_opts, &mut |key, record, syms| {
+                        let bytes = record.estimated_heap_bytes();
+                        records.push((key, record, syms));
+                        Ok(bytes)
+                    })
+                    .map_err(DetachedLabError::Lab)?;
+                Ok((out, records))
             });
-            match chunk_res? {
+            match chunk_res {
                 Ok(batch) => {
                     emit_stream_batch(py, &cb, &failures_dict, batch, &mut succeeded, &mut failed)?;
                 }
-                Err(LabError::ResourceLimit { .. }) if chunk.len() > 1 => {
+                Err(DetachedLabError::Lab(LabError::ResourceLimit { .. })) if chunk.len() > 1 => {
                     // Multi-candidate streaming chunk exceeded `max_bytes` while buffering the
                     // whole chunk in RAM; stream candidates one-by-one so each `PyFactor` is
                     // released to `cb` before loading the next. If a single candidate still
@@ -264,22 +264,26 @@ pub(crate) fn eval_factors_inner(py: Python<'_>, args: EvalFactorsArgs<'_>) -> P
                             strict,
                         };
                         let inner_one = Arc::clone(&inner_arc);
-                        let batch: ChunkedEvalBatch = py.detach(|| -> PyResult<_> {
-                            let mut lab = checked_lab(&inner_one)?;
-                            let mut records = Vec::with_capacity(1);
-                            let out = lab
-                                .eval_factors_chunked(
-                                    &single,
-                                    &single_opts,
-                                    &mut |key, record, syms| {
-                                        let bytes = record.estimated_heap_bytes();
-                                        records.push((key, record, syms));
-                                        Ok(bytes)
-                                    },
-                                )
-                                .map_err(map_factor_matrix_err)?;
-                            Ok((out, records))
-                        })?;
+                        let batch: ChunkedEvalBatch = py
+                            .detach(|| {
+                                let mut lab = checked_lab_detached(&inner_one)?;
+                                let mut records = Vec::with_capacity(1);
+                                let out = lab
+                                    .eval_factors_chunked(
+                                        &single,
+                                        &single_opts,
+                                        &mut |key, record, syms| {
+                                            let bytes = record.estimated_heap_bytes();
+                                            records.push((key, record, syms));
+                                            Ok(bytes)
+                                        },
+                                    )
+                                    .map_err(DetachedLabError::Lab)?;
+                                Ok((out, records))
+                            })
+                            .map_err(|err: DetachedLabError| {
+                                err.into_py_err(map_factor_matrix_err)
+                            })?;
                         emit_stream_batch(
                             py,
                             &cb,
@@ -290,7 +294,7 @@ pub(crate) fn eval_factors_inner(py: Python<'_>, args: EvalFactorsArgs<'_>) -> P
                         )?;
                     }
                 }
-                Err(err) => return Err(map_factor_matrix_err(err)),
+                Err(err) => return Err(err.into_py_err(map_factor_matrix_err)),
             }
         }
 
@@ -313,18 +317,20 @@ pub(crate) fn eval_factors_inner(py: Python<'_>, args: EvalFactorsArgs<'_>) -> P
         batch_size,
         strict,
     };
-    let (outcome, produced): ChunkedEvalBatch = py.detach(|| -> PyResult<_> {
-        let mut lab = checked_lab(&inner_arc)?;
-        let mut records = Vec::with_capacity(candidates.len());
-        let out = lab
-            .eval_factors_chunked(&candidates, &opts, &mut |key, record, syms| {
-                let bytes = record.estimated_heap_bytes();
-                records.push((key, record, syms));
-                Ok(bytes)
-            })
-            .map_err(map_factor_matrix_err)?;
-        Ok((out, records))
-    })?;
+    let (outcome, produced): ChunkedEvalBatch = py
+        .detach(|| {
+            let mut lab = checked_lab_detached(&inner_arc)?;
+            let mut records = Vec::with_capacity(candidates.len());
+            let out = lab
+                .eval_factors_chunked(&candidates, &opts, &mut |key, record, syms| {
+                    let bytes = record.estimated_heap_bytes();
+                    records.push((key, record, syms));
+                    Ok(bytes)
+                })
+                .map_err(DetachedLabError::Lab)?;
+            Ok((out, records))
+        })
+        .map_err(|err: DetachedLabError| err.into_py_err(map_factor_matrix_err))?;
 
     let factors_dict = PyDict::new(py);
     for (key, record, syms) in produced {
@@ -378,7 +384,10 @@ pub(crate) fn factor_from_matrix_raw(args: FactorFromMatrixArgs<'_>) -> PyResult
         already_lagged,
         market,
     } = args;
-    if date_strs.len() != n_dates || codes.len() != n_codes || values.len() != n_dates * n_codes {
+    let cells = n_dates
+        .checked_mul(n_codes)
+        .ok_or_else(|| PyMemoryError::new_err("from_matrix dimensions overflow address space"))?;
+    if date_strs.len() != n_dates || codes.len() != n_codes || values.len() != cells {
         return Err(PyValueError::new_err(format!(
             "values shape ({n_dates}, {n_codes}) does not match dates({}) x codes({})",
             date_strs.len(),
@@ -428,7 +437,12 @@ pub(crate) fn factor_from_matrix_raw(args: FactorFromMatrixArgs<'_>) -> PyResult
         .iter()
         .filter_map(|&c| codes.get(c).cloned())
         .collect();
-    let mut flat = Vec::with_capacity(n_dates * n_codes);
+    let mut flat = Vec::new();
+    flat.try_reserve_exact(cells).map_err(|_| {
+        PyMemoryError::new_err(format!(
+            "from_matrix failed to allocate {cells} cells ({n_dates} x {n_codes})"
+        ))
+    })?;
     for &r in &row_order {
         let row_off = r * n_codes;
         for &c in &col_order {

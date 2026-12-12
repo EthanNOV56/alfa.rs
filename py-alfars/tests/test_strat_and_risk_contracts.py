@@ -9,6 +9,7 @@ independent external oracles and physical future truncation (`lab.audit_truncati
 
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import math
 import time
@@ -1510,4 +1511,160 @@ def test_af062_trial_ledger_governance_and_oos_isolation(tmp_path: Path):
             lr.record_test_unseal(
                 scope_window=("2025-01-01", "2025-12-31"),
                 strategy_fingerprint="strat_fp_2",
+            )
+
+
+def test_production_safety_hardening_ffi_capsule_timestamp_and_strided_regressions():
+    """Track A regression suite: LightGBM param injection, strided int64/int32 group_ids,
+    overflowing .timestamp() floats, misaligned Arrow PyCapsules, and out-of-range Date32.
+    """
+    # 1. Strided & reversed int64/int32 group_ids in solve_kkt match contiguous copies
+    alpha = np.array([0.8, 0.5, 0.2, -0.1, 0.4, 0.1], dtype=np.float64)
+    h_prev = np.full(6, 1.0 / 6.0, dtype=np.float64)
+    lb = np.zeros(6, dtype=np.float64)
+    ub = np.full(6, 0.5, dtype=np.float64)
+
+    g_i64_base = np.array([1, 2, 1, 2, 3, 3], dtype=np.int64)
+    g_i64_rev = g_i64_base[::-1]
+    assert not g_i64_rev.flags["C_CONTIGUOUS"]
+    w_rev = al.solve_kkt(
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        group_ids=g_i64_rev,
+        max_group_weight=0.5,
+    )
+    w_rev_contig = al.solve_kkt(
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        group_ids=np.ascontiguousarray(g_i64_rev),
+        max_group_weight=0.5,
+    )
+    np.testing.assert_allclose(w_rev, w_rev_contig, rtol=1e-12, atol=1e-12)
+
+    g_i64_strided = np.array([1, 99, 2, 99, 1, 99, 2, 99, 3, 99, 3, 99], dtype=np.int64)[::2]
+    assert not g_i64_strided.flags["C_CONTIGUOUS"]
+    w_stride = al.solve_kkt(
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        group_ids=g_i64_strided,
+        max_group_weight=0.5,
+    )
+    w_stride_contig = al.solve_kkt(
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        group_ids=np.ascontiguousarray(g_i64_strided),
+        max_group_weight=0.5,
+    )
+    np.testing.assert_allclose(w_stride, w_stride_contig, rtol=1e-12, atol=1e-12)
+
+    g_i32_rev = g_i64_base.astype(np.int32)[::-1]
+    assert not g_i32_rev.flags["C_CONTIGUOUS"]
+    w_i32_rev = al.solve_kkt(
+        alpha,
+        h_prev,
+        lb,
+        ub,
+        group_ids=g_i32_rev,
+        max_group_weight=0.5,
+    )
+    np.testing.assert_allclose(w_i32_rev, w_rev_contig, rtol=1e-12, atol=1e-12)
+
+    # 2. Overflowing / non-finite / negative .timestamp() float rejected with ValueError
+    class _BadDateTime(dt.datetime):
+        _fake_ts: float = 1e20
+
+        def timestamp(self) -> float:
+            return self._fake_ts
+
+    with al.AlfarsLab.from_env() as env_lab:
+        for bad_ts in (1e20, float("inf"), float("nan"), -1.0, (2**63) / 1e6):
+            bad_dt = _BadDateTime(2024, 1, 2, tzinfo=dt.UTC)
+            bad_dt._fake_ts = bad_ts
+            with pytest.raises(ValueError, match="timestamp"):
+                env_lab.set_cutoff(bad_dt)
+
+    # 3. Malformed and misaligned Arrow PyCapsule rejected cleanly without crash
+    pycapsule_new = ctypes.pythonapi.PyCapsule_New
+    pycapsule_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    pycapsule_new.restype = ctypes.py_object
+
+    class _MisalignedStream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return pycapsule_new(ctypes.c_void_p(1), b"arrow_array_stream", None)
+
+    with pytest.raises(ValueError, match="misaligned"):
+        al.AlfarsLab.from_dataframe(_MisalignedStream())
+
+    class _WrongNameStream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return pycapsule_new(ctypes.c_void_p(16), b"wrong_capsule_name", None)
+
+    with pytest.raises(RuntimeError, match="arrow_array_stream"):
+        al.AlfarsLab.from_dataframe(_WrongNameStream())
+
+    class _NotACapsuleStream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return "not-a-capsule"
+
+    with pytest.raises(TypeError, match="PyCapsule"):
+        al.AlfarsLab.from_dataframe(_NotACapsuleStream())
+
+    # 4. LightGBM parameter injection and out-of-range Arrow Date32 rejected from Python
+    dates = _bday_strs(dt.date(2024, 1, 2), 45)
+    codes = [f"A{i}" for i in range(8)]
+    rows = []
+    for d_idx, d in enumerate(dates):
+        for c_idx, c in enumerate(codes):
+            px = 10.0 + 0.05 * d_idx + 0.2 * math.sin(d_idx * 0.3 + c_idx)
+            rows.append(
+                {
+                    "trade_date": d,
+                    "ts_code": c,
+                    "open": px,
+                    "high": px * 1.01,
+                    "low": px * 0.99,
+                    "close": px,
+                    "vwap": px,
+                    "volume": 1_000.0 + 10.0 * c_idx,
+                }
+            )
+    df = pl.DataFrame(rows)
+    with _make_df_lab(df) as lab:
+        fac = lab.factor.eval("close / ts_delay(close, 1) - 1.0")
+        for bad_params in (
+            {"boosting_type": "gbdt objective=lambdarank"},
+            {"objective": "regression\x00"},
+            {"metric": "l2 objective=lambdarank"},
+        ):
+            with pytest.raises(ValueError):
+                lab.strat.research_lgbm(
+                    [fac],
+                    fit_window=(dates[2], dates[25]),
+                    inference_window=(dates[26], dates[-2]),
+                    n_estimators=4,
+                    lgbm_params=bad_params,
+                )
+
+        # Out-of-range Date32 exceeding chrono::NaiveDate bounds fails closed with ValueError
+        bad_date_df = pl.DataFrame(
+            {
+                "trade_date": pl.Series([200_000_000], dtype=pl.Int32).cast(pl.Date),
+                "ts_code": ["A0"],
+                "val": [1.0],
+            }
+        )
+        with pytest.raises(ValueError, match="Date32"):
+            lab.factor.from_polars(
+                bad_date_df,
+                value_col="val",
+                date_col="trade_date",
+                code_col="ts_code",
             )

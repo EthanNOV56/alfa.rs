@@ -23,7 +23,7 @@ use super::helpers::{
 use super::live_prediction::PyLivePrediction;
 use super::spec::{PyPipeline, book_spec_to_config, external_factor_panels};
 use crate::conversions::{OptArg, lab_err, normalize_naive_date};
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab_detached};
 use crate::opt_spec::PyBookSpec;
 
 /// Typed internal argument bundle for `predict_live_for_lab`.
@@ -178,10 +178,13 @@ pub(crate) fn predict_live_for_lab(
         let py_lab = lab.extract::<PyRef<'_, PyLab>>()?;
         Arc::clone(&py_lab.inner)
     };
-    let (pred, warnings_out) = py.detach(move || {
-        let mut guard = checked_lab(&inner_arc)?;
-        PipelineRunner::predict_live(&mut guard, &spec, &live_opts).map_err(pipeline_lab_err)
-    })?;
+    let (pred, warnings_out) = py
+        .detach(move || {
+            let mut guard = checked_lab_detached(&inner_arc)?;
+            PipelineRunner::predict_live(&mut guard, &spec, &live_opts)
+                .map_err(DetachedLabError::Lab)
+        })
+        .map_err(|err| err.into_py_err(pipeline_lab_err))?;
 
     if !warnings_out.is_empty() {
         let warnings_mod = py.import("warnings")?;

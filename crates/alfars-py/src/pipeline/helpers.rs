@@ -21,7 +21,7 @@ use crate::conversions::{
     canonical_symbol_perm, fmt_trading_day, lab_err, parse_window_pair, permute_matrix_cols,
 };
 use crate::dataspec::PyUniverseSpec;
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab_detached};
 use crate::ns::PyOnlineExpertResult;
 use crate::opt_spec::PyOptResult;
 
@@ -351,7 +351,7 @@ pub(super) fn extract_matrix_with_axes(
                 .collect(),
         };
         let values =
-            permute_matrix_cols(oe.inner.values().to_vec(), n_rows, n_cols, perm.as_deref());
+            permute_matrix_cols(oe.inner.values().to_vec(), n_rows, n_cols, perm.as_deref())?;
         return Ok(RawMatrix {
             dates,
             symbols,
@@ -444,9 +444,10 @@ pub(super) fn eval_universe_mask_raw_direct(
     };
     let name_owned = mask_name.to_string();
     py.detach(move || {
-        let mut lab = checked_lab(&inner)?;
-        eval_universe_mask_raw(&mut lab, &name_owned).map_err(pipeline_lab_err)
+        let mut lab = checked_lab_detached(&inner)?;
+        eval_universe_mask_raw(&mut lab, &name_owned).map_err(DetachedLabError::Lab)
     })
+    .map_err(|err| err.into_py_err(pipeline_lab_err))
 }
 
 pub(super) fn opt_window_to_naive_pair(

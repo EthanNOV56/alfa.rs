@@ -55,20 +55,27 @@ pub(super) fn parse_mode(mode: &str) -> PyResult<alfars_lab::execution::t2_weigh
     }
 }
 
-pub(crate) fn resolve_cutoff(
-    lab: &alfars_lab::AlfarsLab,
-    cutoff: Option<&Bound<'_, PyAny>>,
-    ctx: &str,
-) -> PyResult<Timestamp> {
+pub(crate) fn parse_opt_cutoff(cutoff: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Timestamp>> {
     match cutoff {
         Some(c) if !c.is_none() => {
             let d = naive_date_to_temporal(normalize_naive_date(c, "cutoff")?)?;
             let micros = u64::from(d.days() + 1)
                 .checked_mul(86_400_000_000)
                 .ok_or_else(|| PyValueError::new_err("cutoff overflow"))?;
-            Ok(Timestamp::from_micros(micros))
+            Ok(Some(Timestamp::from_micros(micros)))
         }
-        _ => lab.epoch_snapshot().map(|(ts, _)| ts).ok_or_else(|| {
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn resolve_parsed_cutoff(
+    lab: &alfars_lab::AlfarsLab,
+    parsed: Option<Timestamp>,
+    ctx: &str,
+) -> PyResult<Timestamp> {
+    match parsed {
+        Some(ts) => Ok(ts),
+        None => lab.epoch_snapshot().map(|(ts, _)| ts).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "{ctx} requires cutoff (call lab.set_cutoff(...) or pass cutoff=)"
             ))

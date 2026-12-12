@@ -1,7 +1,7 @@
 //! 1D/2D NumPy & sequence extractors, JSON-to-Python dict projection, and
 //! shared canonical symbol permutation helpers.
 
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyModule, PyString};
 
@@ -35,14 +35,23 @@ pub(crate) fn permute_matrix_cols(
     n_rows: usize,
     n_cols: usize,
     perm: Option<&[usize]>,
-) -> Vec<f64> {
+) -> PyResult<Vec<f64>> {
     let Some(order) = perm else {
-        return values;
+        return Ok(values);
     };
     if n_rows == 0 || n_cols == 0 {
-        return values;
+        return Ok(values);
     }
-    let mut out = vec![f64::NAN; n_rows * n_cols];
+    let cells = n_rows.checked_mul(n_cols).ok_or_else(|| {
+        PyMemoryError::new_err("matrix permutation dimensions overflow address space")
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cells).map_err(|_| {
+        PyMemoryError::new_err(format!(
+            "matrix permutation failed to allocate {cells} cells ({n_rows} x {n_cols})"
+        ))
+    })?;
+    out.resize(cells, f64::NAN);
     for r in 0..n_rows {
         let off = r * n_cols;
         for (new_c, &old_c) in order.iter().enumerate() {
@@ -51,7 +60,7 @@ pub(crate) fn permute_matrix_cols(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn extract_initial_weights(
@@ -202,10 +211,15 @@ pub(crate) fn extract_1d_u64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec
 }
 
 pub(crate) fn extract_1d_i64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<i64>> {
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a 1D integer array or sequence"
+        )));
+    }
     if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<i64>>() {
-        Ok(arr.as_slice()?.to_vec())
+        Ok(arr.as_array().iter().copied().collect())
     } else if let Ok(arr) = obj.extract::<numpy::PyReadonlyArray1<i32>>() {
-        Ok(arr.as_slice()?.iter().map(|&v| i64::from(v)).collect())
+        Ok(arr.as_array().iter().map(|&v| i64::from(v)).collect())
     } else if let Ok(v) = obj.extract::<Vec<i64>>() {
         Ok(v)
     } else {

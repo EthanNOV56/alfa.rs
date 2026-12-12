@@ -12,8 +12,8 @@ use alfars_lab::LabError;
 
 use super::parse::{
     BacktestArgs, ResolvedBacktestExec, default_fee_for_schedule, extract_execution_spec,
-    parse_execution, parse_extra_lag_sessions, parse_lot_rounding, parse_mode, parse_tier, pick,
-    resolve_cutoff,
+    parse_execution, parse_extra_lag_sessions, parse_lot_rounding, parse_mode, parse_opt_cutoff,
+    parse_tier, pick, resolve_parsed_cutoff,
 };
 use crate::conversions::{
     OptArg, expand_tilde, explicit_report_to_py_dict, extract_signal_matrix, lab_err,
@@ -49,15 +49,7 @@ fn run_closed_loop_opt_dict(
     } = args;
     let (dates, instruments, values, valid_mask, outside_participation, lag_sessions) =
         extract_signal_matrix(signal, "opt.backtest")?;
-    let mut lab = checked_lab(&lab_ref.inner)?;
-    let symbols =
-        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
-    let research_cutoff = resolve_cutoff(&lab, exec.cutoff, "opt.backtest")?;
-    let eff_bytes = exec
-        .max_bytes
-        .or_else(|| lab.budget_max_bytes())
-        .unwrap_or(4_294_967_296);
-    let eff_threads = exec.max_threads.or_else(|| lab.budget_max_threads());
+    let parsed_cutoff = parse_opt_cutoff(exec.cutoff)?;
     let exec_val = parse_execution(exec.execution)?;
     let fee_schedule_val = parse_fee_schedule(exec.fee_schedule)?;
     let limit_rule_val = parse_limit_rule(exec.limit_rule)?;
@@ -87,6 +79,15 @@ fn run_closed_loop_opt_dict(
     } else {
         dates.clone()
     };
+    let mut lab = checked_lab(&lab_ref.inner)?;
+    let symbols =
+        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+    let research_cutoff = resolve_parsed_cutoff(&lab, parsed_cutoff, "opt.backtest")?;
+    let eff_bytes = exec
+        .max_bytes
+        .or_else(|| lab.budget_max_bytes())
+        .unwrap_or(4_294_967_296);
+    let eff_threads = exec.max_threads.or_else(|| lab.budget_max_threads());
     let contract_multipliers = lab
         .resolve_contract_multipliers_for_request(
             &exec.contract_multiplier,
@@ -157,6 +158,7 @@ fn run_closed_loop_opt_dict(
         LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
         other => lab_err(other),
     })?;
+    drop(lab);
     let py_obj = explicit_report_to_py_dict(py, &out.report)?;
     let dict = py_obj.bind(py).cast::<PyDict>()?;
     let n_d = out.report.dates.len();
@@ -214,6 +216,14 @@ fn run_signal_backtest_dict(
             "signal backtest requires lag_sessions == 1, got {lag_sessions}"
         )));
     }
+    let parsed_cutoff = parse_opt_cutoff(exec.cutoff)?;
+    let tier_val = parse_tier(tier)?;
+    let exec_val = parse_execution(exec.execution)?;
+    let fee_schedule_val = parse_fee_schedule(exec.fee_schedule)?;
+    let sizing_val = parse_explicit_sizing(sizing)?;
+    let limit_rule_val = parse_limit_rule(exec.limit_rule)?;
+    let lot_rounding_val = parse_lot_rounding(exec.lot_rounding)?;
+    let slippage_val = parse_slippage_model(exec.slippage_model, exec.impact_bps, exec.adv_floor)?;
     let mut lab = checked_lab(&lab_ref.inner)?;
     let symbols =
         alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
@@ -225,9 +235,7 @@ fn run_signal_backtest_dict(
         min_score,
         fallback,
     };
-    let tier_val = parse_tier(tier)?;
-    let exec_val = parse_execution(exec.execution)?;
-    let research_cutoff = resolve_cutoff(&lab, exec.cutoff, "backtest")?;
+    let research_cutoff = resolve_parsed_cutoff(&lab, parsed_cutoff, "backtest")?;
     let (dates, values, valid_mask, outside_participation) = if let Some((i0, i1)) =
         resolve_backtest_window(&dates, exec.window.as_ref(), research_cutoff)?
     {
@@ -244,16 +252,11 @@ fn run_signal_backtest_dict(
     } else {
         (dates, values, valid_mask, outside_participation)
     };
-    let fee_schedule_val = parse_fee_schedule(exec.fee_schedule)?;
     let eff_bytes = exec
         .max_bytes
         .or_else(|| lab.budget_max_bytes())
         .unwrap_or(4_294_967_296);
     let eff_threads = exec.max_threads.or_else(|| lab.budget_max_threads());
-    let sizing_val = parse_explicit_sizing(sizing)?;
-    let limit_rule_val = parse_limit_rule(exec.limit_rule)?;
-    let lot_rounding_val = parse_lot_rounding(exec.lot_rounding)?;
-    let slippage_val = parse_slippage_model(exec.slippage_model, exec.impact_bps, exec.adv_floor)?;
     let contract_multipliers = lab
         .resolve_contract_multipliers_for_request(
             &exec.contract_multiplier,
@@ -320,6 +323,7 @@ fn run_signal_backtest_dict(
         LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
         other => lab_err(other),
     })?;
+    drop(lab);
     explicit_report_to_py_dict(py, &report)
 }
 
@@ -358,17 +362,18 @@ fn run_explicit_weights_dict(
         skip_rebalance,
         exec,
     } = args;
+    let parsed_cutoff = parse_opt_cutoff(exec.cutoff)?;
+    let tier_val = parse_tier(tier)?;
+    let mode_val = parse_mode(mode)?;
+    let exec_val = parse_execution(exec.execution)?;
+    let fee_schedule_val = parse_fee_schedule(exec.fee_schedule)?;
     let mut lab = checked_lab(&lab_ref.inner)?;
     let eff_bytes = exec
         .max_bytes
         .or_else(|| lab.budget_max_bytes())
         .unwrap_or(4_294_967_296);
     let eff_threads = exec.max_threads.or_else(|| lab.budget_max_threads());
-    let tier_val = parse_tier(tier)?;
-    let mode_val = parse_mode(mode)?;
-    let exec_val = parse_execution(exec.execution)?;
-    let fee_schedule_val = parse_fee_schedule(exec.fee_schedule)?;
-    let research_cutoff = resolve_cutoff(&lab, exec.cutoff, "backtest")?;
+    let research_cutoff = resolve_parsed_cutoff(&lab, parsed_cutoff, "backtest")?;
 
     let mut code_ids = Vec::with_capacity(codes.len());
     for code in &codes {
@@ -408,7 +413,10 @@ fn run_explicit_weights_dict(
     }
     let n_dates = parsed_dates.len();
     let n_codes = codes.len();
-    if weights_flat.len() != n_dates * n_codes {
+    let cells = n_dates.checked_mul(n_codes).ok_or_else(|| {
+        PyMemoryError::new_err("weights matrix dimensions overflow address space")
+    })?;
+    if weights_flat.len() != cells {
         return Err(PyValueError::new_err(
             "weights must be dates × codes (row-major)",
         ));
@@ -425,7 +433,12 @@ fn run_explicit_weights_dict(
     let aligned = if identity_order {
         weights_flat
     } else {
-        let mut out = Vec::with_capacity(n_dates * n_codes);
+        let mut out = Vec::new();
+        out.try_reserve_exact(cells).map_err(|_| {
+            PyMemoryError::new_err(format!(
+                "failed to allocate aligned weights buffer ({n_dates} x {n_codes})"
+            ))
+        })?;
         for t in 0..n_dates {
             let off = t * n_codes;
             for &idx in &order {
@@ -440,7 +453,7 @@ fn run_explicit_weights_dict(
         ));
     }
     let aligned_outside: Option<Vec<bool>> = if let Some(raw_out) = outside_flat {
-        if raw_out.len() != n_dates * n_codes {
+        if raw_out.len() != cells {
             return Err(PyValueError::new_err(
                 "outside_participation must be dates × codes (row-major)",
             ));
@@ -448,7 +461,12 @@ fn run_explicit_weights_dict(
         if identity_order {
             Some(raw_out)
         } else {
-            let mut out = Vec::with_capacity(n_dates * n_codes);
+            let mut out = Vec::new();
+            out.try_reserve_exact(cells).map_err(|_| {
+                PyMemoryError::new_err(format!(
+                    "failed to allocate aligned outside_participation buffer ({n_dates} x {n_codes})"
+                ))
+            })?;
             for t in 0..n_dates {
                 let off = t * n_codes;
                 for &idx in &order {
@@ -552,6 +570,7 @@ fn run_explicit_weights_dict(
             LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
             other => lab_err(other),
         })?;
+    drop(lab);
     explicit_report_to_py_dict(py, &report)
 }
 

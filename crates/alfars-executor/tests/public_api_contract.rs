@@ -92,9 +92,9 @@ fn public_cost_and_tradability_contract() {
 #[test]
 fn public_account_lifecycle_and_snapshots_contract() {
     let mut acct = Account::new(AccountId(7));
-    acct.seed_cash(50_000.0);
+    acct.seed_cash(50_000.0).unwrap();
 
-    let snap0: AccountSnapshot = acct.snapshot();
+    let snap0: AccountSnapshot = acct.snapshot().unwrap();
     assert_eq!(snap0.account, AccountId(7));
     assert_eq!(snap0.cash.cash, 50_000.0);
     assert_eq!(snap0.version, 0);
@@ -129,7 +129,7 @@ fn public_account_lifecycle_and_snapshots_contract() {
         acct.apply(&[bad_sell], Timestamp::from_micros(20_000)),
         Err(ExecError::InsufficientPosition)
     );
-    assert_eq!(acct.snapshot().version, 1);
+    assert_eq!(acct.snapshot().unwrap().version, 1);
 
     // Partial sell succeeds and updates cash + net position.
     let sell = Fill {

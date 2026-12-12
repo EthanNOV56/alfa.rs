@@ -547,17 +547,42 @@ impl ResearchLgbmParams {
     }
 
     pub fn validate(&self) -> Result<(), StratError> {
+        if !matches!(self.boosting_type.as_str(), "gbdt" | "dart" | "goss" | "rf") {
+            return Err(invalid(format!(
+                "LightGBM boosting_type {:?} is unsupported (expected 'gbdt', 'dart', 'goss', or 'rf')",
+                self.boosting_type
+            )));
+        }
+        if self.objective.is_empty()
+            || !self
+                .objective
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(invalid(format!(
+                "LightGBM objective {:?} must be non-empty and contain only [A-Za-z0-9_]",
+                self.objective
+            )));
+        }
         if is_banned_ranking_token(&self.objective) {
             return Err(invalid(format!(
                 "LightGBM ranking objective {:?} is unsupported (no query groups and LightGBM C++ DCGCalculator global state is not thread-safe)",
                 self.objective
             )));
         }
-        for token in self
-            .metric
-            .split(|c: char| c == ',' || c.is_ascii_whitespace())
-            .filter(|t| !t.is_empty())
+        if self.metric.is_empty()
+            || !self
+                .metric
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b',')
+            || self.metric.split(',').any(str::is_empty)
         {
+            return Err(invalid(format!(
+                "LightGBM metric {:?} must be non-empty comma-separated [A-Za-z0-9_] tokens",
+                self.metric
+            )));
+        }
+        for token in self.metric.split(',') {
             if is_banned_ranking_token(token) {
                 return Err(invalid(format!(
                     "LightGBM ranking metric token {token:?} in {:?} is unsupported (no query groups and LightGBM C++ DCGCalculator global state is not thread-safe)",
@@ -621,8 +646,12 @@ impl ResearchLgbmParams {
                 "the safe lightgbm3 Dataset path requires max_bin=255",
             ));
         }
-        if self.num_threads == 0 {
-            return Err(invalid("LightGBM num_threads must be >= 1"));
+        if self.num_threads == 0 || self.num_threads > i32::MAX as usize {
+            return Err(invalid(format!(
+                "LightGBM num_threads must be in [1, {}] (got {})",
+                i32::MAX,
+                self.num_threads
+            )));
         }
         if is_multiclass_objective(&self.objective) {
             match self.num_class {
@@ -1322,5 +1351,66 @@ mod tests {
         // Nested object rejected
         let bad_nested = BTreeMap::from([("bad".to_string(), serde_json::json!({"a": 1}))]);
         assert!(json_lgbm_params_to_string_map(&bad_nested).is_err());
+    }
+
+    #[test]
+    fn research_params_reject_parameter_injection_and_nul_bytes() {
+        for valid_bt in ["gbdt", "dart", "goss", "rf"] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.apply_overrides(&BTreeMap::from([("boosting_type".into(), valid_bt.into())]))
+                .unwrap();
+            assert_eq!(p.boosting_type, valid_bt);
+        }
+
+        for bad_bt in [
+            "gbdt objective=lambdarank",
+            "gbdt\0",
+            "gbdt metric=ndcg",
+            "unknown",
+            "",
+        ] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            assert!(
+                matches!(
+                    p.apply_overrides(&BTreeMap::from([("boosting_type".into(), bad_bt.into())])),
+                    Err(StratError::InvalidRequest { .. })
+                ),
+                "expected boosting_type {bad_bt:?} to be rejected"
+            );
+        }
+
+        for bad_obj in [
+            "",
+            "regression\0",
+            "regression metric=ndcg",
+            "regression=1",
+            "\"regression\"",
+            "regression;foo",
+        ] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.objective = bad_obj.into();
+            assert!(
+                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
+                "expected objective {bad_obj:?} to be rejected"
+            );
+        }
+
+        for bad_metric in [
+            "",
+            "l2\0",
+            "l2 objective=lambdarank",
+            "l2=1",
+            "l2,",
+            ",l2",
+            "l2,,rmse",
+            "\"l2\"",
+        ] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.metric = bad_metric.into();
+            assert!(
+                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
+                "expected metric {bad_metric:?} to be rejected"
+            );
+        }
     }
 }

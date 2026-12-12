@@ -189,6 +189,54 @@ fn lane1_official_supersedes_forecast_and_stale_rejected() {
 }
 
 #[test]
+fn cloned_calendar_set_has_isolated_staleness_generation() {
+    let mut set_a = CalendarSet::new();
+    set_a
+        .insert(facts(
+            CalendarKind::Trading,
+            "CN",
+            CalendarVersion::Forecast,
+            vec![trading_day(
+                "2024-01-02",
+                &[("2024-01-02T09:30:00", "2024-01-02T15:00:00")],
+            )],
+        ))
+        .unwrap();
+
+    let set_b = set_a.clone();
+    let sem_a = CalendarSemantics::new(&set_a).unwrap();
+    let sem_b = CalendarSemantics::new(&set_b).unwrap();
+
+    set_a
+        .insert(facts(
+            CalendarKind::Trading,
+            "CN",
+            CalendarVersion::Official,
+            vec![trading_day(
+                "2024-01-02",
+                &[("2024-01-02T09:30:00", "2024-01-02T15:00:00")],
+            )],
+        ))
+        .unwrap();
+
+    // Mutating clone A invalidates semantics derived from A...
+    assert_eq!(
+        sem_a.check_fresh(),
+        Err(TemporalError::StaleCalendar {
+            have: CalendarVersion::Forecast,
+            current: CalendarVersion::Official,
+        })
+    );
+    // ...but leaves semantics derived from CoW-forked clone B fresh and usable.
+    assert!(sem_b.check_fresh().is_ok());
+    assert_eq!(sem_b.version(), CalendarVersion::Forecast);
+    assert_eq!(
+        sem_b.trading_date_of(t("2024-01-02T10:00:00")).unwrap(),
+        td("2024-01-02")
+    );
+}
+
+#[test]
 fn lane1_calendar_set_assembly_rules_and_order_independence() {
     let mut set = CalendarSet::new();
     // Inserting Publication before Trading must succeed (order-independent).

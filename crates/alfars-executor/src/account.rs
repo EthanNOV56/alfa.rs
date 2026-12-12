@@ -55,17 +55,12 @@ impl Account {
             .map_err(|_| ExecError::Internal("account state mutex poisoned".into()))
     }
 
-    fn lock_state_recover(&self) -> MutexGuard<'_, AccountState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) // prod-check: allow-poison-recover
-    }
-
     /// Set starting cash and NAV balance (`amount` in account currency).
-    pub fn seed_cash(&self, amount: f64) {
-        let mut st = self.lock_state_recover();
+    pub fn seed_cash(&self, amount: f64) -> Result<(), ExecError> {
+        let mut st = self.lock_state()?;
         st.cash.cash = amount;
         st.nav = amount;
+        Ok(())
     }
 
     /// Atomically apply a batch of signed execution `fills` at timestamp `at`.
@@ -124,16 +119,16 @@ impl Account {
     }
 
     /// Return an immutable point-in-time [`AccountSnapshot`] copy.
-    pub fn snapshot(&self) -> AccountSnapshot {
-        let st = self.lock_state_recover();
-        AccountSnapshot {
+    pub fn snapshot(&self) -> Result<AccountSnapshot, ExecError> {
+        let st = self.lock_state()?;
+        Ok(AccountSnapshot {
             account: st.account,
             at: st.at,
             cash: st.cash.clone(),
             positions: st.positions.clone(),
             nav: st.nav,
             version: st.version,
-        }
+        })
     }
 
     /// Build a validated three-tier [`TieredAccountSnapshot`] at `at` incorporating
@@ -201,7 +196,7 @@ mod lane4_tests {
 
     fn account(id: u64) -> Account {
         let a = Account::new(AccountId(id));
-        a.seed_cash(100_000.0);
+        a.seed_cash(100_000.0).unwrap();
         a
     }
 
@@ -235,13 +230,30 @@ mod lane4_tests {
     #[test]
     fn account_snapshot_immutable() {
         let mut a = account(1);
-        let s1 = a.snapshot();
+        let s1 = a.snapshot().unwrap();
         a.apply(&[one_fill(10.0, 10.0)], Timestamp(1)).unwrap();
-        let s2 = a.snapshot();
+        let s2 = a.snapshot().unwrap();
         assert_ne!(s1.version, s2.version);
         let mut s1c = s1.clone();
         s1c.nav = -999.0;
         assert!(a.state.lock().unwrap().nav != -999.0);
+    }
+
+    #[test]
+    fn poisoned_account_fails_closed() {
+        let acct = account(99);
+        let state_ref = Arc::clone(&acct.state);
+        let handle = std::thread::spawn(move || {
+            let _guard = state_ref.lock().unwrap();
+            panic!("intentional mutex poison");
+        });
+        assert!(handle.join().is_err());
+        assert!(matches!(acct.seed_cash(500.0), Err(ExecError::Internal(_))));
+        assert!(matches!(acct.snapshot(), Err(ExecError::Internal(_))));
+        assert!(matches!(
+            acct.to_account_snapshot(Timestamp(1)),
+            Err(ExecError::Internal(_))
+        ));
     }
 
     #[test]

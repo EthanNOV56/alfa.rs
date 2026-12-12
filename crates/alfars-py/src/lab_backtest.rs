@@ -7,6 +7,7 @@ mod single;
 
 pub(crate) use batch::{backtest_many_impl, benchmark_impl};
 pub(crate) use parse::{
-    BacktestArgs, BenchmarkArgs, default_fee_for_schedule, parse_execution, resolve_cutoff,
+    BacktestArgs, BenchmarkArgs, default_fee_for_schedule, parse_execution, parse_opt_cutoff,
+    resolve_parsed_cutoff,
 };
 pub(crate) use single::backtest_impl;

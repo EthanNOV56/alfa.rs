@@ -24,6 +24,30 @@ fn model_error(context: &str, error: impl std::fmt::Display) -> StratError {
     }
 }
 
+fn validate_predict_shape(
+    n_rows: usize,
+    n_classes: i32,
+    context: &str,
+) -> Result<usize, StratError> {
+    if n_rows == 0 || n_rows > i32::MAX as usize {
+        return Err(invalid(format!(
+            "{context} row count {n_rows} must be in 1..={}",
+            i32::MAX
+        )));
+    }
+    let classes = usize::try_from(n_classes)
+        .ok()
+        .filter(|&k| k > 0)
+        .ok_or_else(|| invalid(format!("{context} class count {n_classes} must be > 0")))?;
+    let total = n_rows
+        .checked_mul(classes)
+        .ok_or_else(|| invalid(format!("{context} output size overflow")))?;
+    if total > i64::MAX as usize {
+        return Err(invalid(format!("{context} output size exceeds i64::MAX")));
+    }
+    Ok(classes)
+}
+
 /// Restored once for bounded, read-only fitted-period prediction blocks.
 pub struct FittedLgbmPredictor {
     booster: Booster,
@@ -38,6 +62,9 @@ impl FittedLgbmPredictor {
     }
 
     pub fn new(model_bytes: &[u8], features: usize) -> Result<Self, StratError> {
+        if model_bytes.contains(&0) {
+            return Err(invalid("model text contains embedded NUL byte"));
+        }
         let description = std::str::from_utf8(model_bytes)
             .map_err(|error| model_error("model UTF-8 decode", error))?;
         let booster = Booster::from_string(description)
@@ -53,6 +80,7 @@ impl FittedLgbmPredictor {
             return Err(invalid("fitted prediction block shape is invalid"));
         }
         let n_rows = values.len() / self.features;
+        let _ = validate_predict_shape(n_rows, self.booster.num_classes(), "fitted prediction")?;
         let predictions = self
             .booster
             .predict_with_params(
@@ -184,6 +212,26 @@ pub fn fit_predict_research(
             "native LightGBM training/prediction shape is invalid",
         ));
     }
+    if !labels.iter().all(|v| v.is_finite()) {
+        return Err(invalid("LightGBM training labels must be finite"));
+    }
+    if labels.len() > i32::MAX as usize {
+        return Err(invalid("LightGBM training row count exceeds i32"));
+    }
+    let n_inf_rows = inference_features.len() / feature_count;
+    if n_inf_rows > i32::MAX as usize {
+        return Err(invalid("LightGBM inference row count exceeds i32"));
+    }
+    if let Some(fit_x) = fitted_features
+        && !fit_x.is_empty()
+    {
+        if !fit_x.len().is_multiple_of(feature_count) {
+            return Err(invalid("native LightGBM fitted_features shape is invalid"));
+        }
+        if fit_x.len() / feature_count > i32::MAX as usize {
+            return Err(invalid("LightGBM fitted row count exceeds i32"));
+        }
+    }
     if let Some(ref mc) = params.monotone_constraints
         && mc.len() != feature_count
     {
@@ -214,10 +262,10 @@ pub fn fit_predict_research(
     let json = params.to_booster_json();
     let booster = Booster::train(dataset, &json).map_err(|error| model_error("training", error))?;
     let pred_params = format!("num_threads={}", params.num_threads);
+    let _ = validate_predict_shape(n_inf_rows, booster.num_classes(), "inference prediction")?;
     let raw_predictions = booster
         .predict_with_params(inference_features, width, true, &pred_params)
         .map_err(|error| model_error("prediction", error))?;
-    let n_inf_rows = inference_features.len() / feature_count;
     let predictions = if let Some(k) = multiclass_k {
         reduce_multiclass_probs(&raw_predictions, n_inf_rows, k)?
     } else {
@@ -234,16 +282,19 @@ pub fn fit_predict_research(
         if fit_x.is_empty() {
             Some(Vec::new())
         } else {
-            if !fit_x.len().is_multiple_of(feature_count) {
-                return Err(invalid("native LightGBM fitted_features shape is invalid"));
-            }
+            let n_fit_rows = fit_x.len() / feature_count;
+            let _ = validate_predict_shape(n_fit_rows, booster.num_classes(), "fitted prediction")?;
             let raw_fp = booster
                 .predict_with_params(fit_x, width, true, &pred_params)
                 .map_err(|error| model_error("fitted prediction", error))?;
-            let n_fit_rows = fit_x.len() / feature_count;
             let fp = if let Some(k) = multiclass_k {
                 reduce_multiclass_probs(&raw_fp, n_fit_rows, k)?
             } else {
+                if raw_fp.len() != n_fit_rows || !raw_fp.iter().all(|value| value.is_finite()) {
+                    return Err(StratError::Model {
+                        detail: "native LightGBM fitted predictions are invalid".into(),
+                    });
+                }
                 raw_fp
             };
             Some(fp)
@@ -293,9 +344,10 @@ pub fn fit_native_columns(
         });
     }
     let (model_bytes, feature_importance) = train_columns_raw(declaration, columns, rows, labels)?;
-    let predictor = FittedLgbmPredictor::new(&model_bytes, columns.features())?;
+    let features = feature_importance.len();
+    let predictor = FittedLgbmPredictor::new(&model_bytes, features)?;
     let serialized = predictor.model_text()?;
-    let restored = FittedLgbmPredictor::new(serialized.as_bytes(), columns.features())?;
+    let restored = FittedLgbmPredictor::new(serialized.as_bytes(), features)?;
     let mut predictions = Vec::new();
     predictions
         .try_reserve_exact(inference.len())
@@ -663,5 +715,33 @@ mod tests {
                 )]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn booster_rejects_embedded_nul_non_finite_labels_and_shape_overflow() {
+        assert!(matches!(
+            FittedLgbmPredictor::new(b"tree\0corrupt", 2),
+            Err(StratError::InvalidRequest { .. })
+        ));
+
+        let params = ResearchLgbmParams::defaults(4);
+        let train_x = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        let inf_x = vec![0.1, 0.2];
+        for bad_labels in [
+            vec![0.1_f32, f32::NAN, 0.3],
+            vec![0.1_f32, f32::INFINITY, 0.3],
+            vec![f32::NEG_INFINITY, 0.2, 0.3],
+        ] {
+            assert!(matches!(
+                fit_predict_research(&params, &train_x, &bad_labels, &inf_x, None, 2),
+                Err(StratError::InvalidRequest { .. })
+            ));
+        }
+
+        assert!(validate_predict_shape(0, 1, "test").is_err());
+        assert!(validate_predict_shape(i32::MAX as usize + 1, 1, "test").is_err());
+        assert!(validate_predict_shape(10, 0, "test").is_err());
+        assert!(validate_predict_shape(10, -1, "test").is_err());
+        assert_eq!(validate_predict_shape(10, 3, "test").unwrap(), 3);
     }
 }

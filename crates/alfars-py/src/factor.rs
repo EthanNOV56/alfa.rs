@@ -1,12 +1,12 @@
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use alfars_lab::FactorValueRecord;
 
-use super::conversions::{canonical_symbol_perm, fmt_trading_day};
+use super::conversions::{canonical_symbol_perm, fmt_trading_day, permute_matrix_cols};
 
 /// Evaluated point-in-time factor panel carrying causal values, provenance, and canonical symbol axes.
 #[pyclass(name = "Factor", from_py_object)]
@@ -161,23 +161,8 @@ impl PyFactor {
             .iter()
             .map(|value| value.unwrap_or(f64::NAN))
             .collect();
-        let values = match self.canonical_col_order() {
-            None => raw_values,
-            Some(order) => {
-                let mut permuted = vec![f64::NAN; dates * instruments];
-                for r in 0..dates {
-                    let off = r * instruments;
-                    for (new_c, &old_c) in order.iter().enumerate() {
-                        if let (Some(dst), Some(&val)) =
-                            (permuted.get_mut(off + new_c), raw_values.get(off + old_c))
-                        {
-                            *dst = val;
-                        }
-                    }
-                }
-                permuted
-            }
-        };
+        let perm = self.canonical_col_order();
+        let values = permute_matrix_cols(raw_values, dates, instruments, perm.as_deref())?;
         let matrix = Array2::from_shape_vec((dates, instruments), values).map_err(|error| {
             PyRuntimeError::new_err(format!("factor value panel shape is invalid: {error}"))
         })?;
@@ -330,28 +315,20 @@ impl PyFactor {
             .iter()
             .map(|v| v.unwrap_or(f64::NAN))
             .collect();
-        let raw_vals = match perm {
-            None => raw_vals_unpermuted,
-            Some(order) => {
-                let mut permuted = vec![f64::NAN; n_dates * n_cols];
-                for r in 0..n_dates {
-                    let off = r * n_cols;
-                    for (new_c, &old_c) in order.iter().enumerate() {
-                        if let (Some(dst), Some(&val)) = (
-                            permuted.get_mut(off + new_c),
-                            raw_vals_unpermuted.get(off + old_c),
-                        ) {
-                            *dst = val;
-                        }
-                    }
-                }
-                permuted
-            }
-        };
+        let raw_vals = permute_matrix_cols(raw_vals_unpermuted, n_dates, n_cols, perm.as_deref())?;
         if lag_shift == 0 {
             return Ok((date_strs, col_names, raw_vals));
         }
-        let mut shifted = vec![f64::NAN; n_dates * n_cols];
+        let cells = n_dates.checked_mul(n_cols).ok_or_else(|| {
+            PyMemoryError::new_err("factor aligned matrix dimensions overflow address space")
+        })?;
+        let mut shifted = Vec::new();
+        shifted.try_reserve_exact(cells).map_err(|_| {
+            PyMemoryError::new_err(format!(
+                "factor aligned matrix failed to allocate {cells} cells ({n_dates} x {n_cols})"
+            ))
+        })?;
+        shifted.resize(cells, f64::NAN);
         for r in 0..n_dates.saturating_sub(lag_shift) {
             let src_start = (r + lag_shift) * n_cols;
             let dst_start = r * n_cols;

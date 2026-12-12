@@ -39,6 +39,22 @@ pub(crate) struct PyFactorBoardServer {
     store_dir: PathBuf,
 }
 
+impl Drop for PyFactorBoardServer {
+    fn drop(&mut self) {
+        let mut pending = self.inner.lock().ok().and_then(|mut guard| guard.take());
+        if pending.is_some() {
+            let _ = Python::try_attach(|py| {
+                if let Some(srv) = pending.take() {
+                    py.detach(move || srv.stop());
+                }
+            });
+            if let Some(srv) = pending {
+                srv.stop();
+            }
+        }
+    }
+}
+
 impl PyFactorBoardServer {
     fn from_running(server: FactorBoardServer) -> Self {
         let host = server.host().to_string();

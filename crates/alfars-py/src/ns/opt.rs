@@ -27,7 +27,10 @@ use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
 
 fn resolve_budget_bytes(lab: &alfars_lab::AlfarsLab, explicit: Option<usize>) -> usize {
     explicit
-        .or_else(|| lab.budget_max_bytes().map(|b| b as usize))
+        .or_else(|| {
+            lab.budget_max_bytes()
+                .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+        })
         .unwrap_or(4 << 30)
 }
 

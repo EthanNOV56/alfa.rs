@@ -33,7 +33,7 @@ use crate::LookaheadError;
 use crate::arrow_bridge::{record_batch_to_pandas, record_batch_to_polars};
 use crate::conversions::lab_err;
 use crate::dataspec::{PyTableSource, extract_source_ref};
-use crate::lab::{PyLab, checked_lab};
+use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::opt_spec::PyOptResult;
 use crate::reports::PyExecutionSpec;
 
@@ -627,16 +627,20 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     };
 
     let is_intraday = intraday_mode.is_some();
-    let outcome = py.detach(move || {
-        let mut guard = checked_lab(&inner_arc)?;
-        PipelineRunner::run_pseudo_prod(&mut guard, &spec, &req).map_err(|err| {
-            if is_intraday && matches!(err, alfars_lab::LabError::Internal(_)) {
-                map_intraday_err(err)
-            } else {
-                pipeline_lab_err(err)
-            }
+    let outcome = py
+        .detach(move || {
+            let mut guard = checked_lab_detached(&inner_arc)?;
+            PipelineRunner::run_pseudo_prod(&mut guard, &spec, &req).map_err(DetachedLabError::Lab)
         })
-    })?;
+        .map_err(|err| {
+            err.into_py_err(|lab_error| {
+                if is_intraday && matches!(lab_error, alfars_lab::LabError::Internal(_)) {
+                    map_intraday_err(lab_error)
+                } else {
+                    pipeline_lab_err(lab_error)
+                }
+            })
+        })?;
 
     Ok(PyPseudoProdResult { inner: outcome })
 }
@@ -817,10 +821,12 @@ pub(crate) fn audit_parity_for_lab<'py>(
     };
 
     let spec = pipe_clone.spec;
-    let ParityAuditOutcome { parity, .. } = py.detach(move || {
-        let mut guard = checked_lab(&inner_arc)?;
-        PipelineRunner::audit_parity_for_lab(&mut guard, &spec, &parity_opts)
-            .map_err(pipeline_lab_err)
-    })?;
+    let ParityAuditOutcome { parity, .. } = py
+        .detach(move || {
+            let mut guard = checked_lab_detached(&inner_arc)?;
+            PipelineRunner::audit_parity_for_lab(&mut guard, &spec, &parity_opts)
+                .map_err(DetachedLabError::Lab)
+        })
+        .map_err(|err| err.into_py_err(pipeline_lab_err))?;
     parity_report_to_py_dict(py, &parity)
 }

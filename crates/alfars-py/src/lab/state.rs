@@ -44,23 +44,58 @@ pub(crate) struct PyLab {
 
 impl Drop for PyLab {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.research_server.lock()
-            && let Some(handle) = guard.take()
-        {
-            let _ = handle.stop_and_join();
+        let mut pending = self
+            .research_server
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if pending.is_some() {
+            let _ = Python::try_attach(|py| {
+                if let Some(handle) = pending.take() {
+                    py.detach(move || {
+                        let _ = handle.stop_and_join();
+                    });
+                }
+            });
+            if let Some(handle) = pending {
+                let _ = handle.stop_and_join();
+            }
         }
     }
 }
 
-/// All namespaces and verbs use this shared gate, including handles retained after close.
-pub(crate) fn checked_lab(owner: &Mutex<AlfarsLab>) -> PyResult<MutexGuard<'_, AlfarsLab>> {
-    let guard = owner
-        .lock()
-        .map_err(|_| PyRuntimeError::new_err("Lab resource lock is poisoned"))?;
+/// Pure-Rust error returned from `py.detach(...)` closures so `MutexGuard<AlfarsLab>`
+/// always drops before the GIL is re-acquired and before any `PyErr` is constructed.
+pub(crate) enum DetachedLabError {
+    Poisoned,
+    Closed,
+    Lab(alfars_lab::LabError),
+}
+
+impl DetachedLabError {
+    pub(crate) fn into_py_err(self, map_lab: impl FnOnce(alfars_lab::LabError) -> PyErr) -> PyErr {
+        match self {
+            Self::Poisoned => PyRuntimeError::new_err("Lab resource lock is poisoned"),
+            Self::Closed => PyRuntimeError::new_err("Lab is closed"),
+            Self::Lab(err) => map_lab(err),
+        }
+    }
+}
+
+/// Detached-safe lab gate for use inside `py.detach(...)` closures.
+pub(crate) fn checked_lab_detached(
+    owner: &Mutex<AlfarsLab>,
+) -> Result<MutexGuard<'_, AlfarsLab>, DetachedLabError> {
+    let guard = owner.lock().map_err(|_| DetachedLabError::Poisoned)?;
     if guard.is_closed() {
-        return Err(PyRuntimeError::new_err("Lab is closed"));
+        return Err(DetachedLabError::Closed);
     }
     Ok(guard)
+}
+
+/// All namespaces and verbs use this shared gate, including handles retained after close.
+pub(crate) fn checked_lab(owner: &Mutex<AlfarsLab>) -> PyResult<MutexGuard<'_, AlfarsLab>> {
+    checked_lab_detached(owner).map_err(|err| err.into_py_err(crate::conversions::lab_err))
 }
 
 impl PyLab {

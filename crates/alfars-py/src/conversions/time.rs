@@ -77,12 +77,17 @@ pub(crate) fn ts_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Timestamp> {
     }
     if obj.hasattr("timestamp")? {
         let secs: f64 = obj.call_method0("timestamp")?.extract()?;
-        if !secs.is_finite() || secs < 0.0 {
+        let micros_f = secs * 1_000_000.0;
+        if !secs.is_finite()
+            || !micros_f.is_finite()
+            || micros_f < 0.0
+            || micros_f >= i64::MAX as f64
+        {
             return Err(PyValueError::new_err(
-                "timestamp must be a finite non-negative epoch",
+                "timestamp must be a finite non-negative epoch within i64 microsecond range",
             ));
         }
-        return Ok(Timestamp::from_micros((secs * 1_000_000.0) as u64));
+        return Ok(Timestamp::from_micros(micros_f as u64));
     }
     if obj.hasattr("year")? && obj.hasattr("month")? && obj.hasattr("day")? {
         let year: i32 = obj.getattr("year")?.extract()?;

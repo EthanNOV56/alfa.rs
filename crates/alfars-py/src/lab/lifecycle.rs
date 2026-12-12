@@ -236,7 +236,9 @@ pub(super) fn epoch_view(lab_py: &PyLab) -> PyResult<Option<PyEpochView>> {
     let lab = checked_lab(&lab_py.inner)?;
     Ok(lab.epoch_snapshot().map(|(ts, generation)| {
         let last_micros = ts.micros().saturating_sub(1);
-        let last_day = chrono::DateTime::from_timestamp_micros(last_micros as i64)
+        let last_day = i64::try_from(last_micros)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_micros)
             .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string());
         PyEpochView::from_parts(last_day, i64::from(generation))
     }))
@@ -292,10 +294,13 @@ pub(super) fn set_budget_lab(
 }
 
 pub(super) fn budget_dict(lab_py: &PyLab, py: Python<'_>) -> PyResult<Py<PyAny>> {
-    let lab = checked_lab(&lab_py.inner)?;
+    let (max_bytes, max_threads) = {
+        let lab = checked_lab(&lab_py.inner)?;
+        (lab.budget_max_bytes(), lab.budget_max_threads())
+    };
     let dict = PyDict::new(py);
-    dict.set_item("max_bytes", lab.budget_max_bytes())?;
-    dict.set_item("max_threads", lab.budget_max_threads())?;
+    dict.set_item("max_bytes", max_bytes)?;
+    dict.set_item("max_threads", max_threads)?;
     Ok(dict.into_any().unbind())
 }
 
@@ -593,12 +598,14 @@ pub(super) fn query_factor_ledger_lab<'py>(
     scope_window: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyFactorLedgerReport>> {
     let window = extract_opt_scope_window(scope_window, "scope_window")?;
-    let lab = checked_lab(&lab_py.inner)?;
-    let asset_class = lab
-        .trial_ledger()
-        .map_or("default", |l| l.config().asset_class.as_str());
-    let scope = build_scope_key(asset_class, alfars_lab::TrialSplitRole::Train, window);
-    let summary = lab.query_factor_ledger(&scope).map_err(map_ledger_err)?;
+    let summary = {
+        let lab = checked_lab(&lab_py.inner)?;
+        let asset_class = lab
+            .trial_ledger()
+            .map_or("default", |l| l.config().asset_class.as_str());
+        let scope = build_scope_key(asset_class, alfars_lab::TrialSplitRole::Train, window);
+        lab.query_factor_ledger(&scope).map_err(map_ledger_err)?
+    };
     factor_summary_to_py(py, summary)
 }
 
@@ -629,12 +636,14 @@ pub(super) fn query_strategy_ledger_lab<'py>(
     scope_window: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyStrategyLedgerReport>> {
     let window = extract_opt_scope_window(scope_window, "scope_window")?;
-    let lab = checked_lab(&lab_py.inner)?;
-    let asset_class = lab
-        .trial_ledger()
-        .map_or("default", |l| l.config().asset_class.as_str());
-    let scope = build_scope_key(asset_class, alfars_lab::TrialSplitRole::Val, window);
-    let summary = lab.query_strategy_ledger(&scope).map_err(map_ledger_err)?;
+    let summary = {
+        let lab = checked_lab(&lab_py.inner)?;
+        let asset_class = lab
+            .trial_ledger()
+            .map_or("default", |l| l.config().asset_class.as_str());
+        let scope = build_scope_key(asset_class, alfars_lab::TrialSplitRole::Val, window);
+        lab.query_strategy_ledger(&scope).map_err(map_ledger_err)?
+    };
     strategy_summary_to_py(py, summary)
 }
 
@@ -665,13 +674,14 @@ pub(super) fn query_test_unseals_lab<'py>(
     lab_py: &PyLab,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let lab = checked_lab(&lab_py.inner)?;
-    let asset_class = lab
-        .trial_ledger()
-        .map_or("default", |l| l.config().asset_class.as_str());
-    let summary = lab
-        .query_test_unseals(asset_class)
-        .map_err(map_ledger_err)?;
+    let summary = {
+        let lab = checked_lab(&lab_py.inner)?;
+        let asset_class = lab
+            .trial_ledger()
+            .map_or("default", |l| l.config().asset_class.as_str());
+        lab.query_test_unseals(asset_class)
+            .map_err(map_ledger_err)?
+    };
     test_unseal_summary_to_py(py, summary)
 }
 
@@ -684,7 +694,9 @@ pub(super) fn format_lab_repr(lab_py: &PyLab) -> String {
             match lab.epoch_snapshot() {
                 Some((ts, generation)) => {
                     let last_micros = ts.micros().saturating_sub(1);
-                    let cutoff = chrono::DateTime::from_timestamp_micros(last_micros as i64)
+                    let cutoff = i64::try_from(last_micros)
+                        .ok()
+                        .and_then(chrono::DateTime::from_timestamp_micros)
                         .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string())
                         .unwrap_or_else(|| ts.micros().to_string());
                     format!("AlfarsLab(cutoff={cutoff:?}, generation={generation})")

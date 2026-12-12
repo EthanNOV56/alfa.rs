@@ -29,9 +29,14 @@ fn checked(code: i32) -> Result<(), StratError> {
     if code == 0 {
         return Ok(());
     }
-    // SAFETY: `LGBM_GetLastError` returns a non-null NUL-terminated thread-local C string.
+    // SAFETY: `LGBM_GetLastError` returns either null or a valid NUL-terminated thread-local C string.
     let ptr = unsafe { ffi::LGBM_GetLastError() };
-    // SAFETY: `ptr` is valid and NUL-terminated for the duration of this borrow on the current thread.
+    if ptr.is_null() {
+        return Err(invalid(format!(
+            "LightGBM C API returned error code {code} with null error message"
+        )));
+    }
+    // SAFETY: `ptr` is non-null, valid, and NUL-terminated for the duration of this borrow on the current thread.
     let error = unsafe { CStr::from_ptr(ptr) };
     Err(invalid(error.to_string_lossy()))
 }
@@ -90,13 +95,18 @@ fn dataset(
     columns: &dyn FeatureColumnSource,
     rows: &[usize],
     labels: &[f32],
+    features: usize,
 ) -> Result<Dataset, StratError> {
+    if features == 0 {
+        return Err(invalid("feature count must be > 0"));
+    }
+    let total_rows = columns.rows();
     let nrows = i32::try_from(rows.len()).map_err(invalid)?;
-    let width = i32::try_from(columns.features()).map_err(invalid)?;
+    let width = i32::try_from(features).map_err(invalid)?;
     if nrows == 0
         || labels.len() != rows.len()
         || labels.iter().any(|v| !v.is_finite())
-        || rows.last().is_some_and(|row| *row >= columns.rows())
+        || rows.last().is_some_and(|row| *row >= total_rows)
         || rows.windows(2).any(|pair| pair[0] >= pair[1])
     {
         return Err(invalid(
@@ -105,10 +115,10 @@ fn dataset(
     }
     let samples = sample_indices(nrows)?;
     let sampled_rows: Vec<_> = samples.iter().map(|row| rows[*row as usize]).collect();
-    let mut values = Vec::with_capacity(columns.features());
-    let mut indices = Vec::with_capacity(columns.features());
-    let mut counts = Vec::with_capacity(columns.features());
-    for feature in 0..columns.features() {
+    let mut values = Vec::with_capacity(features);
+    let mut indices = Vec::with_capacity(features);
+    let mut counts = Vec::with_capacity(features);
+    for feature in 0..features {
         let mut column_values = Vec::new();
         let mut column_indices = Vec::new();
         column_values
@@ -117,13 +127,35 @@ fn dataset(
         column_indices
             .try_reserve_exact(samples.len())
             .map_err(invalid)?;
+        let mut last_pos: Option<usize> = None;
+        let mut gather_err: Option<&'static str> = None;
         columns.gather_column(feature, &sampled_rows, &mut |position, value| {
+            if gather_err.is_some() {
+                return;
+            }
+            if position >= samples.len() {
+                gather_err = Some("gather_column yielded out-of-bounds sample position");
+                return;
+            }
+            if last_pos.is_some_and(|prev| position <= prev) {
+                gather_err =
+                    Some("gather_column yielded duplicate or non-monotonic sample position");
+                return;
+            }
+            last_pos = Some(position);
             // Official CreateFromMat uses sampled-row-relative sparse indices.
             if value.abs() > 1e-35 || value.is_nan() {
+                if column_values.len() >= samples.len() {
+                    gather_err = Some("gather_column exceeded sampled row capacity");
+                    return;
+                }
                 column_values.push(value);
                 column_indices.push(position as i32);
             }
         })?;
+        if let Some(detail) = gather_err {
+            return Err(invalid(detail));
+        }
         counts.push(i32::try_from(column_values.len()).map_err(invalid)?);
         values.push(column_values);
         indices.push(column_indices);
@@ -132,7 +164,8 @@ fn dataset(
     let mut index_pointers: Vec<_> = indices.iter_mut().map(|v| v.as_mut_ptr()).collect();
     let mut output = Dataset(ptr::null_mut());
     // SAFETY: arrays have width entries, per-column lengths match counts, sample
-    // indices are bounded; synchronous construction copies into the owned Dataset.
+    // indices are strictly monotonic and bounded by samples.len(); synchronous
+    // construction copies into the owned Dataset with num_threads=1.
     checked(unsafe {
         ffi::LGBM_DatasetCreateFromSampledColumn(
             value_pointers.as_mut_ptr(),
@@ -142,7 +175,7 @@ fn dataset(
             samples.len() as i32,
             nrows,
             i64::from(nrows),
-            c"".as_ptr(),
+            c"num_threads=1".as_ptr(),
             &mut output.0,
         )
     })?;
@@ -158,22 +191,38 @@ fn dataset(
         samples,
         sampled_rows,
     ));
-    let mut pushed = 0;
+    let mut pushed: i32 = 0;
     for rows_block in rows.chunks(FEATURE_BLOCK_ROWS) {
         let block = columns.read_rows(rows_block)?;
-        // SAFETY: contiguous FLOAT64 row-major block has nrow*width cells;
+        let expected = rows_block
+            .len()
+            .checked_mul(features)
+            .ok_or_else(|| invalid("feature block size overflow"))?;
+        if block.len() != expected {
+            return Err(invalid(format!(
+                "read_rows returned {} cells, expected {} ({} rows x {} features)",
+                block.len(),
+                expected,
+                rows_block.len(),
+                features
+            )));
+        }
+        let block_rows = i32::try_from(rows_block.len()).map_err(invalid)?;
+        // SAFETY: contiguous FLOAT64 row-major block has verified block_rows*width cells;
         // disjoint consecutive pushes fill exactly the allocated Dataset rows.
         checked(unsafe {
             ffi::LGBM_DatasetPushRows(
                 output.0,
                 block.as_ptr().cast(),
                 ffi::C_API_DTYPE_FLOAT64 as i32,
-                rows_block.len() as i32,
+                block_rows,
                 width,
                 pushed,
             )
         })?;
-        pushed += rows_block.len() as i32;
+        pushed = pushed
+            .checked_add(block_rows)
+            .ok_or_else(|| invalid("pushed row count overflow"))?;
     }
     if pushed != nrows {
         return Err(invalid("incomplete Dataset population"));
@@ -308,8 +357,12 @@ pub(super) fn train_columns_raw(
     rows: &[usize],
     labels: &[f32],
 ) -> Result<(Vec<u8>, Vec<f64>), StratError> {
-    let dataset = dataset(columns, rows, labels)?;
-    train(declaration, &dataset, columns.features())
+    let features = columns.features();
+    if features == 0 {
+        return Err(invalid("feature count must be > 0"));
+    }
+    let dataset = dataset(columns, rows, labels, features)?;
+    train(declaration, &dataset, features)
 }
 
 /// Logical owned bytes, excluding undocumented native allocator overhead (A-33).
@@ -399,7 +452,7 @@ mod tests {
             cols: vec![col0, col1],
             rows: 128,
         };
-        let owned = dataset(&cols, &rows, &labels).unwrap();
+        let owned = dataset(&cols, &rows, &labels, cols.features()).unwrap();
         // SAFETY: valid finite labels and exact row count; invalid field name must fail cleanly.
         let code = unsafe {
             ffi::LGBM_DatasetSetField(
@@ -412,7 +465,7 @@ mod tests {
         };
         assert!(checked(code).is_err());
         drop(owned);
-        let successor = dataset(&cols, &rows, &labels).unwrap();
+        let successor = dataset(&cols, &rows, &labels, cols.features()).unwrap();
         drop(successor);
 
         let sample = sample_indices(128).unwrap();
@@ -422,5 +475,93 @@ mod tests {
         assert!(training_allocation(128, 2, 32).is_some());
         assert!(training_allocation(usize::MAX, 2, 32).is_none());
         assert!(training_allocation(128, 0, 32).is_none());
+    }
+
+    #[derive(Clone, Copy)]
+    enum FaultyMode {
+        ZeroFeatures,
+        ShortReadRows,
+        GatherOutOfBounds,
+        GatherDuplicate,
+        GatherNonMonotonic,
+    }
+
+    struct FaultyColumns {
+        mode: FaultyMode,
+        rows: usize,
+    }
+
+    impl FeatureColumnSource for FaultyColumns {
+        fn features(&self) -> usize {
+            match self.mode {
+                FaultyMode::ZeroFeatures => 0,
+                _ => 2,
+            }
+        }
+
+        fn rows(&self) -> usize {
+            self.rows
+        }
+
+        fn validate(&self) -> Result<(), StratError> {
+            Ok(())
+        }
+
+        fn gather_column(
+            &self,
+            _feature: usize,
+            rows: &[usize],
+            consume: &mut dyn FnMut(usize, f64),
+        ) -> Result<(), StratError> {
+            match self.mode {
+                FaultyMode::GatherOutOfBounds => {
+                    consume(rows.len(), 1.0);
+                }
+                FaultyMode::GatherDuplicate => {
+                    consume(0, 1.0);
+                    consume(0, 2.0);
+                }
+                FaultyMode::GatherNonMonotonic => {
+                    consume(2, 1.0);
+                    consume(1, 2.0);
+                }
+                FaultyMode::ZeroFeatures | FaultyMode::ShortReadRows => {
+                    for (pos, &row) in rows.iter().enumerate() {
+                        consume(pos, row as f64 / self.rows as f64);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn read_rows(&self, rows: &[usize]) -> Result<Vec<f64>, StratError> {
+            match self.mode {
+                FaultyMode::ShortReadRows => Ok(vec![0.0; rows.len()]),
+                _ => Ok(vec![0.0; rows.len() * self.features()]),
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_zero_features_short_read_rows_and_malformed_gather_positions() {
+        let rows: Vec<usize> = (0..64).collect();
+        let labels: Vec<f32> = (0..64).map(|i| i as f32 / 64.0).collect();
+
+        for (mode, expected_substr) in [
+            (FaultyMode::ZeroFeatures, "feature count must be > 0"),
+            (FaultyMode::ShortReadRows, "read_rows returned"),
+            (FaultyMode::GatherOutOfBounds, "out-of-bounds"),
+            (FaultyMode::GatherDuplicate, "duplicate or non-monotonic"),
+            (FaultyMode::GatherNonMonotonic, "duplicate or non-monotonic"),
+        ] {
+            let src = FaultyColumns { mode, rows: 64 };
+            let err = dataset(&src, &rows, &labels, src.features())
+                .err()
+                .expect("malformed FeatureColumnSource must be rejected cleanly");
+            assert!(
+                err.to_string().contains(expected_substr),
+                "expected error containing {expected_substr:?}, got {err}"
+            );
+        }
     }
 }

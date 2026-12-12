@@ -5,7 +5,9 @@
 mod lifecycle;
 mod state;
 
-pub(crate) use state::{LabSessionState, PyLab, checked_lab};
+pub(crate) use state::{
+    DetachedLabError, LabSessionState, PyLab, checked_lab, checked_lab_detached,
+};
 
 use std::path::PathBuf;
 

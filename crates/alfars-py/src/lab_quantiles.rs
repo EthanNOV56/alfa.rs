@@ -17,7 +17,9 @@ use crate::conversions::{
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
-use crate::lab_backtest::{default_fee_for_schedule, parse_execution, resolve_cutoff};
+use crate::lab_backtest::{
+    default_fee_for_schedule, parse_execution, parse_opt_cutoff, resolve_parsed_cutoff,
+};
 use crate::reports::{
     PyQuantileReport, PyQuantileReportCollection, new_quantile_collection_from_map,
     new_quantile_report_from_dict,
@@ -167,6 +169,7 @@ pub(crate) fn backtest_quantiles_impl<'py>(
             "mr_block_len must be finite positive (got {mr_block_len})"
         )));
     }
+    let parsed_cutoff = parse_opt_cutoff(cutoff)?;
     let (oos_start_date, oos_str) = match oos_start {
         Some(o) if !o.is_none() => {
             let nd = normalize_naive_date(o, "oos_start")?;
@@ -179,7 +182,7 @@ pub(crate) fn backtest_quantiles_impl<'py>(
     };
 
     let mut lab = checked_lab(&lab_ref.inner)?;
-    let research_cutoff = resolve_cutoff(&lab, cutoff, "backtest_quantiles")?;
+    let research_cutoff = resolve_parsed_cutoff(&lab, parsed_cutoff, "backtest_quantiles")?;
     let symbols =
         alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
     let eff_bytes = max_bytes
@@ -231,6 +234,7 @@ pub(crate) fn backtest_quantiles_impl<'py>(
             LabError::ResourceLimit { detail } => PyMemoryError::new_err(detail),
             other => lab_err(other),
         })?;
+    drop(lab);
     let raw = quantile_report_to_py_dict(py, &report)?;
     new_quantile_report_from_dict(py, raw.bind(py), oos_str)
 }
@@ -400,15 +404,21 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
         _ => (None, None),
     };
 
-    let mut lab = checked_lab(&lab_ref.inner)?;
-    let research_cutoff = resolve_cutoff(&lab, cutoff, "backtest_quantiles_many")?;
-    let eff_bytes = max_bytes
-        .or_else(|| lab.budget_max_bytes())
-        .unwrap_or(8_589_934_592);
-    let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
+    let parsed_cutoff = parse_opt_cutoff(cutoff)?;
     let cache_path = cache_dir.map(expand_tilde);
 
-    let mut batch_items = Vec::with_capacity(named_signals.len());
+    // Extract all Python signal inputs BEFORE acquiring `Mutex<AlfarsLab>` so
+    // arbitrary Python getters/iterators never execute with the lab mutex held.
+    struct ExtractedQuantileSignal {
+        name: String,
+        dates: Vec<alfars_core::time::TradingDate>,
+        instruments: Vec<alfars_core::ids::InstrumentId>,
+        values: Vec<f64>,
+        valid_mask: Vec<bool>,
+        outside_participation: Option<Vec<bool>>,
+        eff_warmup: usize,
+    }
+    let mut extracted_signals = Vec::with_capacity(named_signals.len());
     let mut expr_hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut fallback_window: Option<(String, String)> = None;
     for (name, sig) in named_signals {
@@ -451,20 +461,40 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
                 crate::conversions::fmt_trading_day(end_d),
             ));
         }
-        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments)
-            .map_err(lab_err)?;
-        let factor_name = Some(name.clone());
-        batch_items.push((
+        extracted_signals.push(ExtractedQuantileSignal {
             name,
+            dates,
+            instruments,
+            values,
+            valid_mask,
+            outside_participation,
+            eff_warmup,
+        });
+    }
+
+    let mut lab = checked_lab(&lab_ref.inner)?;
+    let research_cutoff = resolve_parsed_cutoff(&lab, parsed_cutoff, "backtest_quantiles_many")?;
+    let eff_bytes = max_bytes
+        .or_else(|| lab.budget_max_bytes())
+        .unwrap_or(8_589_934_592);
+    let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
+
+    let mut batch_items = Vec::with_capacity(extracted_signals.len());
+    for sig in extracted_signals {
+        let symbols = alfars_lab::execution::t2_weights::resolve_symbols(&lab, &sig.instruments)
+            .map_err(lab_err)?;
+        let factor_name = Some(sig.name.clone());
+        batch_items.push((
+            sig.name,
             alfars_lab::execution::t2_weights::QuantileBacktestRequest {
-                dates,
-                instruments,
+                dates: sig.dates,
+                instruments: sig.instruments,
                 symbols,
-                values,
-                valid_mask,
+                values: sig.values,
+                valid_mask: sig.valid_mask,
                 groups,
                 rebalance_every,
-                warmup: eff_warmup,
+                warmup: sig.eff_warmup,
                 auto_warmup,
                 research_cutoff,
                 booksize,
@@ -481,7 +511,7 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
                 ignore_tradability: !tradable,
                 execution: exec_val,
                 rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
-                outside_participation,
+                outside_participation: sig.outside_participation,
                 include_reverse_ls,
                 oos_start: oos_start_date,
                 ic_horizon,
