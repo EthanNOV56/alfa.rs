@@ -33,12 +33,6 @@ pub enum PersistenceError {
     AuthorityBusy,
     AuthorityBindingMismatch(String),
     ReadOnlyViolation(String),
-    TransferIntegrity(String),
-    TransferLimit {
-        stage: String,
-        requested: u64,
-        limit: u64,
-    },
     /// Invalid physical persistence configuration (root path, limits, or codec settings).
     InvalidConfig(String),
     /// Physical OS filesystem or I/O syscall failure.
@@ -144,17 +138,6 @@ impl fmt::Display for PersistenceError {
             PersistenceError::ReadOnlyViolation(reason) => {
                 write!(f, "persistence read-only violation: {reason}")
             }
-            PersistenceError::TransferIntegrity(reason) => {
-                write!(f, "research transfer integrity error: {reason}")
-            }
-            PersistenceError::TransferLimit {
-                stage,
-                requested,
-                limit,
-            } => write!(
-                f,
-                "research transfer limit exceeded at {stage}: requested {requested}, limit {limit}"
-            ),
             PersistenceError::InvalidConfig(reason) => {
                 write!(f, "invalid persistence configuration: {reason}")
             }

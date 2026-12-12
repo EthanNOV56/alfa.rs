@@ -2,7 +2,7 @@
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WindowsPathKind {
+enum WindowsPathKind {
     FixedLocalDrive,
     #[cfg(test)]
     NetworkOrUnc,
@@ -16,16 +16,16 @@ pub enum WindowsNodeKind {
     Directory,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WindowsAccessContract {
+enum WindowsAccessContract {
     FileAllAccess,
     FileReadSynchronize,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 impl WindowsAccessContract {
-    pub(crate) fn sddl_right(self) -> &'static str {
+    fn sddl_right(self) -> &'static str {
         match self {
             Self::FileAllAccess => "FA",
             Self::FileReadSynchronize => "FR",
@@ -37,7 +37,7 @@ impl WindowsAccessContract {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowsLexicalPath {
     drive: u8,
-    pub(crate) members: Vec<String>,
+    members: Vec<String>,
 }
 
 #[cfg(any(windows, test))]
@@ -121,7 +121,7 @@ pub struct WindowsFileIdentity {
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn require_same_windows_identity(
+fn require_same_windows_identity(
     expected: WindowsFileIdentity,
     observed: WindowsFileIdentity,
     stage: &str,
@@ -134,15 +134,13 @@ pub(crate) fn require_same_windows_identity(
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WindowsObjectFacts {
-    pub(crate) path_kind: WindowsPathKind,
-    pub(crate) node_kind: WindowsNodeKind,
-    pub(crate) reparse_point: bool,
-    pub(crate) link_count: Option<u64>,
-    pub(crate) volume_serial: Option<u64>,
-    pub(crate) file_index: Option<u64>,
-    pub(crate) owner_sid: Option<String>,
-    pub(crate) dacl_sddl: Option<String>,
+struct WindowsObjectFacts {
+    path_kind: WindowsPathKind,
+    node_kind: WindowsNodeKind,
+    reparse_point: bool,
+    link_count: Option<u64>,
+    volume_serial: Option<u64>,
+    file_index: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -175,13 +173,6 @@ pub struct WindowsCredentialFile {
 }
 
 #[cfg(windows)]
-impl WindowsCredentialFile {
-    pub(crate) fn into_file(self) -> std::fs::File {
-        self.file
-    }
-}
-
-#[cfg(windows)]
 impl std::io::Read for WindowsCredentialFile {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         if self.before_guards.is_empty() || self.after_guards.is_empty() {
@@ -194,7 +185,7 @@ impl std::io::Read for WindowsCredentialFile {
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn validate_windows_physical_facts(
+fn validate_windows_physical_facts(
     facts: &WindowsObjectFacts,
     expected_kind: WindowsNodeKind,
     expected_volume: Option<u64>,
@@ -264,11 +255,11 @@ mod platform {
     const MAX_RETAINED_DIRECTORIES: usize = 4_096;
     const MAX_REGISTERED_TEMPS: usize = 4_096;
 
-    pub(crate) fn os_error(stage: &str, error: impl std::fmt::Display) -> String {
+    fn os_error(stage: &str, error: impl std::fmt::Display) -> String {
         format!("{stage}: {error}")
     }
 
-    pub(crate) fn combine_errors(primary: String, cleanup: String) -> String {
+    fn combine_errors(primary: String, cleanup: String) -> String {
         format!("{primary}; cleanup/revalidation also failed: {cleanup}")
     }
 
@@ -279,7 +270,7 @@ mod platform {
             .map_err(|_| "Windows returned a non-Unicode SID".to_string())
     }
 
-    pub(crate) fn current_process_sid_string() -> Result<String, String> {
+    fn current_process_sid_string() -> Result<String, String> {
         let sid = windows_permissions::utilities::current_process_sid()
             .map_err(|error| os_error("current process-token SID lookup failed", error))?;
         sid_string(&sid)
@@ -289,7 +280,7 @@ mod platform {
         format!("{}:\\", char::from(lexical.drive))
     }
 
-    pub(crate) fn fixed_drive_lexical(path: &Path) -> Result<WindowsLexicalPath, String> {
+    fn fixed_drive_lexical(path: &Path) -> Result<WindowsLexicalPath, String> {
         let value = path
             .to_str()
             .ok_or_else(|| "Windows worker paths must be Unicode".to_string())?;
@@ -305,7 +296,7 @@ mod platform {
         Ok(lexical)
     }
 
-    pub(crate) fn open_directory(path: &Path, write_dacl: bool) -> io::Result<File> {
+    fn open_directory(path: &Path, write_dacl: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
         let mut access = READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
         if write_dacl {
@@ -315,16 +306,6 @@ mod platform {
             .read(true)
             .access_mode(access)
             .share_mode(FILE_SHARE_READ_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        options.open(path)
-    }
-
-    pub(crate) fn open_sealing_directory(path: &Path) -> io::Result<File> {
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-            .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
         options.open(path)
     }
@@ -353,7 +334,7 @@ mod platform {
         options.open(path)
     }
 
-    pub(crate) fn open_exclusive_regular(path: &Path, write_dacl: bool) -> io::Result<File> {
+    fn open_exclusive_regular(path: &Path, write_dacl: bool) -> io::Result<File> {
         let mut options = OpenOptions::new();
         let mut access = GENERIC_READ;
         if write_dacl {
@@ -367,7 +348,7 @@ mod platform {
         options.open(path)
     }
 
-    pub(crate) fn open_delete_on_close(path: &Path) -> io::Result<File> {
+    fn open_delete_on_close(path: &Path) -> io::Result<File> {
         let mut options = OpenOptions::new();
         options
             .read(true)
@@ -389,19 +370,7 @@ mod platform {
         options.open(path)
     }
 
-    pub(crate) fn create_credential(path: &Path) -> io::Result<File> {
-        let mut options = OpenOptions::new();
-        options
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .access_mode(GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | SYNCHRONIZE)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        options.open(path)
-    }
-
-    pub(crate) fn stable_identity(file: &File) -> Result<(WindowsFileIdentity, u64), String> {
+    fn stable_identity(file: &File) -> Result<(WindowsFileIdentity, u64), String> {
         let cap_file = cap_std::fs::File::from_std(
             file.try_clone()
                 .map_err(|error| os_error("Windows handle clone failed", error))?,
@@ -437,12 +406,10 @@ mod platform {
             link_count: Some(link_count),
             volume_serial: Some(identity.volume_serial),
             file_index: Some(identity.file_index),
-            owner_sid: None,
-            dacl_sddl: None,
         })
     }
 
-    pub fn inspect_physical_object(
+    pub(crate) fn inspect_physical_object(
         file: &File,
         node_kind: WindowsNodeKind,
         expected_volume: Option<u64>,
@@ -450,36 +417,11 @@ mod platform {
         validate_windows_physical_facts(&physical_facts(file)?, node_kind, expected_volume)
     }
 
-    pub(crate) fn inspect_owner_sid(file: &File) -> Result<String, String> {
-        let sd = wrappers::GetSecurityInfo(
-            file,
-            SeObjectType::SE_FILE_OBJECT,
-            SecurityInformation::Owner,
-        )
-        .map_err(|error| os_error("Windows object owner query failed", error))?;
-        sd.owner()
-            .ok_or_else(|| "Windows object has no owner SID".to_string())
-            .and_then(sid_string)
-    }
-
     fn dacl_sddl(sd: &SecurityDescriptor) -> Result<String, String> {
         wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(sd, SecurityInformation::Dacl)
             .map_err(|error| os_error("Windows DACL SDDL conversion failed", error))?
             .into_string()
             .map_err(|_| "Windows returned non-Unicode DACL SDDL".to_string())
-    }
-
-    pub(crate) fn credential_deletion_facts(file: &File) -> Result<WindowsObjectFacts, String> {
-        let mut facts = physical_facts(file)?;
-        let sd = wrappers::GetSecurityInfo(
-            file,
-            SeObjectType::SE_FILE_OBJECT,
-            SecurityInformation::Owner | SecurityInformation::Dacl,
-        )
-        .map_err(|error| os_error("Windows credential deletion security query failed", error))?;
-        facts.owner_sid = sd.owner().map(sid_string).transpose()?;
-        facts.dacl_sddl = Some(dacl_sddl(&sd)?);
-        Ok(facts)
     }
 
     fn canonical_exact_dacl(sid: &str, access: WindowsAccessContract) -> Result<String, String> {
@@ -490,12 +432,12 @@ mod platform {
         dacl_sddl(&sd)
     }
 
-    pub(crate) enum ExactSecurityObservation {
+    enum ExactSecurityObservation {
         Exact,
         ProvenInvalid(String),
     }
 
-    pub(crate) fn observe_exact_security(
+    fn observe_exact_security(
         file: &File,
         access: WindowsAccessContract,
         expected_sid: &str,
@@ -533,7 +475,7 @@ mod platform {
         }
     }
 
-    pub(crate) fn inspect_protected_object(
+    fn inspect_protected_object(
         file: &File,
         node_kind: WindowsNodeKind,
         access: WindowsAccessContract,
@@ -546,7 +488,7 @@ mod platform {
         Ok(identity)
     }
 
-    pub(crate) fn set_exact_dacl(
+    fn set_exact_dacl(
         file: &mut File,
         sid: &str,
         access: WindowsAccessContract,
@@ -570,13 +512,13 @@ mod platform {
         .map_err(|error| os_error("Windows protected DACL installation failed", error))
     }
 
-    pub(crate) struct DirectoryChain {
-        pub(crate) identity: WindowsFileIdentity,
-        pub(crate) identities: Vec<WindowsFileIdentity>,
-        pub(crate) guards: Vec<File>,
+    struct DirectoryChain {
+        identity: WindowsFileIdentity,
+        identities: Vec<WindowsFileIdentity>,
+        guards: Vec<File>,
     }
 
-    pub(crate) fn open_directory_chain_parts(
+    fn open_directory_chain_parts(
         lexical: &WindowsLexicalPath,
         member_count: usize,
     ) -> Result<DirectoryChain, String> {
@@ -889,7 +831,7 @@ mod platform {
         .try_fold(0usize, execution_size_add)
     }
 
-    pub fn execution_inspect_physical_object(
+    pub(crate) fn execution_inspect_physical_object(
         file: &File,
         node_kind: WindowsNodeKind,
         expected_volume: Option<u64>,
@@ -1243,44 +1185,11 @@ mod platform {
             })
         }
 
-        pub(crate) fn from_sealed_root(
-            root: PathBuf,
-            root_lexical: WindowsLexicalPath,
-            sid: String,
-            root_identity: WindowsFileIdentity,
-            ancestor_identities: Vec<WindowsFileIdentity>,
-            ancestor_guards: Vec<File>,
-        ) -> Self {
-            Self {
-                root,
-                root_lexical,
-                sid,
-                root_identity,
-                ancestor_identities,
-                ancestor_guards,
-                directory_guards: Vec::new(),
-                staged_identities: Mutex::new(BTreeMap::new()),
-                cleanup_poisoned: AtomicBool::new(false),
-            }
-        }
-
-        pub(crate) fn sid(&self) -> &str {
-            &self.sid
-        }
-
-        pub(crate) fn root_lexical(&self) -> &WindowsLexicalPath {
-            &self.root_lexical
-        }
-
-        pub(crate) fn ancestor_identities(&self) -> &[WindowsFileIdentity] {
-            &self.ancestor_identities
-        }
-
         pub fn cleanup_poisoned(&self) -> bool {
             self.cleanup_poisoned.load(Ordering::Acquire)
         }
 
-        pub(crate) fn ensure_temp_registration_available(&self, path: &Path) -> Result<(), String> {
+        fn ensure_temp_registration_available(&self, path: &Path) -> Result<(), String> {
             let staged = self
                 .staged_identities
                 .lock()
@@ -1294,7 +1203,7 @@ mod platform {
             Ok(())
         }
 
-        pub(crate) fn register_temp_identity(
+        fn register_temp_identity(
             &self,
             path: &Path,
             identity: WindowsFileIdentity,
@@ -1357,7 +1266,7 @@ mod platform {
                     .any(|identity| *identity == self.root_identity))
         }
 
-        pub(crate) fn require_member(&self, path: &Path) -> Result<WindowsLexicalPath, String> {
+        fn require_member(&self, path: &Path) -> Result<WindowsLexicalPath, String> {
             let lexical = fixed_drive_lexical(path)?;
             if !strict_descendant(&self.root_lexical, &lexical) {
                 return Err("Windows cache member escapes its admitted root".into());
@@ -1365,7 +1274,7 @@ mod platform {
             Ok(lexical)
         }
 
-        pub(crate) fn revalidate_root(&self) -> Result<Vec<File>, String> {
+        fn revalidate_root(&self) -> Result<Vec<File>, String> {
             if self.ancestor_guards.len() != self.ancestor_identities.len()
                 || self.ancestor_guards.is_empty()
             {
@@ -1962,12 +1871,12 @@ mod platform {
         }
 
         #[cfg(test)]
-        pub(crate) fn retained_guard_count(&self) -> usize {
+        fn retained_guard_count(&self) -> usize {
             self.ancestor_guards.len() + self.directory_guards.len()
         }
     }
 
-    pub(crate) fn rebind_parent(
+    fn rebind_parent(
         lexical: &WindowsLexicalPath,
         parent_count: usize,
         expected: &DirectoryChain,
@@ -2180,7 +2089,7 @@ mod platform {
         )
     }
 
-    pub(crate) fn open_stable_input_with_validator(
+    fn open_stable_input_with_validator(
         path: &Path,
         max_bytes: u64,
         require_nonempty: bool,
@@ -2245,7 +2154,7 @@ mod platform {
         })
     }
 
-    pub(crate) fn error_after_parent_rebind(
+    fn error_after_parent_rebind(
         lexical: &WindowsLexicalPath,
         parent_count: usize,
         expected: &DirectoryChain,
@@ -2258,7 +2167,7 @@ mod platform {
         }
     }
 
-    pub(crate) fn rebind_credential_parent(
+    fn rebind_credential_parent(
         lexical: &WindowsLexicalPath,
         parent_count: usize,
         expected: &DirectoryChain,
@@ -2266,7 +2175,7 @@ mod platform {
         rebind_parent(lexical, parent_count, expected, "credential")
     }
 
-    pub(crate) fn credential_error_after_rebind(
+    fn credential_error_after_rebind(
         lexical: &WindowsLexicalPath,
         parent_count: usize,
         expected: &DirectoryChain,
@@ -2275,7 +2184,7 @@ mod platform {
         error_after_parent_rebind(lexical, parent_count, expected, "credential", primary)
     }
 
-    pub(crate) fn open_credential_with_identity(
+    fn open_credential_with_identity(
         path: &Path,
         write_dacl: bool,
     ) -> Result<(WindowsCredentialFile, WindowsFileIdentity), String> {
@@ -2326,8 +2235,42 @@ mod platform {
         ))
     }
 
-    pub fn open_credential(path: &Path) -> Result<WindowsCredentialFile, String> {
+    pub(crate) fn open_credential(path: &Path) -> Result<WindowsCredentialFile, String> {
         open_credential_with_identity(path, false).map(|(file, _)| file)
+    }
+
+    /// Applies the exact protected current-user `FILE_ALL_ACCESS` DACL to a Windows
+    /// fixed-drive test cache directory.
+    pub fn secure_test_cache_root(path: &Path) -> Result<(), String> {
+        fixed_drive_lexical(path)?;
+        let sid = current_process_sid_string()?;
+        let mut directory = open_directory(path, true)
+            .map_err(|error| os_error("Windows test cache-root open failed", error))?;
+        set_exact_dacl(&mut directory, &sid, WindowsAccessContract::FileAllAccess)
+    }
+
+    /// Applies the exact protected current-user read-only (`FILE_READ | SYNCHRONIZE`)
+    /// DACL to a Windows fixed-drive test cache directory (negative ACL test fixture).
+    pub fn secure_test_cache_root_read_only(path: &Path) -> Result<(), String> {
+        fixed_drive_lexical(path)?;
+        let sid = current_process_sid_string()?;
+        let mut directory = open_directory(path, true)
+            .map_err(|error| os_error("Windows test cache-root open failed", error))?;
+        set_exact_dacl(
+            &mut directory,
+            &sid,
+            WindowsAccessContract::FileReadSynchronize,
+        )
+    }
+
+    /// Applies the exact protected current-user read-only (`FILE_READ | SYNCHRONIZE`)
+    /// DACL to a Windows fixed-drive test credential file.
+    pub fn secure_test_credential(path: &Path) -> Result<(), String> {
+        fixed_drive_lexical(path)?;
+        let sid = current_process_sid_string()?;
+        let mut file = open_exclusive_regular(path, true)
+            .map_err(|error| os_error("Windows test credential open failed", error))?;
+        set_exact_dacl(&mut file, &sid, WindowsAccessContract::FileReadSynchronize)
     }
 
     #[cfg(test)]
@@ -2620,14 +2563,7 @@ mod platform {
 
 #[cfg(windows)]
 pub(crate) use platform::{
-    DirectoryChain, ExactSecurityObservation, combine_errors, create_credential,
-    credential_deletion_facts, credential_error_after_rebind, current_process_sid_string,
-    error_after_parent_rebind, execution_inspect_physical_object, fixed_drive_lexical,
-    inspect_owner_sid, inspect_physical_object, inspect_protected_object, observe_exact_security,
-    open_credential, open_credential_with_identity, open_delete_on_close, open_directory,
-    open_directory_chain_parts, open_exclusive_regular, open_sealing_directory,
-    open_stable_input_with_validator, os_error, rebind_credential_parent, set_exact_dacl,
-    stable_identity,
+    execution_inspect_physical_object, inspect_physical_object, open_credential,
 };
 #[cfg(windows)]
 mod storage;
@@ -2637,6 +2573,11 @@ pub use platform::{
     WindowsCacheContext, WindowsExecutionError, WindowsExecutionPathShape, WindowsStableDirectory,
     WindowsStableInput, execution_identity_scratch_bytes, execution_metadata_scratch_bytes,
     open_stable_input, open_stable_source_input,
+};
+#[cfg(windows)]
+#[doc(hidden)]
+pub use platform::{
+    secure_test_cache_root, secure_test_cache_root_read_only, secure_test_credential,
 };
 #[cfg(windows)]
 pub use storage::{
@@ -2660,16 +2601,12 @@ mod tests {
             link_count: Some(1),
             volume_serial: Some(17),
             file_index: Some(23),
-            owner_sid: Some("S-1-5-21-7".into()),
-            dacl_sddl: Some("D:P(A;;FR;;;S-1-5-21-7)".into()),
         }
     }
 
     #[test]
     fn distributed_mining_windows_filesystem_facts_exact_contract() {
-        let mut child = exact_facts();
-        child.owner_sid = None;
-        child.dacl_sddl = None;
+        let child = exact_facts();
         assert_eq!(
             validate_windows_physical_facts(&child, WindowsNodeKind::File, Some(17)).unwrap(),
             WindowsFileIdentity {

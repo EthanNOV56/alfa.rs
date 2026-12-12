@@ -52,8 +52,8 @@ rustix = ["alfars-persistence", "alfars-data"]
 cap-std = ["alfars-persistence", "alfars-data"]
 cap-fs-ext = ["alfars-persistence", "alfars-data"]
 windows-permissions = ["alfars-persistence"]
-winsafe = ["alfars-persistence", "alfars-distributed"]
-zeroize = ["alfars-persistence", "alfars-distributed"]
+winsafe = ["alfars-persistence"]
+zeroize = ["alfars-persistence"]
 tracing-appender = ["alfars-cli"]
 time = ["alfars-cli"]
 
@@ -69,20 +69,12 @@ time = ["alfars-cli"]
     "alfars-lab",
     "alfars-py",
 ]
-"alfars_persistence::legacy::research_transfer" = [
-    "alfars-distributed",
-]
-"alfars_persistence::legacy::worker_protocol" = [
-    "alfars-distributed",
-]
 "alfars_expr::legacy::factor_warehouse" = [
-    "alfars-distributed",
     "alfars-lab",
     "alfars-warehouse",
 ]
 "alfars_expr::legacy::registry" = [
     "alfars",
-    "alfars-distributed",
     "alfars-lab",
     "alfars-py",
 ]
@@ -159,7 +151,6 @@ time = ["alfars-cli"]
 ]
 "alfars_lab::legacy::opt_portfolio_legacy" = [
     "alfars",
-    "alfars-distributed",
     "alfars-py",
 ]
 "alfars_lab::legacy::execution_legacy" = [
@@ -193,32 +184,6 @@ time = ["alfars-cli"]
     "Master",
     "TushareHiveSource",
     "BoundCalendar",
-]
-"crates/alfars-persistence/src/legacy" = [
-    "AtomicStageDir",
-    "BlobStore",
-    "CheckpointStore",
-    "CorpusDirectory",
-    "ExclusiveFileLock",
-    "Lz4StreamEncoder",
-    "PersistenceStore",
-    "ResearchLocalPersistenceStore",
-    "ScratchDirectory",
-    "SecretBytes",
-    "StagedBlob",
-    "UnixBoundLockFile",
-    "UnixDirectoryChain",
-    "UnixFsStat",
-    "UnixLockMode",
-    "UnixOpenFlags",
-    "UnixStableDirectory",
-    "UnixStat",
-    "WalStore",
-    "WindowsCacheContext",
-    "WindowsCredentialFile",
-    "WindowsStableDirectory",
-    "WindowsStableFile",
-    "WindowsStableInput",
 ]
 "crates/alfars-expr/src/legacy" = [
     "CheckedExpr",

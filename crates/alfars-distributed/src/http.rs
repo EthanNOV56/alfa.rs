@@ -1,4 +1,5 @@
-//! Bounded loopback HTTP/1.1 projection for distributed research workers.
+//! Bounded loopback HTTP/1.1 projection for distributed research workers
+//! (Depth-4 module, ADR-021; `http ⊥ worker`, zero direct `sha2` / `zeroize`).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -10,19 +11,21 @@ use std::time::Duration as StdDuration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
 
-use alfars_lab::{AlfarsLab, LabError};
-
-use crate::{
-    DistributedResearchCoordinator, DistributedResearchErrorBody, DistributedResearchErrorCode,
-    ResearchBlobLeaseAuthorization, ResearchTaskCheckpointRequest, ResearchTaskCommitRequest,
-    ResearchTaskLease, ResearchWorkerDeclaration, ResearchWorkerLeaseRequest,
+use alfars_contracts::domain_ids::distributed::{
+    DistributedResearchErrorCode, ResearchTaskId, ResearchWorkerSessionId,
 };
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
-use alfars_persistence::legacy::research_transfer::{
-    ResearchTransferBlobDescriptor, ResearchTransferMediaType,
+use alfars_lab::{AlfarsLab, LabError};
+use alfars_persistence::fs::credential::SecretBytes;
+
+use crate::coordinator::DistributedResearchCoordinator;
+use crate::error::sha256_hex_bytes;
+use crate::transfer::{ResearchTransferBlobDescriptor, ResearchTransferMediaType};
+use crate::types::{
+    DistributedResearchErrorBody, ResearchBlobLeaseAuthorization, ResearchTaskCheckpointRequest,
+    ResearchTaskCommitRequest, ResearchTaskLease, ResearchWorkerDeclaration,
+    ResearchWorkerLeaseRequest,
 };
 
 const HEADER_BUFFER_BYTES: usize = 4_608;
@@ -71,33 +74,38 @@ struct Request {
 }
 
 #[derive(Default)]
-struct RequestHeaders(BTreeMap<String, String>);
-
-impl std::ops::Deref for RequestHeaders {
-    type Target = BTreeMap<String, String>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for RequestHeaders {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
+struct RequestHeaders {
+    headers: BTreeMap<String, String>,
+    authorization: Option<SecretBytes>,
 }
 
 impl RequestHeaders {
-    fn zeroize_authorization(&mut self) {
-        if let Some(authorization) = self.0.get_mut("authorization") {
-            authorization.zeroize();
+    fn len(&self) -> usize {
+        self.headers.len() + usize::from(self.authorization.is_some())
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        if key == "authorization" {
+            self.authorization.is_some()
+        } else {
+            self.headers.contains_key(key)
         }
     }
-}
 
-impl Drop for RequestHeaders {
-    fn drop(&mut self) {
-        self.zeroize_authorization();
+    fn get(&self, key: &str) -> Option<&str> {
+        self.headers.get(key).map(String::as_str)
+    }
+
+    fn authorization(&self) -> Option<&[u8]> {
+        self.authorization.as_ref().map(SecretBytes::as_slice)
+    }
+
+    fn insert(&mut self, lower: String, value: &str) {
+        if lower == "authorization" {
+            self.authorization = Some(SecretBytes::from_bytes(value.as_bytes().to_vec()));
+        } else {
+            self.headers.insert(lower, value.to_string());
+        }
     }
 }
 
@@ -261,7 +269,7 @@ fn write_stream_response(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nX-Alfars-SHA256: {}\r\nX-Alfars-Media-Type: {}\r\n\r\n",
         descriptor.byte_len,
         descriptor.sha256,
-        media_type_name(descriptor.media_type),
+        descriptor.media_type.as_str(),
     )
     .map_err(|error| {
         wire_error(
@@ -342,7 +350,7 @@ fn header_end(bytes: &[u8]) -> Option<usize> {
         .map(|position| position + 4)
 }
 
-fn parse_content_length(headers: &BTreeMap<String, String>) -> Result<usize, LabError> {
+fn parse_content_length(headers: &RequestHeaders) -> Result<usize, LabError> {
     let value = headers.get("content-length").ok_or_else(|| {
         wire_error(
             DistributedResearchErrorCode::InvalidRequest,
@@ -368,37 +376,43 @@ fn read_request_head(stream: &mut TcpStream, io_timeout: StdDuration) -> Result<
 }
 
 fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
-    let mut header = Zeroizing::new(Vec::new());
-    header.try_reserve_exact(HEADER_BUFFER_BYTES).map_err(|_| {
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(HEADER_BUFFER_BYTES).map_err(|_| {
         wire_error(
             DistributedResearchErrorCode::ResourceLimit,
             "HTTP header reservation failed",
         )
     })?;
-    let mut one = Zeroizing::new([0u8; 1]);
-    while header_end(&header).is_none() {
-        if header.len() == HEADER_BUFFER_BYTES {
+    raw.resize(HEADER_BUFFER_BYTES, 0);
+    let mut header = SecretBytes::from_bytes(raw);
+    let mut header_len = 0usize;
+    let end = loop {
+        if let Some(end) = header_end(&header.as_slice()[..header_len]) {
+            break end;
+        }
+        if header_len == HEADER_BUFFER_BYTES {
             return Err(wire_error(
                 DistributedResearchErrorCode::ResourceLimit,
                 "HTTP header exceeds the fixed pre-parser buffer",
             ));
         }
-        let read = stream.read(&mut one[..]).map_err(|error| {
-            wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                format!("HTTP header read failed: {error}"),
-            )
-        })?;
+        let read = stream
+            .read(&mut header.as_mut_slice()[header_len..header_len + 1])
+            .map_err(|error| {
+                wire_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    format!("HTTP header read failed: {error}"),
+                )
+            })?;
         if read == 0 {
             return Err(wire_error(
                 DistributedResearchErrorCode::InvalidRequest,
                 "HTTP request ended before its header",
             ));
         }
-        header.push(one[0]);
-    }
-    let end = header_end(&header).expect("loop condition");
-    let text = std::str::from_utf8(&header[..end]).map_err(|_| {
+        header_len += read;
+    };
+    let text = std::str::from_utf8(&header.as_slice()[..end]).map_err(|_| {
         wire_error(
             DistributedResearchErrorCode::InvalidRequest,
             "HTTP header is not UTF-8 ASCII",
@@ -481,7 +495,7 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
                 "duplicate HTTP header",
             ));
         }
-        headers.insert(lower, value.to_string());
+        headers.insert(lower, value);
     }
     let content_length = parse_content_length(&headers)?;
     let limit = match (method, path) {
@@ -530,7 +544,7 @@ fn require_headers(request: &Request, expected: &[&str]) -> Result<(), LabError>
     if request.headers.len() != expected.len()
         || expected
             .iter()
-            .any(|name| !request.headers.contains_key(*name))
+            .any(|name| !request.headers.contains_key(name))
     {
         return Err(wire_error(
             DistributedResearchErrorCode::InvalidRequest,
@@ -541,20 +555,19 @@ fn require_headers(request: &Request, expected: &[&str]) -> Result<(), LabError>
 }
 
 fn credential_sha256(request: &Request) -> Result<String, LabError> {
-    let authorization = request.headers.get("authorization").ok_or_else(|| {
+    let bytes = request.headers.authorization().ok_or_else(|| {
         wire_error(
             DistributedResearchErrorCode::AuthenticationFailed,
             "Authorization is required",
         )
     })?;
-    let bytes = authorization.as_bytes();
     if bytes.len() != 50 || &bytes[..7] != b"Bearer " || !bytes[7..].iter().all(u8::is_ascii) {
         return Err(wire_error(
             DistributedResearchErrorCode::AuthenticationFailed,
             "Authorization is invalid",
         ));
     }
-    Ok(format!("{:x}", Sha256::digest(&bytes[7..])))
+    sha256_hex_bytes(&bytes[7..])
 }
 
 fn decode_json<T>(body: &[u8], maximum: usize) -> Result<T, LabError>
@@ -592,22 +605,22 @@ fn lease_authorization(
                     "invalid format-version header",
                 )
             })?,
-        task_id: crate::ResearchTaskId::parse(task_id.to_string())?,
+        task_id: ResearchTaskId::parse(task_id.to_string())?,
         task_fingerprint: request
             .headers
             .get("x-alfars-task-fingerprint")
-            .cloned()
+            .map(str::to_owned)
             .ok_or_else(|| {
                 wire_error(
                     DistributedResearchErrorCode::InvalidRequest,
                     "missing task fingerprint header",
                 )
             })?,
-        worker_session_id: crate::ResearchWorkerSessionId::parse(
+        worker_session_id: ResearchWorkerSessionId::parse(
             request
                 .headers
                 .get("x-alfars-worker-session-id")
-                .cloned()
+                .map(str::to_owned)
                 .ok_or_else(|| {
                     wire_error(
                         DistributedResearchErrorCode::InvalidRequest,
@@ -648,7 +661,7 @@ fn authenticated_node(
 fn ensure_session_node(
     coordinator: &DistributedResearchCoordinator,
     request: &Request,
-    session: &crate::ResearchWorkerSessionId,
+    session: &ResearchWorkerSessionId,
 ) -> Result<(), LabError> {
     if authenticated_node(coordinator, request)? != coordinator.research_session_node(session)? {
         return Err(wire_error(
@@ -692,27 +705,6 @@ fn require_coordinator_mut(
     })
 }
 
-fn media_type(value: &str) -> Result<ResearchTransferMediaType, LabError> {
-    match value {
-        "mine_discovery_checkpoint" => Ok(ResearchTransferMediaType::MineDiscoveryCheckpoint),
-        "mine_discovery_result" => Ok(ResearchTransferMediaType::MineDiscoveryResult),
-        _ => Err(wire_error(
-            DistributedResearchErrorCode::ScopeMismatch,
-            "unsupported blob upload media type",
-        )),
-    }
-}
-
-fn media_type_name(value: ResearchTransferMediaType) -> &'static str {
-    match value {
-        ResearchTransferMediaType::DataSnapshotManifest => "data_snapshot_manifest",
-        ResearchTransferMediaType::DataSnapshotMember => "data_snapshot_member",
-        ResearchTransferMediaType::MineDiscoveryPayload => "mine_discovery_payload",
-        ResearchTransferMediaType::MineDiscoveryCheckpoint => "mine_discovery_checkpoint",
-        ResearchTransferMediaType::MineDiscoveryResult => "mine_discovery_result",
-    }
-}
-
 fn blob_parts(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("/v1/tasks/")?;
     let (task, digest) = rest.split_once("/blobs/")?;
@@ -735,17 +727,14 @@ fn preflight_request(
         }
     };
     require_headers(request, expected)?;
-    if request.method == "POST"
-        && request.headers.get("content-type").map(String::as_str) != Some("application/json")
-    {
+    if request.method == "POST" && request.headers.get("content-type") != Some("application/json") {
         return Err(wire_error(
             DistributedResearchErrorCode::InvalidRequest,
             "JSON content type is required",
         ));
     }
     if request.method == "PUT"
-        && request.headers.get("content-type").map(String::as_str)
-            != Some("application/octet-stream")
+        && request.headers.get("content-type") != Some("application/octet-stream")
     {
         return Err(wire_error(
             DistributedResearchErrorCode::InvalidRequest,
@@ -755,7 +744,7 @@ fn preflight_request(
     let distributed_guard = lock_coordinator(distributed)?;
     let coordinator = require_coordinator(&distributed_guard)?;
     let endpoint = coordinator.research_coordinator_endpoint()?;
-    if request.headers.get("host").map(String::as_str) != Some(endpoint.as_str()) {
+    if request.headers.get("host") != Some(endpoint.as_str()) {
         return Err(wire_error(
             DistributedResearchErrorCode::InvalidRequest,
             "Host differs from the bound coordinator endpoint",
@@ -776,7 +765,7 @@ fn handle_blob_put(
             "blob PUT path is malformed",
         )
     })?;
-    if request.headers.get("x-alfars-sha256").map(String::as_str) != Some(digest) {
+    if request.headers.get("x-alfars-sha256") != Some(digest) {
         return Err(wire_error(
             DistributedResearchErrorCode::Integrity,
             "blob path and header digest differ",
@@ -792,11 +781,10 @@ fn handle_blob_put(
                 "blob length exceeds u64",
             )
         })?,
-        media_type: media_type(
+        media_type: ResearchTransferMediaType::from_upload_header(
             request
                 .headers
                 .get("x-alfars-media-type")
-                .map(String::as_str)
                 .unwrap_or_default(),
         )?,
     };
@@ -899,18 +887,9 @@ fn handle_request(
                 let mut distributed_guard = lock_coordinator(distributed)?;
                 let coordinator = require_coordinator_mut(&mut distributed_guard)?;
                 ensure_session_node(coordinator, &request, &authorization.worker_session_id)?;
-                let opened = coordinator.open_research_task_blob(&authorization, digest)?;
-                #[cfg(test)]
-                coordinator.begin_benchmark_blob_transfer(&authorization, &opened.0)?;
-                opened
+                coordinator.open_research_task_blob(&authorization, digest)?
             };
             write_stream_response(stream, &descriptor, &mut file)?;
-            #[cfg(test)]
-            {
-                let mut distributed_guard = lock_coordinator(distributed)?;
-                let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-                coordinator.finish_benchmark_blob_transfer(&authorization, &descriptor)?;
-            }
             Ok(())
         }
         _ => Err(wire_error(
@@ -1027,14 +1006,20 @@ mod tests {
     }
 
     #[test]
-    fn distributed_http_authorization_owner_zeroizes_in_place() {
+    fn distributed_http_authorization_owner_isolated_in_secret_bytes() {
         let mut headers = RequestHeaders::default();
         headers.insert(
             "authorization".into(),
-            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         );
-        headers.zeroize_authorization();
-        assert_eq!(headers.get("authorization").map(String::as_str), Some(""));
+        assert!(headers.contains_key("authorization"));
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(
+            headers.authorization(),
+            Some(&b"Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"[..])
+        );
+        let debug = format!("{:?}", headers.authorization.as_ref().unwrap());
+        assert_eq!(debug, "SecretBytes([REDACTED])");
     }
 
     #[test]

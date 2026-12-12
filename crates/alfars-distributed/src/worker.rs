@@ -1,9 +1,11 @@
-//! Headless distributed research worker over the bounded loopback wire.
+//! Headless distributed research worker over the bounded loopback wire
+//! (Depth-4 module, ADR-021; `worker ⊥ {coordinator, http, runtime}`,
+//! zero `reqwest`, zero `winsafe`, zero `zeroize`, zero `sha2`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -11,32 +13,34 @@ use std::time::{Duration as StdDuration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
-use alfars_lab::LabError;
-
-use super::golden4_worker::{Golden4WorkerControl, Golden4WorkerDirective};
-use super::research::{
-    ExecutedResearchTask, ResearchWorkerLaunchConfig, execute_cached_research_task,
-    load_research_worker_config,
-};
-use super::{
-    DistributedResearchErrorBody, DistributedResearchErrorCode, ResearchBlobUploadReceipt,
-    ResearchTaskCheckpointRequest, ResearchTaskCommitRequest, ResearchTaskLease,
-    ResearchTaskRenewResponse, ResearchWorkerArchitecture, ResearchWorkerBuild,
-    ResearchWorkerCompute, ResearchWorkerDeclaration, ResearchWorkerLeaseDirective,
-    ResearchWorkerLeaseRequest, ResearchWorkerLeaseResponse, ResearchWorkerOperatingSystem,
-    ResearchWorkerPlatform, ResearchWorkerSession,
-};
+use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
+use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
+use alfars_core::ids::Sha256Hex;
 use alfars_data::legacy::research::{MiningDataSnapshotManifest, MiningDateImage};
-use alfars_persistence::legacy::research_transfer::{
+use alfars_lab::LabError;
+use alfars_persistence::PersistenceError;
+use alfars_persistence::fs::credential::{CredentialReadPolicy, SecretBytes, read_secret_bytes};
+
+use crate::config::{
+    ResearchWorkerLaunchConfig, load_research_worker_config, parse_loopback_http_endpoint,
+};
+use crate::error::{FORMAT_VERSION, sha256_hex_bytes, valid_sha256};
+use crate::task_exec::{ExecutedResearchTask, execute_cached_research_task};
+use crate::transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
     ResearchTransferStoreConfig,
 };
+use crate::types::{
+    DistributedResearchErrorBody, ResearchBlobUploadReceipt, ResearchTaskCheckpointReceipt,
+    ResearchTaskCheckpointRequest, ResearchTaskCommitRequest, ResearchTaskLease,
+    ResearchTaskReceipt, ResearchTaskRenewResponse, ResearchWorkerArchitecture,
+    ResearchWorkerBuild, ResearchWorkerCompute, ResearchWorkerDeclaration,
+    ResearchWorkerLeaseDirective, ResearchWorkerLeaseRequest, ResearchWorkerLeaseResponse,
+    ResearchWorkerOperatingSystem, ResearchWorkerPlatform, ResearchWorkerSession,
+};
 
-const FORMAT_VERSION: u16 = 1;
 const HEADER_BYTES: usize = 4_608;
 const ERROR_BYTES: usize = 8_192;
 const CONTROL_BYTES: usize = 16_777_216;
@@ -69,23 +73,6 @@ fn coordinator_temporarily_unavailable(error: &LabError) -> bool {
     )
 }
 
-fn media_name(media: ResearchTransferMediaType) -> &'static str {
-    match media {
-        ResearchTransferMediaType::DataSnapshotManifest => "data_snapshot_manifest",
-        ResearchTransferMediaType::DataSnapshotMember => "data_snapshot_member",
-        ResearchTransferMediaType::MineDiscoveryPayload => "mine_discovery_payload",
-        ResearchTransferMediaType::MineDiscoveryCheckpoint => "mine_discovery_checkpoint",
-        ResearchTransferMediaType::MineDiscoveryResult => "mine_discovery_result",
-    }
-}
-
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn decode_json<T: DeserializeOwned>(bytes: &[u8], maximum: usize) -> Result<T, LabError> {
     if bytes.len() > maximum {
         return Err(worker_error(
@@ -115,11 +102,11 @@ struct ResearchHttpClient {
     credential: Arc<WorkerCredential>,
 }
 
-struct WorkerCredential(Zeroizing<[u8; 43]>);
+struct WorkerCredential(SecretBytes);
 
 impl WorkerCredential {
-    fn as_bytes(&self) -> &[u8; 43] {
-        &self.0
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 
@@ -128,34 +115,13 @@ impl ResearchHttpClient {
         config: &ResearchWorkerLaunchConfig,
         credential: Arc<WorkerCredential>,
     ) -> Result<Self, LabError> {
-        let url = reqwest::Url::parse(&config.endpoint).map_err(|error| {
+        let endpoint = parse_loopback_http_endpoint(&config.endpoint)?;
+        let address = endpoint.socket_addrs().into_iter().next().ok_or_else(|| {
             worker_error(
                 DistributedResearchErrorCode::InvalidRequest,
-                format!("worker endpoint is invalid: {error}"),
+                "worker endpoint did not resolve to loopback",
             )
         })?;
-        let host = url.host_str().ok_or_else(|| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker endpoint host is absent",
-            )
-        })?;
-        let port = url.port_or_known_default().ok_or_else(|| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker endpoint port is absent",
-            )
-        })?;
-        let address = (host, port)
-            .to_socket_addrs()
-            .map_err(|error| io_error("worker endpoint resolution failed", error))?
-            .find(|address| address.ip().is_loopback())
-            .ok_or_else(|| {
-                worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker endpoint did not resolve to loopback",
-                )
-            })?;
         let host = address.to_string();
         Ok(Self {
             address,
@@ -451,7 +417,7 @@ impl ResearchHttpClient {
                 != Some("application/octet-stream")
             || head.headers.get("x-alfars-sha256") != Some(&descriptor.sha256)
             || head.headers.get("x-alfars-media-type").map(String::as_str)
-                != Some(media_name(descriptor.media_type))
+                != Some(descriptor.media_type.as_str())
         {
             return Err(worker_error(
                 DistributedResearchErrorCode::Integrity,
@@ -459,9 +425,7 @@ impl ResearchHttpClient {
             ));
         }
         let mut body = (&mut stream).take(descriptor.byte_len);
-        cache
-            .admit(descriptor, &mut body)
-            .map_err(super::research::distributed_persistence_error)?;
+        cache.admit(descriptor, &mut body)?;
         Ok(())
     }
 
@@ -472,7 +436,7 @@ impl ResearchHttpClient {
         bytes: &[u8],
     ) -> Result<ResearchBlobUploadReceipt, LabError> {
         if bytes.len() != usize::try_from(descriptor.byte_len).unwrap_or(usize::MAX)
-            || format!("{:x}", Sha256::digest(bytes)) != descriptor.sha256
+            || sha256_hex_bytes(bytes)? != descriptor.sha256
         {
             return Err(worker_error(
                 DistributedResearchErrorCode::Integrity,
@@ -487,7 +451,7 @@ impl ResearchHttpClient {
         let mut extra = Self::authorization_headers(lease).to_vec();
         extra.push((
             "X-Alfars-Media-Type",
-            media_name(descriptor.media_type).to_string(),
+            descriptor.media_type.as_str().to_string(),
         ));
         extra.push(("X-Alfars-SHA256", descriptor.sha256.clone()));
         extra.sort_unstable_by(|left, right| left.0.cmp(right.0));
@@ -522,9 +486,6 @@ fn base64url_index(byte: u8) -> Option<u8> {
 }
 
 fn read_credential(path: &Path) -> Result<Arc<WorkerCredential>, LabError> {
-    use alfars_persistence::PersistenceError;
-    use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes};
-
     const WORKER_CREDENTIAL_POLICY: CredentialReadPolicy = CredentialReadPolicy {
         max_bytes: 43,
         allowed_unix_modes: &[0o600],
@@ -554,13 +515,11 @@ fn read_credential(path: &Path) -> Result<Arc<WorkerCredential>, LabError> {
             "worker credential must be the canonical unpadded base64url encoding of 32 bytes",
         ));
     }
-    let mut credential = Zeroizing::new([0u8; 43]);
-    credential.copy_from_slice(bytes);
-    Ok(Arc::new(WorkerCredential(credential)))
+    Ok(Arc::new(WorkerCredential(raw)))
 }
 
 fn sha256_reader(mut reader: impl Read) -> Result<String, LabError> {
-    let mut hash = Sha256::new();
+    let mut sink = Sha256Sink::new();
     let mut buffer = [0u8; 65_536];
     loop {
         let read = reader
@@ -569,9 +528,10 @@ fn sha256_reader(mut reader: impl Read) -> Result<String, LabError> {
         if read == 0 {
             break;
         }
-        hash.update(&buffer[..read]);
+        sink.write_all(&buffer[..read])
+            .map_err(|error| io_error("worker identity digest failed", error))?;
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner())
 }
 
 fn worker_declaration(
@@ -582,16 +542,17 @@ fn worker_declaration(
     let binary_sha256 = sha256_reader(
         File::open(executable).map_err(|error| io_error("worker binary open failed", error))?,
     )?;
-    let cargo_lock_sha256 = format!(
-        "{:x}",
-        Sha256::digest(include_bytes!("../../../Cargo.lock"))
-    );
-    let mut feature = Sha256::new();
-    feature.update(b"alfars.research-worker-features.v1\0");
-    feature.update(b"cpu_mine_data_cache_v1\n");
+    let cargo_lock_sha256 = sha256_hex_bytes(include_bytes!("../../../Cargo.lock"))?;
+    let mut feature = Sha256Sink::new();
+    feature
+        .write_all(b"alfars.research-worker-features.v1\0")
+        .and_then(|()| feature.write_all(b"cpu_mine_data_cache_v1\n"))
+        .map_err(|error| io_error("worker feature digest failed", error))?;
     #[cfg(feature = "gpu")]
-    feature.update(b"gpu\n");
-    let feature_fingerprint = format!("{:x}", feature.finalize());
+    feature
+        .write_all(b"gpu\n")
+        .map_err(|error| io_error("worker feature digest failed", error))?;
+    let feature_fingerprint = Sha256Hex::<()>::from_bytes(feature.finish().1).into_inner();
     let code_git_hash = alfars_core::provenance::git_hash().to_string();
     if code_git_hash.len() != 40 || !valid_sha256(&cargo_lock_sha256) {
         return Err(worker_error(
@@ -661,8 +622,7 @@ fn read_cached(
         )
     })?;
     cache
-        .open_blob(descriptor)
-        .map_err(super::research::distributed_persistence_error)?
+        .open_blob(descriptor)?
         .read_to_end(&mut bytes)
         .map_err(|error| io_error("cached owner read failed", error))?;
     Ok(bytes)
@@ -760,7 +720,7 @@ fn finish_task(client: &ResearchHttpClient, active: ActiveTask) -> Result<(), La
         &executed.checkpoint.payload,
         &executed.checkpoint_bytes,
     )?;
-    let _: super::ResearchTaskCheckpointReceipt = client.post(
+    let _: ResearchTaskCheckpointReceipt = client.post(
         "/v1/tasks/checkpoint",
         &ResearchTaskCheckpointRequest {
             format_version: FORMAT_VERSION,
@@ -774,7 +734,7 @@ fn finish_task(client: &ResearchHttpClient, active: ActiveTask) -> Result<(), La
         &executed.result.payload,
         &executed.result_bytes,
     )?;
-    let _: super::ResearchTaskReceipt = client.post(
+    let _: ResearchTaskReceipt = client.post(
         "/v1/tasks/commit",
         &ResearchTaskCommitRequest {
             format_version: FORMAT_VERSION,
@@ -790,12 +750,10 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
     let config = load_research_worker_config(config_path)?;
     let credential = read_credential(&config.credential_file)?;
     let client = ResearchHttpClient::new(&config, credential)?;
-    let cache = ResearchTransferStore::open(&cache_config(&config))
-        .map_err(super::research::distributed_persistence_error)?;
+    let cache = ResearchTransferStore::open(&cache_config(&config))?;
     let declaration = worker_declaration(&config)?;
     let session: ResearchWorkerSession =
         client.post("/v1/workers/register", &declaration, 65_536)?;
-    let mut golden4 = Golden4WorkerControl::from_env(&declaration, &session)?;
     let mut active = Vec::<ActiveTask>::new();
     let mut draining = false;
     let mut last_poll = Instant::now()
@@ -818,20 +776,6 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
                 task.lease = response.lease;
                 task.renewed_at = Instant::now();
                 draining |= response.directive == ResearchWorkerLeaseDirective::Drain;
-            }
-        }
-        if let Some(control) = golden4.as_mut() {
-            match control.tick(&cache, active.is_empty())? {
-                Golden4WorkerDirective::AllowNetwork => {}
-                Golden4WorkerDirective::PollNetworkNow => {
-                    last_poll = Instant::now()
-                        .checked_sub(IDLE_POLL)
-                        .unwrap_or_else(Instant::now);
-                }
-                Golden4WorkerDirective::HoldNetwork => {
-                    std::thread::sleep(LOOP_TICK);
-                    continue;
-                }
             }
         }
         if last_poll.elapsed() >= IDLE_POLL
@@ -891,11 +835,11 @@ mod tests {
     #[test]
     fn distributed_worker_media_names_are_closed() {
         assert_eq!(
-            media_name(ResearchTransferMediaType::DataSnapshotManifest),
+            ResearchTransferMediaType::DataSnapshotManifest.as_str(),
             "data_snapshot_manifest"
         );
         assert_eq!(
-            media_name(ResearchTransferMediaType::MineDiscoveryResult),
+            ResearchTransferMediaType::MineDiscoveryResult.as_str(),
             "mine_discovery_result"
         );
     }
@@ -989,9 +933,8 @@ capabilities = ["cpu_mine_data_cache_v1"]
         ));
 
         std::fs::remove_file(root.path().join("credential.link")).unwrap();
-        alfars_persistence::legacy::worker_protocol::secure_test_credential(&credential).unwrap();
-        alfars_persistence::legacy::worker_protocol::secure_test_cache_root_read_only(root.path())
-            .unwrap();
+        alfars_persistence::fs::windows::secure_test_credential(&credential).unwrap();
+        alfars_persistence::fs::windows::secure_test_cache_root_read_only(root.path()).unwrap();
         assert!(matches!(
             run_research_worker(&config_path),
             Err(LabError::DistributedResearch {
@@ -999,6 +942,6 @@ capabilities = ["cpu_mine_data_cache_v1"]
                 detail,
             }) if detail.contains("DACL is not the exact protected current-user grant")
         ));
-        alfars_persistence::legacy::worker_protocol::secure_test_cache_root(root.path()).unwrap();
+        alfars_persistence::fs::windows::secure_test_cache_root(root.path()).unwrap();
     }
 }

@@ -2636,3 +2636,69 @@ impl FactorResearchInternalExt for AlfarsLab {
         })
     }
 }
+
+/// Derive the canonical CN 1d `FactorResearchScopeId` for a resolved PIT universe
+/// selection and market name (relocated from `alfars-distributed` under ADR-021 Stage 1a).
+pub fn derive_cn_daily_research_scope_id(
+    selection: &alfars_data::legacy::research::universe::ResolvedUniverseSelection,
+    market: &str,
+) -> Result<alfars_contracts::domain_ids::expr::FactorResearchScopeId, LabError> {
+    let stable_universe =
+        alfars_expr::legacy::factor_warehouse::UniverseSelectionDecl::from_named_pit(selection)
+            .map_err(|error| LabError::DistributedResearch {
+                code: alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode::ScopeMismatch,
+                detail: format!("stable universe projection failed: {error:?}"),
+            })?;
+    let market_params = alfars_expr::legacy::registry::MarketParamsDecl {
+        markets: vec![alfars_expr::legacy::registry::MarketParams {
+            market: market.to_string(),
+            params: Vec::new(),
+            version: "cn-equity-daily".into(),
+        }],
+    };
+    alfars_expr::legacy::factor_warehouse::derive_research_scope_id(
+        &market_params,
+        &stable_universe,
+        alfars_core::time::Frequency::D1,
+    )
+    .map_err(|error| LabError::DistributedResearch {
+        code:
+            alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode::ScopeMismatch,
+        detail: format!("research scope derivation failed: {error:?}"),
+    })
+}
+
+/// Build a governed `FactorCandidateSpec` with canonical distributed-mining
+/// `GateEvidence` (relocated from `alfars-distributed` under ADR-021 Stage 1a).
+#[must_use]
+pub fn distributed_mine_candidate_spec(
+    definition_id: &str,
+    expression: String,
+    direction: FactorDirection,
+    source_owner_id: &str,
+    dataset: alfars_core::ids::DatasetHandle,
+    profile: &FactorResearchProfile,
+) -> FactorCandidateSpec {
+    let direction_str = match direction {
+        FactorDirection::Long => "long",
+        FactorDirection::Reverse => "reverse",
+    };
+    FactorCandidateSpec {
+        name: format!("mined-{definition_id}-{direction_str}"),
+        tags: vec!["distributed-mine".to_string(), "gp".to_string()],
+        expression,
+        evidence: GateEvidence {
+            definition_doc: "CR-092 distributed Mine discovery".to_string(),
+            inspection_report: format!("mine-run:{source_owner_id}"),
+            code_id: alfars_core::provenance::git_hash().to_string(),
+            dependency_data: vec![dataset],
+            version: "distributed-mine-v1".to_string(),
+            author: profile.actor.clone(),
+        },
+        market: profile.market.clone(),
+        universe: profile.universe.clone(),
+        direction,
+        supersedes: None,
+        revision_reason: None,
+    }
+}

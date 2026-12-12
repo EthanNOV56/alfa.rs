@@ -1,19 +1,18 @@
 //! Distributed research coordination audit schema and deterministic replay (ADR-017).
 //!
 //! Relocated from `alfars-audit` to its owning distributed coordination crate so
-//! `alfars-audit` stays decoupled from distributed domain IDs and
-//! `alfars_persistence::legacy::research_transfer`.
+//! `alfars-audit` stays decoupled from distributed domain IDs, while consuming
+//! `ResearchCoordinatorAuthorityId` directly from L0b `alfars-contracts`.
 
 use std::collections::BTreeSet;
 
 use alfars_audit::{AuditError, AuditEventKind, AuditPayload, SignedAuditEvent};
 use alfars_contracts::domain_ids::distributed::{
-    DistributedResearchErrorCode, MiningWaveId, ResearchTaskId, ResearchWorkerId,
-    ResearchWorkerSessionId,
+    DistributedResearchErrorCode, MiningWaveId, ResearchCoordinatorAuthorityId, ResearchTaskId,
+    ResearchWorkerId, ResearchWorkerSessionId,
 };
 use alfars_core::codec::canonical_json::canonical_json_to_vec_bounded;
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
-use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityId;
 
 /// Versioned schema identifier stored in `AuditPayload::Structured::schema`.
 pub const RESEARCH_COORDINATION_AUDIT_SCHEMA: &str = "alfars.distributed.research_coordination.v1";

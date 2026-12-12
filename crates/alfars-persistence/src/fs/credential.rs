@@ -34,6 +34,12 @@ impl SecretBytes {
     pub fn as_slice(&self) -> &[u8] {
         self.inner.as_slice()
     }
+
+    /// Borrows the underlying zeroized byte buffer mutably for bounded in-place
+    /// reads without reallocating.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.inner.as_mut_slice()
+    }
 }
 
 impl AsRef<[u8]> for SecretBytes {
@@ -224,12 +230,14 @@ mod from_bytes_tests {
 
     #[test]
     fn secret_bytes_from_bytes_preserves_slice_and_redacts_debug() {
-        let secret = SecretBytes::from_bytes(b"ephemeral-bearer-token".to_vec());
+        let mut secret = SecretBytes::from_bytes(b"ephemeral-bearer-token".to_vec());
         assert_eq!(secret.as_slice(), b"ephemeral-bearer-token");
         assert_eq!(secret.as_ref(), b"ephemeral-bearer-token");
+        secret.as_mut_slice()[0] = b'E';
+        assert_eq!(&secret.as_slice()[..9], b"Ephemeral");
         let debug = format!("{secret:?}");
         assert_eq!(debug, "SecretBytes([REDACTED])");
-        assert!(!debug.contains("ephemeral"));
+        assert!(!debug.contains("phemeral"));
     }
 }
 

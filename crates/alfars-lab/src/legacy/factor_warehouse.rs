@@ -115,6 +115,7 @@ pub use research::{
     FactorBatchSpec, FactorBatchTaskRequest, FactorBatchTestRequest, FactorCandidateSpec,
     FactorHistory, FactorLifecycleUpdate, FactorPolicyRevisionRequest, FactorResearchProfile,
     FactorWarehousePage, FactorWarehouseRecord, checkpoint_factor_batch_tasks,
+    derive_cn_daily_research_scope_id, distributed_mine_candidate_spec,
     load_factor_warehouse_config,
 };
 pub use streamed::{

@@ -1,101 +1,48 @@
-//! Content-addressed transfer storage for distributed research tasks.
-//!
-//! Policy-quarantined compatibility facade delegating all physical CAS storage,
-//! `staging/` streaming SHA-256 verification, `NOREPLACE` publication, reopen
-//! integrity checks, and quota accounting to [`crate::blob::BlobStore`].
+//! Content-addressed transfer storage & single-authority binding over clean L1
+//! `alfars_persistence::blob::BlobStore` (Depth-1 module, ADR-021).
 
-use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::PersistenceError;
-use crate::blob::{BlobDescriptor, BlobPublishOutcome, BlobStore, BlobStoreConfig, StagedBlob};
+use alfars_contracts::domain_ids::distributed::{
+    DistributedResearchErrorCode, ResearchCoordinatorAuthorityId, ResearchCoordinatorJournalId,
+};
+use alfars_lab::LabError;
+use alfars_persistence::PersistenceError;
+use alfars_persistence::blob::{
+    BlobDescriptor, BlobPublishOutcome, BlobStore, BlobStoreConfig, StagedBlob,
+};
 
-fn integrity(detail: impl Into<String>) -> PersistenceError {
-    PersistenceError::TransferIntegrity(detail.into())
+use crate::error::{FORMAT_VERSION, distributed_error, identity_digest, valid_sha256};
+
+fn transfer_integrity(detail: impl Into<String>) -> LabError {
+    distributed_error(DistributedResearchErrorCode::Integrity, detail)
 }
 
-fn limit(stage: impl Into<String>, requested: u64, maximum: u64) -> PersistenceError {
-    PersistenceError::TransferLimit {
-        stage: stage.into(),
-        requested,
-        limit: maximum,
-    }
-}
-
-fn valid_sha256(value: &str) -> bool {
-    alfars_core::ids::is_valid_sha256_hex(value)
-}
-
-fn map_blob_error(stage: &str, error: PersistenceError) -> PersistenceError {
+fn map_blob_error(stage: &str, error: PersistenceError) -> LabError {
     match error {
-        PersistenceError::NotFound => PersistenceError::NotFound,
-        PersistenceError::InvalidConfig(detail) => PersistenceError::InvalidResearchConfig(detail),
-        PersistenceError::UnsupportedFilesystem(detail) => {
-            PersistenceError::ResearchUnsupportedFilesystem(detail)
+        PersistenceError::NotFound => distributed_error(
+            DistributedResearchErrorCode::NotFound,
+            format!("{stage}: entry not found"),
+        ),
+        PersistenceError::InvalidConfig(detail) => {
+            distributed_error(DistributedResearchErrorCode::InvalidRequest, detail)
         }
-        PersistenceError::LimitExceeded(detail) => PersistenceError::TransferLimit {
-            stage: format!("{stage}: {detail}"),
-            requested: 0,
-            limit: 0,
-        },
+        PersistenceError::UnsupportedFilesystem(detail) => {
+            distributed_error(DistributedResearchErrorCode::UnsupportedCapability, detail)
+        }
+        PersistenceError::LimitExceeded(detail) => distributed_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            format!("{stage}: {detail}"),
+        ),
         PersistenceError::Integrity(detail)
         | PersistenceError::Io(detail)
         | PersistenceError::WriteIndeterminate(detail)
-        | PersistenceError::Internal(detail) => PersistenceError::TransferIntegrity(detail),
-        other => PersistenceError::TransferIntegrity(format!("{stage}: {other}")),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ResearchCoordinatorAuthorityId(String);
-
-impl ResearchCoordinatorAuthorityId {
-    pub fn parse(value: impl Into<String>) -> Result<Self, PersistenceError> {
-        let value = value.into();
-        if !valid_sha256(&value) {
-            return Err(integrity("authority id must be lowercase SHA-256"));
-        }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for ResearchCoordinatorAuthorityId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ResearchCoordinatorJournalId(String);
-
-impl ResearchCoordinatorJournalId {
-    pub fn parse(value: impl Into<String>) -> Result<Self, PersistenceError> {
-        let value = value.into();
-        if !valid_sha256(&value) {
-            return Err(integrity("journal id must be lowercase SHA-256"));
-        }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for ResearchCoordinatorJournalId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        | PersistenceError::Internal(detail) => transfer_integrity(detail),
+        other => transfer_integrity(format!("{stage}: {other}")),
     }
 }
 
@@ -112,20 +59,9 @@ fn path_identity_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-fn identity_digest(domain: &[u8], fields: &[&[u8]]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(domain);
-    digest.update((fields.len() as u64).to_be_bytes());
-    for field in fields {
-        digest.update((field.len() as u64).to_be_bytes());
-        digest.update(field);
-    }
-    format!("{:x}", digest.finalize())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ResearchTransferMediaType {
+pub(crate) enum ResearchTransferMediaType {
     DataSnapshotManifest,
     DataSnapshotMember,
     MineDiscoveryPayload,
@@ -133,18 +69,41 @@ pub enum ResearchTransferMediaType {
     MineDiscoveryResult,
 }
 
+impl ResearchTransferMediaType {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::DataSnapshotManifest => "data_snapshot_manifest",
+            Self::DataSnapshotMember => "data_snapshot_member",
+            Self::MineDiscoveryPayload => "mine_discovery_payload",
+            Self::MineDiscoveryCheckpoint => "mine_discovery_checkpoint",
+            Self::MineDiscoveryResult => "mine_discovery_result",
+        }
+    }
+
+    pub(crate) fn from_upload_header(value: &str) -> Result<Self, LabError> {
+        match value {
+            "mine_discovery_checkpoint" => Ok(Self::MineDiscoveryCheckpoint),
+            "mine_discovery_result" => Ok(Self::MineDiscoveryResult),
+            _ => Err(distributed_error(
+                DistributedResearchErrorCode::ScopeMismatch,
+                "unsupported blob upload media type",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResearchTransferStoreConfig {
-    pub root: PathBuf,
-    pub max_blob_bytes: u64,
-    pub max_total_bytes: u64,
-    pub max_blob_count: usize,
-    pub buffer_bytes: usize,
-    pub max_task_allocation_bytes: usize,
+pub(crate) struct ResearchTransferStoreConfig {
+    pub(crate) root: PathBuf,
+    pub(crate) max_blob_bytes: u64,
+    pub(crate) max_total_bytes: u64,
+    pub(crate) max_blob_count: usize,
+    pub(crate) buffer_bytes: usize,
+    pub(crate) max_task_allocation_bytes: usize,
 }
 
 impl ResearchTransferStoreConfig {
-    pub fn validate(&self) -> Result<(), PersistenceError> {
+    pub(crate) fn validate(&self) -> Result<(), LabError> {
         if !self.root.is_absolute()
             || self
                 .root
@@ -156,8 +115,9 @@ impl ResearchTransferStoreConfig {
             || !(4096..=1_048_576).contains(&self.buffer_bytes)
             || self.max_task_allocation_bytes < self.buffer_bytes
         {
-            return Err(PersistenceError::InvalidResearchConfig(
-                "invalid research transfer declaration".into(),
+            return Err(distributed_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "invalid research transfer declaration",
             ));
         }
         Ok(())
@@ -177,20 +137,29 @@ impl ResearchTransferStoreConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ResearchTransferBlobDescriptor {
-    pub format_version: u16,
-    pub sha256: String,
-    pub byte_len: u64,
-    pub media_type: ResearchTransferMediaType,
+pub(crate) struct ResearchTransferBlobDescriptor {
+    pub(crate) format_version: u16,
+    pub(crate) sha256: String,
+    pub(crate) byte_len: u64,
+    pub(crate) media_type: ResearchTransferMediaType,
 }
 
 impl ResearchTransferBlobDescriptor {
-    pub fn validate(&self, maximum: u64) -> Result<(), PersistenceError> {
-        if self.format_version != 1 || !valid_sha256(&self.sha256) || self.byte_len == 0 {
-            return Err(integrity("invalid research transfer descriptor"));
+    pub(crate) fn validate(&self, maximum: u64) -> Result<(), LabError> {
+        if self.format_version != FORMAT_VERSION
+            || !valid_sha256(&self.sha256)
+            || self.byte_len == 0
+        {
+            return Err(transfer_integrity("invalid research transfer descriptor"));
         }
         if self.byte_len > maximum {
-            return Err(limit("transfer blob bytes", self.byte_len, maximum));
+            return Err(distributed_error(
+                DistributedResearchErrorCode::ResourceLimit,
+                format!(
+                    "research transfer limit exceeded at transfer blob bytes: requested {}, limit {maximum}",
+                    self.byte_len
+                ),
+            ));
         }
         Ok(())
     }
@@ -198,43 +167,43 @@ impl ResearchTransferBlobDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ResearchCoordinatorAuthorityBinding {
-    pub format_version: u16,
-    pub authority_id: ResearchCoordinatorAuthorityId,
-    pub journal_id: ResearchCoordinatorJournalId,
-    pub journal_schema: String,
-    pub warehouse_format_version: u16,
-    pub warehouse_research_namespace: String,
-    pub warehouse_root_fingerprint: String,
-    pub transfer_root_fingerprint: String,
-    pub credential_set_fingerprint: String,
-    pub worker_policy_fingerprint: String,
+pub(crate) struct ResearchCoordinatorAuthorityBinding {
+    pub(crate) format_version: u16,
+    pub(crate) authority_id: ResearchCoordinatorAuthorityId,
+    pub(crate) journal_id: ResearchCoordinatorJournalId,
+    pub(crate) journal_schema: String,
+    pub(crate) warehouse_format_version: u16,
+    pub(crate) warehouse_research_namespace: String,
+    pub(crate) warehouse_root_fingerprint: String,
+    pub(crate) transfer_root_fingerprint: String,
+    pub(crate) credential_set_fingerprint: String,
+    pub(crate) worker_policy_fingerprint: String,
 }
 
 #[cfg(target_os = "linux")]
-pub struct ResearchCoordinatorAuthorityBindingInput<'a> {
-    pub journal_root: &'a Path,
-    pub journal_schema: &'a str,
-    pub warehouse_format_version: u16,
-    pub warehouse_research_namespace: &'a str,
-    pub warehouse_root: &'a Path,
-    pub transfer_root: &'a Path,
-    pub credential_set_fingerprint: String,
-    pub worker_policy_fingerprint: String,
+pub(crate) struct ResearchCoordinatorAuthorityBindingInput<'a> {
+    pub(crate) journal_root: &'a Path,
+    pub(crate) journal_schema: &'a str,
+    pub(crate) warehouse_format_version: u16,
+    pub(crate) warehouse_research_namespace: &'a str,
+    pub(crate) warehouse_root: &'a Path,
+    pub(crate) transfer_root: &'a Path,
+    pub(crate) credential_set_fingerprint: String,
+    pub(crate) worker_policy_fingerprint: String,
 }
 
 impl ResearchCoordinatorAuthorityBinding {
     #[cfg(target_os = "linux")]
-    pub fn new(
+    pub(crate) fn new(
         input: ResearchCoordinatorAuthorityBindingInput<'_>,
-    ) -> Result<Self, PersistenceError> {
+    ) -> Result<Self, LabError> {
         let journal_root = path_identity_bytes(input.journal_root);
         let warehouse_root = path_identity_bytes(input.warehouse_root);
         let transfer_root = path_identity_bytes(input.transfer_root);
         let journal_id = ResearchCoordinatorJournalId::parse(identity_digest(
             b"alfars.research-coordinator-journal-v1\0",
             &[&journal_root, input.journal_schema.as_bytes()],
-        ))?;
+        )?)?;
         let warehouse_root_fingerprint = identity_digest(
             b"alfars.research-coordinator-warehouse-root-v1\0",
             &[
@@ -242,11 +211,11 @@ impl ResearchCoordinatorAuthorityBinding {
                 &input.warehouse_format_version.to_be_bytes(),
                 input.warehouse_research_namespace.as_bytes(),
             ],
-        );
+        )?;
         let transfer_root_fingerprint = identity_digest(
             b"alfars.research-coordinator-transfer-root-v1\0",
             &[&transfer_root],
-        );
+        )?;
         let authority_id = ResearchCoordinatorAuthorityId::parse(identity_digest(
             b"alfars.research-coordinator-authority-v1\0",
             &[
@@ -259,9 +228,9 @@ impl ResearchCoordinatorAuthorityBinding {
                 input.credential_set_fingerprint.as_bytes(),
                 input.worker_policy_fingerprint.as_bytes(),
             ],
-        ))?;
+        )?)?;
         let binding = Self {
-            format_version: 1,
+            format_version: FORMAT_VERSION,
             authority_id,
             journal_id,
             journal_schema: input.journal_schema.to_owned(),
@@ -276,8 +245,8 @@ impl ResearchCoordinatorAuthorityBinding {
         Ok(binding)
     }
 
-    pub fn validate(&self) -> Result<(), PersistenceError> {
-        if self.format_version != 1
+    pub(crate) fn validate(&self) -> Result<(), LabError> {
+        if self.format_version != FORMAT_VERSION
             || self.journal_schema.is_empty()
             || self.warehouse_research_namespace.is_empty()
             || !valid_sha256(&self.warehouse_root_fingerprint)
@@ -285,8 +254,9 @@ impl ResearchCoordinatorAuthorityBinding {
             || !valid_sha256(&self.credential_set_fingerprint)
             || !valid_sha256(&self.worker_policy_fingerprint)
         {
-            return Err(PersistenceError::AuthorityBindingMismatch(
-                "invalid authority binding fields".into(),
+            return Err(distributed_error(
+                DistributedResearchErrorCode::AuthorityBindingMismatch,
+                "invalid authority binding fields",
             ));
         }
         let expected = identity_digest(
@@ -301,10 +271,11 @@ impl ResearchCoordinatorAuthorityBinding {
                 self.credential_set_fingerprint.as_bytes(),
                 self.worker_policy_fingerprint.as_bytes(),
             ],
-        );
+        )?;
         if self.authority_id.as_str() != expected {
-            return Err(PersistenceError::AuthorityBindingMismatch(
-                "authority id does not match its binding".into(),
+            return Err(distributed_error(
+                DistributedResearchErrorCode::AuthorityBindingMismatch,
+                "authority id does not match its binding",
             ));
         }
         Ok(())
@@ -312,28 +283,31 @@ impl ResearchCoordinatorAuthorityBinding {
 }
 
 #[cfg(not(windows))]
-fn ensure_root(root: &Path) -> Result<(), PersistenceError> {
+fn ensure_root(root: &Path) -> Result<(), LabError> {
     let metadata = std::fs::symlink_metadata(root)
-        .map_err(|error| integrity(format!("transfer root metadata failed: {error}")))?;
+        .map_err(|error| transfer_integrity(format!("transfer root metadata failed: {error}")))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(PersistenceError::ResearchUnsupportedFilesystem(
-            "transfer root must be a real directory".into(),
+        return Err(distributed_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            "transfer root must be a real directory",
         ));
     }
-    let canonical = root
-        .canonicalize()
-        .map_err(|error| integrity(format!("transfer root canonicalization failed: {error}")))?;
+    let canonical = root.canonicalize().map_err(|error| {
+        transfer_integrity(format!("transfer root canonicalization failed: {error}"))
+    })?;
     if canonical != root {
-        return Err(PersistenceError::ResearchUnsupportedFilesystem(
-            "transfer root must already be normalized".into(),
+        return Err(distributed_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            "transfer root must already be normalized",
         ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if metadata.mode() & 0o777 != 0o700 {
-            return Err(PersistenceError::ResearchUnsupportedFilesystem(
-                "transfer root mode must be 0700".into(),
+            return Err(distributed_error(
+                DistributedResearchErrorCode::UnsupportedCapability,
+                "transfer root mode must be 0700",
             ));
         }
     }
@@ -341,43 +315,24 @@ fn ensure_root(root: &Path) -> Result<(), PersistenceError> {
 }
 
 #[derive(Clone)]
-pub struct ResearchTransferStore {
+pub(crate) struct ResearchTransferStore {
     store: BlobStore,
     max_blob_bytes: u64,
 }
 
-pub struct ResearchTransferStagedBlob {
-    staged: StagedBlob,
-    descriptor: ResearchTransferBlobDescriptor,
-}
-
-impl ResearchTransferStagedBlob {
-    pub fn publish(self) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
-        let outcome = self
-            .staged
-            .publish()
-            .map_err(|error| map_blob_error("transfer publish", error))?;
-        let verified = match outcome {
-            BlobPublishOutcome::Published(desc) | BlobPublishOutcome::AlreadyExists(desc) => desc,
-        };
-        if verified.byte_len != self.descriptor.byte_len
-            || verified.sha256 != self.descriptor.sha256
-        {
-            return Err(integrity("published transfer blob failed revalidation"));
-        }
-        Ok(self.descriptor)
-    }
-}
-
 impl ResearchTransferStore {
-    pub fn open(config: &ResearchTransferStoreConfig) -> Result<Self, PersistenceError> {
+    pub(crate) fn open(config: &ResearchTransferStoreConfig) -> Result<Self, LabError> {
         config.validate()?;
         #[cfg(not(windows))]
         ensure_root(&config.root)?;
         #[cfg(windows)]
         {
-            let _windows_guard = crate::fs::windows::WindowsCacheContext::open(&config.root)
-                .map_err(PersistenceError::ResearchUnsupportedFilesystem)?;
+            let _windows_guard = alfars_persistence::fs::windows::WindowsCacheContext::open(
+                &config.root,
+            )
+            .map_err(|detail| {
+                distributed_error(DistributedResearchErrorCode::UnsupportedCapability, detail)
+            })?;
         }
         let store = BlobStore::open(&config.to_blob_store_config())
             .map_err(|error| map_blob_error("transfer open", error))?;
@@ -387,47 +342,64 @@ impl ResearchTransferStore {
         })
     }
 
-    pub fn root(&self) -> &Path {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn root(&self) -> &Path {
         self.store.root()
     }
 
-    pub fn admit<R: Read>(
+    pub(crate) fn admit<R: Read>(
         &self,
         descriptor: &ResearchTransferBlobDescriptor,
         reader: &mut R,
-    ) -> Result<ResearchTransferBlobDescriptor, PersistenceError> {
-        self.stage(descriptor, reader)?.publish()
+    ) -> Result<ResearchTransferBlobDescriptor, LabError> {
+        let staged = self.stage(descriptor, reader)?;
+        Self::publish_staged(staged, descriptor)
     }
 
-    pub fn stage<R: Read>(
+    pub(crate) fn stage<R: Read>(
         &self,
         descriptor: &ResearchTransferBlobDescriptor,
         reader: &mut R,
-    ) -> Result<ResearchTransferStagedBlob, PersistenceError> {
+    ) -> Result<StagedBlob, LabError> {
         descriptor.validate(self.max_blob_bytes)?;
         let expected = BlobDescriptor::new(descriptor.sha256.clone(), descriptor.byte_len)
             .map_err(|error| map_blob_error("transfer descriptor", error))?;
-        let staged = self
-            .store
+        self.store
             .stage(Some(&expected), reader)
-            .map_err(|error| map_blob_error("transfer stage", error))?;
-        Ok(ResearchTransferStagedBlob {
-            staged,
-            descriptor: descriptor.clone(),
-        })
+            .map_err(|error| map_blob_error("transfer stage", error))
     }
 
-    pub fn open_blob(
+    pub(crate) fn publish_staged(
+        staged: StagedBlob,
+        descriptor: &ResearchTransferBlobDescriptor,
+    ) -> Result<ResearchTransferBlobDescriptor, LabError> {
+        let outcome = staged
+            .publish()
+            .map_err(|error| map_blob_error("transfer publish", error))?;
+        let verified = match outcome {
+            BlobPublishOutcome::Published(desc) | BlobPublishOutcome::AlreadyExists(desc) => desc,
+        };
+        if verified.byte_len != descriptor.byte_len || verified.sha256 != descriptor.sha256 {
+            return Err(transfer_integrity(
+                "published transfer blob failed revalidation",
+            ));
+        }
+        Ok(descriptor.clone())
+    }
+
+    pub(crate) fn open_blob(
         &self,
         descriptor: &ResearchTransferBlobDescriptor,
-    ) -> Result<File, PersistenceError> {
+    ) -> Result<File, LabError> {
         descriptor.validate(self.max_blob_bytes)?;
         let (verified, file) = self
             .store
             .open_verified(&descriptor.sha256, self.max_blob_bytes)
             .map_err(|error| map_blob_error("transfer open_blob", error))?;
         if verified.byte_len != descriptor.byte_len || verified.sha256 != descriptor.sha256 {
-            return Err(integrity("transfer blob failed descriptor validation"));
+            return Err(transfer_integrity(
+                "transfer blob failed descriptor validation",
+            ));
         }
         Ok(file)
     }
@@ -436,6 +408,7 @@ impl ResearchTransferStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::sha256_hex_bytes;
     use std::io::Write;
     use std::sync::Arc;
 
@@ -447,7 +420,7 @@ mod tests {
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         #[cfg(windows)]
-        crate::legacy::worker_protocol::secure_test_cache_root(root.path()).unwrap();
+        alfars_persistence::fs::windows::secure_test_cache_root(root.path()).unwrap();
         root
     }
 
@@ -478,7 +451,7 @@ mod tests {
         let bytes = b"authentic-owner-bytes";
         let descriptor = ResearchTransferBlobDescriptor {
             format_version: 1,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: sha256_hex_bytes(bytes).unwrap(),
             byte_len: bytes.len() as u64,
             media_type: ResearchTransferMediaType::MineDiscoveryResult,
         };
@@ -509,7 +482,7 @@ mod tests {
         let store = ResearchTransferStore::open(&config).unwrap();
         let descriptor = ResearchTransferBlobDescriptor {
             format_version: 1,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: sha256_hex_bytes(bytes).unwrap(),
             byte_len: bytes.len() as u64,
             media_type: ResearchTransferMediaType::MineDiscoveryResult,
         };
@@ -517,28 +490,30 @@ mod tests {
         let second_staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
         let publish_gate = Arc::new(std::sync::Barrier::new(3));
         let first_gate = Arc::clone(&publish_gate);
+        let first_desc = descriptor.clone();
         let first = std::thread::spawn(move || {
             first_gate.wait();
-            first_staged.publish()
+            ResearchTransferStore::publish_staged(first_staged, &first_desc)
         });
         let second_gate = Arc::clone(&publish_gate);
+        let second_desc = descriptor.clone();
         let second = std::thread::spawn(move || {
             second_gate.wait();
-            second_staged.publish()
+            ResearchTransferStore::publish_staged(second_staged, &second_desc)
         });
 
         publish_gate.wait();
         assert_eq!(first.join().unwrap().unwrap(), descriptor);
         assert_eq!(second.join().unwrap().unwrap(), descriptor);
 
-        let entries = std::fs::read_dir(store.root().join("blobs/sha256"))
+        let entries = std::fs::read_dir(store.store.root().join("blobs/sha256"))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name(), descriptor.sha256.as_str());
         assert_eq!(
-            std::fs::read_dir(store.root().join("staging"))
+            std::fs::read_dir(store.store.root().join("staging"))
                 .unwrap()
                 .count(),
             0
@@ -568,18 +543,22 @@ mod tests {
         let bytes = b"authentic-owner-bytes";
         let descriptor = ResearchTransferBlobDescriptor {
             format_version: 1,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: sha256_hex_bytes(bytes).unwrap(),
             byte_len: bytes.len() as u64,
             media_type: ResearchTransferMediaType::MineDiscoveryResult,
         };
         let staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
-        let final_path = store.root().join("blobs/sha256").join(&descriptor.sha256);
+        let final_path = store
+            .store
+            .root()
+            .join("blobs/sha256")
+            .join(&descriptor.sha256);
         std::fs::write(&final_path, bytes).unwrap();
 
-        let published = staged.publish().unwrap();
+        let published = ResearchTransferStore::publish_staged(staged, &descriptor).unwrap();
         assert_eq!(published, descriptor);
         assert_eq!(
-            std::fs::read_dir(store.root().join("staging"))
+            std::fs::read_dir(store.store.root().join("staging"))
                 .unwrap()
                 .count(),
             0
@@ -602,12 +581,16 @@ mod tests {
         let store = ResearchTransferStore::open(&config).unwrap();
         let descriptor = ResearchTransferBlobDescriptor {
             format_version: 1,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: sha256_hex_bytes(bytes).unwrap(),
             byte_len: bytes.len() as u64,
             media_type: ResearchTransferMediaType::MineDiscoveryResult,
         };
         let staged = store.stage(&descriptor, &mut bytes.as_slice()).unwrap();
-        let final_path = store.root().join("blobs/sha256").join(&descriptor.sha256);
+        let final_path = store
+            .store
+            .root()
+            .join("blobs/sha256")
+            .join(&descriptor.sha256);
         let different = b"different-owner-bytes";
         let mut collision = std::fs::OpenOptions::new()
             .write(true)
@@ -619,11 +602,14 @@ mod tests {
         drop(collision);
 
         assert!(matches!(
-            staged.publish(),
-            Err(PersistenceError::TransferIntegrity(_))
+            ResearchTransferStore::publish_staged(staged, &descriptor),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::Integrity,
+                ..
+            })
         ));
         assert_eq!(
-            std::fs::read_dir(store.root().join("staging"))
+            std::fs::read_dir(store.store.root().join("staging"))
                 .unwrap()
                 .count(),
             0
@@ -643,7 +629,7 @@ mod tests {
             max_task_allocation_bytes: 8192,
         };
         let store = ResearchTransferStore::open(&config).unwrap();
-        let stale_path = store.root().join("staging").join(".blob.restart.tmp");
+        let stale_path = store.store.root().join("staging").join(".blob.restart.tmp");
         let mut stale = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

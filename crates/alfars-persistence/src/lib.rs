@@ -1,8 +1,7 @@
 //! L1 Control-Plane Persistence (`alfars-persistence`, ADR-009).
 //!
-//! Organized as a strict acyclic Rust 2024 DAG:
-//! `error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}`,
-//! paired with policy-quarantined compatibility adapters under [`legacy`].
+//! Organized as a strict acyclic 100%-legacy-free Rust 2024 DAG:
+//! `error` ← `{fs, compress}` ← `atomic` ← `{blob, checkpoint, wal}`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -25,7 +24,6 @@ pub mod checkpoint;
 pub mod compress;
 pub mod error;
 pub mod fs;
-pub mod legacy;
 pub mod wal;
 
 pub use checkpoint::{

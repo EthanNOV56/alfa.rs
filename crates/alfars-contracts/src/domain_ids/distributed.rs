@@ -100,6 +100,16 @@ distributed_id!(
     ResearchTaskReceiptTag,
     "research task receipt id"
 );
+distributed_id!(
+    ResearchCoordinatorAuthorityId,
+    ResearchCoordinatorAuthorityTag,
+    "research coordinator authority id"
+);
+distributed_id!(
+    ResearchCoordinatorJournalId,
+    ResearchCoordinatorJournalTag,
+    "research coordinator journal id"
+);
 
 #[cfg(test)]
 mod tests {
@@ -119,5 +129,11 @@ mod tests {
         assert!(
             serde_json::from_str::<ResearchTaskId>(&format!("\"{}\"", "AB".repeat(32))).is_err()
         );
+        let authority = ResearchCoordinatorAuthorityId::from_digest([0x11; 32]);
+        assert_eq!(authority.as_str(), "11".repeat(32));
+        let journal = ResearchCoordinatorJournalId::parse("22".repeat(32)).expect("valid journal");
+        assert_eq!(journal.as_str(), "22".repeat(32));
+        assert!(ResearchCoordinatorAuthorityId::parse("ZZ".repeat(32)).is_err());
+        assert!(ResearchCoordinatorJournalId::parse("short").is_err());
     }
 }

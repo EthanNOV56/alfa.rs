@@ -5,7 +5,8 @@ use alfars_audit::{
     AuditEngine, AuditError, AuditEventKind, AuditPayload, AuditQuery, SignerHandle,
 };
 use alfars_contracts::domain_ids::distributed::{
-    MiningWaveId, ResearchTaskId, ResearchWorkerId, ResearchWorkerSessionId,
+    MiningWaveId, ResearchCoordinatorAuthorityId, ResearchTaskId, ResearchWorkerId,
+    ResearchWorkerSessionId,
 };
 use alfars_core::codec::canonical_json::canonical_json_to_vec_bounded;
 use alfars_core::ids::StorageHandle;
@@ -14,7 +15,6 @@ use alfars_distributed::coordination_audit::{
     RESEARCH_COORDINATION_AUDIT_SCHEMA, ResearchCoordinationAudit, ResearchCoordinationAuditKind,
     replay_research_coordination,
 };
-use alfars_persistence::legacy::research_transfer::ResearchCoordinatorAuthorityId;
 
 fn encode_payload(payload: &ResearchCoordinationAudit) -> AuditPayload {
     let bytes = canonical_json_to_vec_bounded(payload, 1024 * 1024).expect("canonical encode");
