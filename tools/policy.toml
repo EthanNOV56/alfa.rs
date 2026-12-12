@@ -694,6 +694,7 @@ crates = [
     "crates/alfars-warehouse/src/lib.rs",
     "crates/alfars-mine/src/lib.rs",
     "crates/alfars-lab/src/lib.rs",
+    "crates/alfars-distributed/src/lib.rs",
 ]
 
 [diff_guard]

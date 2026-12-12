@@ -2,12 +2,13 @@
 //! (Depth-4 module, ADR-021; `http ⊥ worker`, zero direct `sha2` / `zeroize`).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -20,7 +21,7 @@ use alfars_lab::{AlfarsLab, LabError};
 use alfars_persistence::fs::credential::SecretBytes;
 
 use crate::coordinator::DistributedResearchCoordinator;
-use crate::error::sha256_hex_bytes;
+use crate::error::{distributed_error as wire_error, sha256_bytes};
 use crate::transfer::{ResearchTransferBlobDescriptor, ResearchTransferMediaType};
 use crate::types::{
     DistributedResearchErrorBody, ResearchBlobLeaseAuthorization, ResearchTaskCheckpointRequest,
@@ -29,6 +30,7 @@ use crate::types::{
 };
 
 const HEADER_BUFFER_BYTES: usize = 4_608;
+const HEADER_READ_CHUNK_BYTES: usize = 1_024;
 const START_LINE_BYTES: usize = 512;
 const HEADER_SECTION_BYTES: usize = 4_096;
 const MAX_HEADER_FIELDS: usize = 16;
@@ -38,8 +40,17 @@ const REGISTER_BODY_BYTES: usize = 65_536;
 const LEASE_BODY_BYTES: usize = 4_096;
 const TASK_BODY_BYTES: usize = 16_777_216;
 const ERROR_DETAIL_BYTES: usize = 4_096;
-const MAX_IN_FLIGHT_CONNECTIONS: usize = 64;
-const IO_TIMEOUT: StdDuration = StdDuration::from_secs(100);
+const MAX_IN_FLIGHT_CONNECTIONS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
+const HEAD_DEADLINE: StdDuration = StdDuration::from_secs(5);
+const JSON_DEADLINE: StdDuration = StdDuration::from_secs(30);
+const BLOB_DEADLINE: StdDuration = StdDuration::from_secs(100);
+const SATURATION_WRITE_TIMEOUT: StdDuration = StdDuration::from_millis(250);
+const GRACEFUL_CLOSE_TIMEOUT: StdDuration = StdDuration::from_millis(50);
+const GRACEFUL_CLOSE_DRAIN_BYTES: usize = 65_536;
+const ACCEPT_POLL_INTERVAL: StdDuration = StdDuration::from_millis(10);
+const STOP_POLL_INTERVAL: StdDuration = StdDuration::from_millis(100);
+const SATURATED_503_BODY: &[u8] = br#"{"format_version":1,"code":"coordinator_unavailable","detail":"coordinator connection limit saturated"}"#;
+
 const JSON_HEADERS: &[&str] = &["authorization", "content-length", "content-type", "host"];
 const BLOB_GET_HEADERS: &[&str] = &[
     "authorization",
@@ -65,11 +76,56 @@ const BLOB_PUT_HEADERS: &[&str] = &[
     "x-alfars-worker-session-id",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    RegisterWorker,
+    LeaseTasks,
+    RenewTask,
+    CheckpointTask,
+    CommitTask,
+    TaskStatus,
+    GetBlob,
+    PutBlob,
+}
+
+impl Route {
+    fn spec(self) -> (usize, &'static [&'static str], Option<&'static str>) {
+        match self {
+            Self::RegisterWorker => (REGISTER_BODY_BYTES, JSON_HEADERS, Some("application/json")),
+            Self::LeaseTasks => (LEASE_BODY_BYTES, JSON_HEADERS, Some("application/json")),
+            Self::RenewTask | Self::CheckpointTask | Self::CommitTask | Self::TaskStatus => {
+                (TASK_BODY_BYTES, JSON_HEADERS, Some("application/json"))
+            }
+            Self::GetBlob => (0, BLOB_GET_HEADERS, None),
+            Self::PutBlob => (
+                usize::MAX,
+                BLOB_PUT_HEADERS,
+                Some("application/octet-stream"),
+            ),
+        }
+    }
+}
+
+fn match_route(method: &str, path: &str) -> Option<Route> {
+    match (method, path) {
+        ("POST", "/v1/workers/register") => Some(Route::RegisterWorker),
+        ("POST", "/v1/tasks/lease") => Some(Route::LeaseTasks),
+        ("POST", "/v1/tasks/renew") => Some(Route::RenewTask),
+        ("POST", "/v1/tasks/checkpoint") => Some(Route::CheckpointTask),
+        ("POST", "/v1/tasks/commit") => Some(Route::CommitTask),
+        ("POST", "/v1/tasks/status") => Some(Route::TaskStatus),
+        ("GET", p) if blob_parts(p).is_some() => Some(Route::GetBlob),
+        ("PUT", p) if blob_parts(p).is_some() => Some(Route::PutBlob),
+        _ => None,
+    }
+}
+
 struct Request {
-    method: String,
+    route: Route,
     path: String,
     headers: RequestHeaders,
     content_length: usize,
+    body_prefix: Vec<u8>,
     body: Vec<u8>,
 }
 
@@ -96,27 +152,26 @@ impl RequestHeaders {
         self.headers.get(key).map(String::as_str)
     }
 
-    fn authorization(&self) -> Option<&[u8]> {
+    fn authorization_token(&self) -> Option<&[u8]> {
         self.authorization.as_ref().map(SecretBytes::as_slice)
     }
 
-    fn insert(&mut self, lower: String, value: &str) {
-        if lower == "authorization" {
-            self.authorization = Some(SecretBytes::from_bytes(value.as_bytes().to_vec()));
-        } else {
-            self.headers.insert(lower, value.to_string());
-        }
+    fn insert_header(&mut self, lower: String, value: &str) {
+        self.headers.insert(lower, value.to_string());
+    }
+
+    fn insert_authorization_token(&mut self, token: &[u8]) {
+        self.authorization = Some(SecretBytes::from_bytes(token.to_vec()));
     }
 }
 
 struct ConnectionAdmission {
     in_flight: AtomicUsize,
-    maximum: usize,
+    maximum: NonZeroUsize,
 }
 
 impl ConnectionAdmission {
-    fn new(maximum: usize) -> Self {
-        assert!(maximum > 0, "connection admission maximum must be positive");
+    fn new(maximum: NonZeroUsize) -> Self {
         Self {
             in_flight: AtomicUsize::new(0),
             maximum,
@@ -124,9 +179,10 @@ impl ConnectionAdmission {
     }
 
     fn try_acquire(self: &Arc<Self>) -> Option<ConnectionPermit> {
+        let cap = self.maximum.get();
         self.in_flight
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current < self.maximum).then_some(current + 1)
+                (current < cap).then_some(current + 1)
             })
             .ok()
             .map(|_| ConnectionPermit {
@@ -151,22 +207,10 @@ impl Drop for ConnectionPermit {
     }
 }
 
-enum ConnectionSpawn {
-    Spawned(JoinHandle<()>),
-    Refused,
-}
-
-fn spawn_admitted_handler<F>(
-    admission: &Arc<ConnectionAdmission>,
-    handler: F,
-) -> std::io::Result<ConnectionSpawn>
+fn spawn_with_permit<F>(permit: ConnectionPermit, handler: F) -> io::Result<JoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
 {
-    let Some(permit) = admission.try_acquire() else {
-        drop(handler);
-        return Ok(ConnectionSpawn::Refused);
-    };
     std::thread::Builder::new()
         .name("alfars-research-http".to_string())
         .spawn(move || {
@@ -174,14 +218,6 @@ where
             handler();
             drop(permit_guard);
         })
-        .map(ConnectionSpawn::Spawned)
-}
-
-fn wire_error(code: DistributedResearchErrorCode, detail: impl Into<String>) -> LabError {
-    LabError::DistributedResearch {
-        code,
-        detail: detail.into(),
-    }
 }
 
 fn error_status(code: DistributedResearchErrorCode) -> u16 {
@@ -230,13 +266,121 @@ fn distributed_parts(error: LabError) -> (DistributedResearchErrorCode, String) 
     }
 }
 
-fn write_response(
+fn next_io_timeout(
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+    label: &str,
+) -> io::Result<StdDuration> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            ErrorKind::ConnectionAborted,
+            "coordinator shutting down",
+        ));
+    }
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                format!("cumulative HTTP {label} deadline exceeded"),
+            )
+        })?;
+    Ok(if stop.is_some() {
+        remaining.min(STOP_POLL_INTERVAL)
+    } else {
+        remaining
+    })
+}
+
+struct DeadlineReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+    stop: &'a AtomicBool,
+}
+
+impl<'a> DeadlineReader<'a> {
+    fn new(stream: &'a mut TcpStream, deadline: Instant, stop: &'a AtomicBool) -> Self {
+        Self {
+            stream,
+            deadline,
+            stop,
+        }
+    }
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let step = next_io_timeout(self.deadline, Some(self.stop), "read")?;
+            self.stream.set_read_timeout(Some(step))?;
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn write_all_deadline(
     stream: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let step = next_io_timeout(deadline, stop, "write")?;
+        stream.set_write_timeout(Some(step))?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole HTTP response buffer",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn flush_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
+    loop {
+        let step = next_io_timeout(deadline, stop, "flush")?;
+        stream.set_write_timeout(Some(step))?;
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn format_response_head(
     status: u16,
     content_type: &str,
-    headers: &[(&str, String)],
-    body: &[u8],
-) -> std::io::Result<()> {
+    headers: &[(&str, &str)],
+    content_length: u64,
+) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -246,32 +390,49 @@ fn write_response(
         413 => "Payload Too Large",
         _ => "Service Unavailable",
     };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: {content_type}\r\n",
-        body.len()
-    )?;
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: {content_length}\r\nContent-Type: {content_type}\r\n"
+    );
     for (name, value) in headers {
-        write!(stream, "{name}: {value}\r\n")?;
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
     }
-    stream.write_all(b"\r\n")?;
-    stream.write_all(body)?;
-    stream.flush()
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+fn write_response_deadline(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let head = format_response_head(status, content_type, headers, body.len() as u64);
+    write_all_deadline(stream, &head, deadline, stop)?;
+    write_all_deadline(stream, body, deadline, stop)?;
+    flush_deadline(stream, deadline, stop)
 }
 
 fn write_stream_response(
     stream: &mut TcpStream,
     descriptor: &ResearchTransferBlobDescriptor,
-    file: &mut std::fs::File,
+    file: &mut impl Read,
+    deadline: Instant,
+    stop: &AtomicBool,
+    headers_sent: &mut bool,
 ) -> Result<(), LabError> {
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nX-Alfars-SHA256: {}\r\nX-Alfars-Media-Type: {}\r\n\r\n",
-        descriptor.byte_len,
-        descriptor.sha256,
-        descriptor.media_type.as_str(),
-    )
-    .map_err(|error| {
+    let extra = [
+        ("X-Alfars-SHA256", descriptor.sha256.as_str()),
+        ("X-Alfars-Media-Type", descriptor.media_type.as_str()),
+    ];
+    let head = format_response_head(200, "application/octet-stream", &extra, descriptor.byte_len);
+    *headers_sent = true;
+    write_all_deadline(stream, &head, deadline, Some(stop)).map_err(|error| {
         wire_error(
             DistributedResearchErrorCode::CoordinatorUnavailable,
             format!("blob response header failed: {error}"),
@@ -286,19 +447,25 @@ fn write_stream_response(
                 "blob response chunk exceeds host width",
             )
         })?;
-        let read = file.read(&mut buffer[..maximum]).map_err(|error| {
-            wire_error(
-                DistributedResearchErrorCode::Integrity,
-                format!("blob response read failed: {error}"),
-            )
-        })?;
+        let read = loop {
+            match file.read(&mut buffer[..maximum]) {
+                Ok(n) => break n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(wire_error(
+                        DistributedResearchErrorCode::Integrity,
+                        format!("blob response read failed: {error}"),
+                    ));
+                }
+            }
+        };
         if read == 0 {
             return Err(wire_error(
                 DistributedResearchErrorCode::Integrity,
                 "blob response ended before its declared length",
             ));
         }
-        stream.write_all(&buffer[..read]).map_err(|error| {
+        write_all_deadline(stream, &buffer[..read], deadline, Some(stop)).map_err(|error| {
             wire_error(
                 DistributedResearchErrorCode::CoordinatorUnavailable,
                 format!("blob response write failed: {error}"),
@@ -306,7 +473,7 @@ fn write_stream_response(
         })?;
         remaining -= read as u64;
     }
-    stream.flush().map_err(|error| {
+    flush_deadline(stream, deadline, Some(stop)).map_err(|error| {
         wire_error(
             DistributedResearchErrorCode::CoordinatorUnavailable,
             format!("blob response flush failed: {error}"),
@@ -314,14 +481,31 @@ fn write_stream_response(
     })
 }
 
-fn write_json<T: Serialize>(stream: &mut TcpStream, value: &T) -> Result<(), LabError> {
-    let body = serde_json::to_vec(value).map_err(|error| {
+fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, LabError> {
+    serde_json::to_vec(value).map_err(|error| {
         wire_error(
             DistributedResearchErrorCode::Internal,
             format!("response encoding failed: {error}"),
         )
-    })?;
-    write_response(stream, 200, "application/json", &[], &body).map_err(|error| {
+    })
+}
+
+fn write_json_bytes(
+    stream: &mut TcpStream,
+    body: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(), LabError> {
+    write_response_deadline(
+        stream,
+        200,
+        "application/json",
+        &[],
+        body,
+        deadline,
+        Some(stop),
+    )
+    .map_err(|error| {
         wire_error(
             DistributedResearchErrorCode::CoordinatorUnavailable,
             format!("response write failed: {error}"),
@@ -329,7 +513,47 @@ fn write_json<T: Serialize>(stream: &mut TcpStream, value: &T) -> Result<(), Lab
     })
 }
 
-fn write_error(stream: &mut TcpStream, error: LabError) {
+/// RFC 7230 §6.6 graceful close: send FIN before closing and drain a bounded
+/// amount of unread request bytes so Linux does not emit TCP RST wiping out
+/// the just-flushed HTTP/1.1 error response.
+fn graceful_close_after_error(stream: &mut TcpStream, drain_timeout: Option<StdDuration>) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut drained = 0usize;
+    let mut scratch = [0u8; 4_096];
+    match drain_timeout {
+        Some(timeout) => {
+            let drain_deadline = Instant::now() + timeout;
+            while drained < GRACEFUL_CLOSE_DRAIN_BYTES {
+                let Some(remaining) = drain_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    break;
+                };
+                if stream.set_read_timeout(Some(remaining)).is_err() {
+                    break;
+                }
+                match stream.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => drained = drained.saturating_add(n),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        None if stream.set_nonblocking(true).is_ok() => {
+            while drained < GRACEFUL_CLOSE_DRAIN_BYTES {
+                match stream.read(&mut scratch) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained = drained.saturating_add(n),
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn write_error(stream: &mut TcpStream, error: LabError, deadline: Instant) {
     let (code, detail) = distributed_parts(error);
     let body = serde_json::to_vec(&DistributedResearchErrorBody {
         format_version: 1,
@@ -340,39 +564,41 @@ fn write_error(stream: &mut TcpStream, error: LabError) {
         b"{\"format_version\":1,\"code\":\"internal\",\"detail\":\"error encoding failed\"}"
             .to_vec()
     });
-    let _ = write_response(stream, error_status(code), "application/json", &[], &body);
+    let _ = write_response_deadline(
+        stream,
+        error_status(code),
+        "application/json",
+        &[],
+        &body,
+        deadline,
+        None,
+    );
+    graceful_close_after_error(stream, Some(GRACEFUL_CLOSE_TIMEOUT));
 }
 
-fn header_end(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|position| position + 4)
+fn write_saturated_503(mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let deadline = Instant::now() + SATURATION_WRITE_TIMEOUT;
+    let _ = write_response_deadline(
+        &mut stream,
+        503,
+        "application/json",
+        &[],
+        SATURATED_503_BODY,
+        deadline,
+        None,
+    );
+    graceful_close_after_error(&mut stream, None);
 }
 
-fn parse_content_length(headers: &RequestHeaders) -> Result<usize, LabError> {
-    let value = headers.get("content-length").ok_or_else(|| {
-        wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            "Content-Length is required",
-        )
-    })?;
-    value.parse::<usize>().map_err(|_| {
-        wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            "Content-Length is invalid",
-        )
-    })
-}
-
-fn read_request_head(stream: &mut TcpStream, io_timeout: StdDuration) -> Result<Request, LabError> {
-    stream
-        .set_read_timeout(Some(io_timeout))
-        .map_err(|error| wire_error(DistributedResearchErrorCode::Internal, error.to_string()))?;
-    stream
-        .set_write_timeout(Some(io_timeout))
-        .map_err(|error| wire_error(DistributedResearchErrorCode::Internal, error.to_string()))?;
-    read_request_head_from(stream)
+fn read_request_head(
+    stream: &mut TcpStream,
+    head_deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<Request, LabError> {
+    let mut reader = DeadlineReader::new(stream, head_deadline, stop);
+    read_request_head_from(&mut reader)
 }
 
 fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
@@ -387,30 +613,39 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
     let mut header = SecretBytes::from_bytes(raw);
     let mut header_len = 0usize;
     let end = loop {
-        if let Some(end) = header_end(&header.as_slice()[..header_len]) {
-            break end;
-        }
-        if header_len == HEADER_BUFFER_BYTES {
+        let remaining_cap = HEADER_BUFFER_BYTES - header_len;
+        if remaining_cap == 0 {
             return Err(wire_error(
                 DistributedResearchErrorCode::ResourceLimit,
                 "HTTP header exceeds the fixed pre-parser buffer",
             ));
         }
-        let read = stream
-            .read(&mut header.as_mut_slice()[header_len..header_len + 1])
-            .map_err(|error| {
-                wire_error(
+        let to_read = HEADER_READ_CHUNK_BYTES.min(remaining_cap);
+        let read = match stream.read(&mut header.as_mut_slice()[header_len..header_len + to_read]) {
+            Ok(0) => {
+                return Err(wire_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    "HTTP request ended before its header",
+                ));
+            }
+            Ok(n) => n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(wire_error(
                     DistributedResearchErrorCode::InvalidRequest,
                     format!("HTTP header read failed: {error}"),
-                )
-            })?;
-        if read == 0 {
-            return Err(wire_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "HTTP request ended before its header",
-            ));
-        }
+                ));
+            }
+        };
+        let prev_len = header_len;
         header_len += read;
+        let scan_start = prev_len.saturating_sub(3);
+        if let Some(rel) = header.as_slice()[scan_start..header_len]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break scan_start + rel + 4;
+        }
     };
     let text = std::str::from_utf8(&header.as_slice()[..end]).map_err(|_| {
         wire_error(
@@ -480,9 +715,35 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
             || !name
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-                && !name.eq_ignore_ascii_case("authorization")
         {
+            return Err(wire_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "HTTP header violates the closed ASCII grammar",
+            ));
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            if headers.contains_key("authorization") {
+                return Err(wire_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    "duplicate HTTP header",
+                ));
+            }
+            let raw_bytes = value.as_bytes();
+            if raw_bytes.len() != 50
+                || &raw_bytes[..7] != b"Bearer "
+                || !raw_bytes[7..]
+                    .iter()
+                    .all(|&byte| (0x21..=0x7e).contains(&byte))
+            {
+                return Err(wire_error(
+                    DistributedResearchErrorCode::AuthenticationFailed,
+                    "Authorization violates closed printable ASCII Bearer grammar",
+                ));
+            }
+            headers.insert_authorization_token(&raw_bytes[7..]);
+            continue;
+        }
+        if !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
             return Err(wire_error(
                 DistributedResearchErrorCode::InvalidRequest,
                 "HTTP header violates the closed ASCII grammar",
@@ -495,33 +756,53 @@ fn read_request_head_from(stream: &mut impl Read) -> Result<Request, LabError> {
                 "duplicate HTTP header",
             ));
         }
-        headers.insert(lower, value);
+        headers.insert_header(lower, value);
     }
-    let content_length = parse_content_length(&headers)?;
-    let limit = match (method, path) {
-        ("POST", "/v1/workers/register") => REGISTER_BODY_BYTES,
-        ("POST", "/v1/tasks/lease") => LEASE_BODY_BYTES,
-        ("POST", _) => TASK_BODY_BYTES,
-        ("GET", _) => 0,
-        ("PUT", _) => usize::MAX,
-        _ => TASK_BODY_BYTES,
-    };
-    if content_length > limit {
+    let route = match_route(method, path).ok_or_else(|| {
+        wire_error(
+            DistributedResearchErrorCode::NotFound,
+            "unknown distributed research endpoint",
+        )
+    })?;
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| {
+            wire_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "Content-Length is missing or invalid",
+            )
+        })?;
+    let (body_cap, _, _) = route.spec();
+    if content_length > body_cap {
         return Err(wire_error(
             DistributedResearchErrorCode::ResourceLimit,
             "HTTP body exceeds its endpoint cap",
         ));
     }
+    let body_prefix = header.as_slice()[end..header_len].to_vec();
+    if body_prefix.len() > content_length {
+        return Err(wire_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            "HTTP request contains trailing bytes past Content-Length",
+        ));
+    }
     Ok(Request {
-        method: method.to_string(),
+        route,
         path: path.to_string(),
         headers,
         content_length,
+        body_prefix,
         body: Vec::new(),
     })
 }
 
-fn read_request_body(stream: &mut TcpStream, request: &mut Request) -> Result<(), LabError> {
+fn read_request_body(
+    stream: &mut TcpStream,
+    request: &mut Request,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(), LabError> {
     request
         .body
         .try_reserve_exact(request.content_length)
@@ -531,13 +812,22 @@ fn read_request_body(stream: &mut TcpStream, request: &mut Request) -> Result<()
                 "HTTP body reservation failed",
             )
         })?;
+    let prefix_len = request.body_prefix.len();
+    request.body.extend_from_slice(&request.body_prefix);
+    request.body_prefix.clear();
+    if prefix_len == request.content_length {
+        return Ok(());
+    }
     request.body.resize(request.content_length, 0);
-    stream.read_exact(&mut request.body).map_err(|error| {
-        wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            format!("HTTP body read failed: {error}"),
-        )
-    })
+    let mut reader = DeadlineReader::new(stream, deadline, stop);
+    reader
+        .read_exact(&mut request.body[prefix_len..])
+        .map_err(|error| {
+            wire_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                format!("HTTP body read failed: {error}"),
+            )
+        })
 }
 
 fn require_headers(request: &Request, expected: &[&str]) -> Result<(), LabError> {
@@ -554,20 +844,20 @@ fn require_headers(request: &Request, expected: &[&str]) -> Result<(), LabError>
     Ok(())
 }
 
-fn credential_sha256(request: &Request) -> Result<String, LabError> {
-    let bytes = request.headers.authorization().ok_or_else(|| {
+fn credential_sha256_bytes(request: &Request) -> Result<[u8; 32], LabError> {
+    let token = request.headers.authorization_token().ok_or_else(|| {
         wire_error(
             DistributedResearchErrorCode::AuthenticationFailed,
             "Authorization is required",
         )
     })?;
-    if bytes.len() != 50 || &bytes[..7] != b"Bearer " || !bytes[7..].iter().all(u8::is_ascii) {
+    if token.len() != 43 || !token.iter().all(|&byte| (0x21..=0x7e).contains(&byte)) {
         return Err(wire_error(
             DistributedResearchErrorCode::AuthenticationFailed,
             "Authorization is invalid",
         ));
     }
-    sha256_hex_bytes(&bytes[7..])
+    sha256_bytes(token)
 }
 
 fn decode_json<T>(body: &[u8], maximum: usize) -> Result<T, LabError>
@@ -590,64 +880,60 @@ where
     Ok(decoded)
 }
 
+fn header_str<'a>(request: &'a Request, key: &str, detail: &str) -> Result<&'a str, LabError> {
+    request
+        .headers
+        .get(key)
+        .ok_or_else(|| wire_error(DistributedResearchErrorCode::InvalidRequest, detail))
+}
+
+fn header_parsed<T: std::str::FromStr>(
+    request: &Request,
+    key: &str,
+    detail: &str,
+) -> Result<T, LabError> {
+    request
+        .headers
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| wire_error(DistributedResearchErrorCode::InvalidRequest, detail))
+}
+
 fn lease_authorization(
     request: &Request,
     task_id: &str,
 ) -> Result<ResearchBlobLeaseAuthorization, LabError> {
     Ok(ResearchBlobLeaseAuthorization {
-        format_version: request
-            .headers
-            .get("x-alfars-format-version")
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| {
-                wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "invalid format-version header",
-                )
-            })?,
-        task_id: ResearchTaskId::parse(task_id.to_string())?,
-        task_fingerprint: request
-            .headers
-            .get("x-alfars-task-fingerprint")
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "missing task fingerprint header",
-                )
-            })?,
-        worker_session_id: ResearchWorkerSessionId::parse(
-            request
-                .headers
-                .get("x-alfars-worker-session-id")
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    wire_error(
-                        DistributedResearchErrorCode::InvalidRequest,
-                        "missing worker session header",
-                    )
-                })?,
+        format_version: header_parsed(
+            request,
+            "x-alfars-format-version",
+            "invalid format-version header",
         )?,
-        coordinator_generation: request
-            .headers
-            .get("x-alfars-coordinator-generation")
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| {
-                wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "invalid coordinator generation header",
-                )
-            })?,
-        fencing_epoch: request
-            .headers
-            .get("x-alfars-fencing-epoch")
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| {
-                wire_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "invalid fencing epoch header",
-                )
-            })?,
+        task_id: ResearchTaskId::parse(task_id.to_string())?,
+        task_fingerprint: header_str(
+            request,
+            "x-alfars-task-fingerprint",
+            "missing task fingerprint header",
+        )?
+        .to_owned(),
+        worker_session_id: ResearchWorkerSessionId::parse(
+            header_str(
+                request,
+                "x-alfars-worker-session-id",
+                "missing worker session header",
+            )?
+            .to_owned(),
+        )?,
+        coordinator_generation: header_parsed(
+            request,
+            "x-alfars-coordinator-generation",
+            "invalid coordinator generation header",
+        )?,
+        fencing_epoch: header_parsed(
+            request,
+            "x-alfars-fencing-epoch",
+            "invalid fencing epoch header",
+        )?,
     })
 }
 
@@ -655,7 +941,8 @@ fn authenticated_node(
     coordinator: &DistributedResearchCoordinator,
     request: &Request,
 ) -> Result<String, LabError> {
-    coordinator.authenticate_research_credential(&credential_sha256(request)?)
+    let digest = credential_sha256_bytes(request)?;
+    coordinator.authenticate_research_credential(&digest)
 }
 
 fn ensure_session_node(
@@ -715,30 +1002,18 @@ fn preflight_request(
     distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     request: &Request,
 ) -> Result<(), LabError> {
-    let expected = match (request.method.as_str(), request.path.as_str()) {
-        ("POST", _) => JSON_HEADERS,
-        ("GET", path) if blob_parts(path).is_some() => BLOB_GET_HEADERS,
-        ("PUT", path) if blob_parts(path).is_some() => BLOB_PUT_HEADERS,
-        _ => {
-            return Err(wire_error(
-                DistributedResearchErrorCode::NotFound,
-                "unknown distributed research endpoint",
-            ));
-        }
-    };
-    require_headers(request, expected)?;
-    if request.method == "POST" && request.headers.get("content-type") != Some("application/json") {
-        return Err(wire_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            "JSON content type is required",
-        ));
-    }
-    if request.method == "PUT"
-        && request.headers.get("content-type") != Some("application/octet-stream")
+    let (_, expected_headers, required_ct) = request.route.spec();
+    require_headers(request, expected_headers)?;
+    if let Some(required_ct) = required_ct
+        && request.headers.get("content-type") != Some(required_ct)
     {
         return Err(wire_error(
             DistributedResearchErrorCode::InvalidRequest,
-            "blob content type is required",
+            if required_ct == "application/json" {
+                "JSON content type is required"
+            } else {
+                "blob content type is required"
+            },
         ));
     }
     let distributed_guard = lock_coordinator(distributed)?;
@@ -757,7 +1032,8 @@ fn preflight_request(
 fn handle_blob_put(
     distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     stream: &mut TcpStream,
-    request: &Request,
+    mut request: Request,
+    stop: &AtomicBool,
 ) -> Result<(), LabError> {
     let (task, digest) = blob_parts(&request.path).ok_or_else(|| {
         wire_error(
@@ -771,7 +1047,7 @@ fn handle_blob_put(
             "blob path and header digest differ",
         ));
     }
-    let authorization = lease_authorization(request, task)?;
+    let authorization = lease_authorization(&request, task)?;
     let descriptor = ResearchTransferBlobDescriptor {
         format_version: authorization.format_version,
         sha256: digest.to_string(),
@@ -788,12 +1064,55 @@ fn handle_blob_put(
                 .unwrap_or_default(),
         )?,
     };
+
+    // Phase 1 (Short lock): authorize fence & clone Arc-backed ResearchTransferStore.
+    let transfer_store = {
+        let mut distributed_guard = lock_coordinator(distributed)?;
+        let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+        ensure_session_node(coordinator, &request, &authorization.worker_session_id)?;
+        coordinator.prepare_blob_upload(&authorization, &descriptor)?
+    };
+
+    // Phase 2 (UNLOCKED): stream & stage blob under cumulative 100s deadline.
+    let blob_deadline = Instant::now() + BLOB_DEADLINE;
+    let prefix = std::mem::take(&mut request.body_prefix);
+    let staged = {
+        let deadline_reader = DeadlineReader::new(stream, blob_deadline, stop);
+        let mut bounded_body = Cursor::new(prefix)
+            .chain(deadline_reader)
+            .take(descriptor.byte_len);
+        transfer_store.stage(&descriptor, &mut bounded_body)?
+    };
+
+    // Phase 3 (Short lock): revalidate fence, atomic NOREPLACE publish, encode receipt in memory.
+    let response_body = {
+        let mut distributed_guard = lock_coordinator(distributed)?;
+        let coordinator = require_coordinator_mut(&mut distributed_guard)?;
+        ensure_session_node(coordinator, &request, &authorization.worker_session_id)?;
+        let receipt = coordinator.commit_blob_upload(&authorization, &descriptor, staged)?;
+        encode_json(&receipt)?
+    };
+
+    // Phase 4 (UNLOCKED): write 200 OK JSON response with Connection: close.
+    write_json_bytes(stream, &response_body, blob_deadline, stop)
+}
+
+fn run_locked_post_json<T, F>(
+    lab: &Arc<Mutex<AlfarsLab>>,
+    distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+    op: F,
+) -> Result<Vec<u8>, LabError>
+where
+    T: Serialize,
+    F: FnOnce(&mut AlfarsLab, &mut DistributedResearchCoordinator) -> Result<T, LabError>,
+{
+    let mut lab_guard = lab
+        .lock()
+        .map_err(|_| wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned"))?;
     let mut distributed_guard = lock_coordinator(distributed)?;
     let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-    ensure_session_node(coordinator, request, &authorization.worker_session_id)?;
-    let mut body = (&mut *stream).take(descriptor.byte_len);
-    let response = coordinator.admit_research_task_blob(&authorization, &descriptor, &mut body)?;
-    write_json(stream, &response)
+    let response = op(&mut lab_guard, coordinator)?;
+    encode_json(&response)
 }
 
 fn handle_request(
@@ -801,82 +1120,62 @@ fn handle_request(
     distributed: &Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     stream: &mut TcpStream,
     request: Request,
+    json_deadline: Instant,
+    stop: &AtomicBool,
+    headers_sent: &mut bool,
 ) -> Result<(), LabError> {
-    match (request.method.as_str(), request.path.as_str()) {
-        ("POST", "/v1/workers/register") => {
+    let json_body = match request.route {
+        Route::RegisterWorker => {
             let declaration: ResearchWorkerDeclaration =
                 decode_json(&request.body, REGISTER_BODY_BYTES)?;
-            let mut lab = lab.lock().map_err(|_| {
-                wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-            })?;
-            let mut distributed_guard = lock_coordinator(distributed)?;
-            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-            if authenticated_node(coordinator, &request)? != declaration.node_name {
-                return Err(wire_error(
-                    DistributedResearchErrorCode::AuthenticationFailed,
-                    "credential does not own declared node",
-                ));
-            }
-            let response = coordinator.register_research_worker(&mut lab, &declaration)?;
-            write_json(stream, &response)
+            run_locked_post_json(lab, distributed, |lab, coordinator| {
+                if authenticated_node(coordinator, &request)? != declaration.node_name {
+                    return Err(wire_error(
+                        DistributedResearchErrorCode::AuthenticationFailed,
+                        "credential does not own declared node",
+                    ));
+                }
+                coordinator.register_research_worker(lab, &declaration)
+            })?
         }
-        ("POST", "/v1/tasks/lease") => {
-            let body: ResearchWorkerLeaseRequest = decode_json(&request.body, LEASE_BODY_BYTES)?;
-            let mut lab = lab.lock().map_err(|_| {
-                wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-            })?;
-            let mut distributed_guard = lock_coordinator(distributed)?;
-            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-            ensure_session_node(coordinator, &request, &body.session_id)?;
-            let response =
-                coordinator.lease_research_tasks(&mut lab, &body.session_id, body.maximum)?;
-            write_json(stream, &response)
+        Route::LeaseTasks => {
+            let payload: ResearchWorkerLeaseRequest = decode_json(&request.body, LEASE_BODY_BYTES)?;
+            run_locked_post_json(lab, distributed, |lab, coordinator| {
+                ensure_session_node(coordinator, &request, &payload.session_id)?;
+                coordinator.lease_research_tasks(lab, &payload.session_id, payload.maximum)
+            })?
         }
-        ("POST", "/v1/tasks/renew") => {
+        Route::RenewTask => {
             let lease: ResearchTaskLease = decode_json(&request.body, TASK_BODY_BYTES)?;
-            let mut lab = lab.lock().map_err(|_| {
-                wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-            })?;
-            let mut distributed_guard = lock_coordinator(distributed)?;
-            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-            ensure_session_node(coordinator, &request, &lease.worker_session_id)?;
-            let response = coordinator.renew_research_task(&mut lab, &lease)?;
-            write_json(stream, &response)
+            run_locked_post_json(lab, distributed, |lab, coordinator| {
+                ensure_session_node(coordinator, &request, &lease.worker_session_id)?;
+                coordinator.renew_research_task(lab, &lease)
+            })?
         }
-        ("POST", "/v1/tasks/checkpoint") => {
-            let body: ResearchTaskCheckpointRequest = decode_json(&request.body, TASK_BODY_BYTES)?;
-            let mut lab = lab.lock().map_err(|_| {
-                wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-            })?;
-            let mut distributed_guard = lock_coordinator(distributed)?;
-            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-            ensure_session_node(coordinator, &request, &body.lease.worker_session_id)?;
-            let response =
-                coordinator.checkpoint_research_task(&mut lab, &body.lease, &body.checkpoint)?;
-            write_json(stream, &response)
+        Route::CheckpointTask => {
+            let payload: ResearchTaskCheckpointRequest =
+                decode_json(&request.body, TASK_BODY_BYTES)?;
+            run_locked_post_json(lab, distributed, |lab, coordinator| {
+                ensure_session_node(coordinator, &request, &payload.lease.worker_session_id)?;
+                coordinator.checkpoint_research_task(lab, &payload.lease, &payload.checkpoint)
+            })?
         }
-        ("POST", "/v1/tasks/commit") => {
-            let body: ResearchTaskCommitRequest = decode_json(&request.body, TASK_BODY_BYTES)?;
-            let mut lab = lab.lock().map_err(|_| {
-                wire_error(DistributedResearchErrorCode::Internal, "Lab mutex poisoned")
-            })?;
-            let mut distributed_guard = lock_coordinator(distributed)?;
-            let coordinator = require_coordinator_mut(&mut distributed_guard)?;
-            ensure_session_node(coordinator, &request, &body.lease.worker_session_id)?;
-            let response = coordinator.commit_research_task(&mut lab, &body.lease, &body.result)?;
-            write_json(stream, &response)
+        Route::CommitTask => {
+            let payload: ResearchTaskCommitRequest = decode_json(&request.body, TASK_BODY_BYTES)?;
+            run_locked_post_json(lab, distributed, |lab, coordinator| {
+                ensure_session_node(coordinator, &request, &payload.lease.worker_session_id)?;
+                coordinator.commit_research_task(lab, &payload.lease, &payload.result)
+            })?
         }
-        ("POST", "/v1/tasks/status") => {
+        Route::TaskStatus => {
             let lease: ResearchTaskLease = decode_json(&request.body, TASK_BODY_BYTES)?;
             let distributed_guard = lock_coordinator(distributed)?;
             let coordinator = require_coordinator(&distributed_guard)?;
             ensure_session_node(coordinator, &request, &lease.worker_session_id)?;
-            let response = coordinator.research_task_status(&lease)?;
-            write_json(stream, &response)
+            encode_json(&coordinator.research_task_status(&lease)?)?
         }
-        ("GET", path) if blob_parts(path).is_some() => {
-            require_headers(&request, BLOB_GET_HEADERS)?;
-            let (task, digest) = blob_parts(path).ok_or_else(|| {
+        Route::GetBlob => {
+            let (task, digest) = blob_parts(&request.path).ok_or_else(|| {
                 wire_error(
                     DistributedResearchErrorCode::InvalidRequest,
                     "blob GET path is malformed",
@@ -889,34 +1188,145 @@ fn handle_request(
                 ensure_session_node(coordinator, &request, &authorization.worker_session_id)?;
                 coordinator.open_research_task_blob(&authorization, digest)?
             };
-            write_stream_response(stream, &descriptor, &mut file)?;
-            Ok(())
+            let blob_deadline = Instant::now() + BLOB_DEADLINE;
+            return write_stream_response(
+                stream,
+                &descriptor,
+                &mut file,
+                blob_deadline,
+                stop,
+                headers_sent,
+            );
         }
-        _ => Err(wire_error(
-            DistributedResearchErrorCode::NotFound,
-            "unknown distributed research endpoint",
-        )),
-    }
+        Route::PutBlob => {
+            return Err(wire_error(
+                DistributedResearchErrorCode::Internal,
+                "PUT route dispatched outside blob upload path",
+            ));
+        }
+    };
+    write_json_bytes(stream, &json_body, json_deadline, stop)
 }
 
 fn handle_connection(
     lab: Arc<Mutex<AlfarsLab>>,
     distributed: Arc<Mutex<Option<DistributedResearchCoordinator>>>,
     mut stream: TcpStream,
-    io_timeout: StdDuration,
+    stop: &AtomicBool,
+    head_timeout: StdDuration,
 ) {
-    let result = read_request_head(&mut stream, io_timeout).and_then(|mut request| {
+    let mut headers_sent = false;
+    let head_deadline = Instant::now() + head_timeout;
+    let result = read_request_head(&mut stream, head_deadline, stop).and_then(|mut request| {
         preflight_request(&distributed, &request)?;
-        if request.method == "PUT" {
-            handle_blob_put(&distributed, &mut stream, &request)
+        if request.route == Route::PutBlob {
+            handle_blob_put(&distributed, &mut stream, request, stop)
         } else {
-            read_request_body(&mut stream, &mut request)?;
-            handle_request(&lab, &distributed, &mut stream, request)
+            let json_deadline = Instant::now() + JSON_DEADLINE;
+            read_request_body(&mut stream, &mut request, json_deadline, stop)?;
+            handle_request(
+                &lab,
+                &distributed,
+                &mut stream,
+                request,
+                json_deadline,
+                stop,
+                &mut headers_sent,
+            )
         }
     });
-    match result {
-        Ok(()) => {}
-        Err(error) => write_error(&mut stream, error),
+    if let Err(error) = result
+        && !headers_sent
+    {
+        let error_deadline = if stop.load(Ordering::Acquire) {
+            Instant::now() + SATURATION_WRITE_TIMEOUT
+        } else {
+            Instant::now() + JSON_DEADLINE
+        };
+        write_error(&mut stream, error, error_deadline);
+    }
+}
+
+fn reap_finished_handlers(active_handlers: &mut Vec<JoinHandle<()>>) {
+    let mut index = 0usize;
+    while index < active_handlers.len() {
+        if active_handlers[index].is_finished() {
+            let handle = active_handlers.swap_remove(index);
+            let _ = handle.join();
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn serve_research_listener_with_limits(
+    lab: Arc<Mutex<AlfarsLab>>,
+    distributed: Arc<Mutex<Option<DistributedResearchCoordinator>>>,
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    max_in_flight: NonZeroUsize,
+    head_timeout: StdDuration,
+) -> Result<(), LabError> {
+    listener.set_nonblocking(true).map_err(|error| {
+        wire_error(
+            DistributedResearchErrorCode::Internal,
+            format!("coordinator listener setup failed: {error}"),
+        )
+    })?;
+    let admission = Arc::new(ConnectionAdmission::new(max_in_flight));
+    let mut active_handlers = Vec::<JoinHandle<()>>::new();
+    let mut fatal_error: Option<LabError> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        reap_finished_handlers(&mut active_handlers);
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                if let Some(permit) = admission.try_acquire() {
+                    let lab = Arc::clone(&lab);
+                    let distributed = Arc::clone(&distributed);
+                    let handler_stop = Arc::clone(&stop);
+                    match spawn_with_permit(permit, move || {
+                        handle_connection(lab, distributed, stream, &handler_stop, head_timeout);
+                    }) {
+                        Ok(handle) => active_handlers.push(handle),
+                        Err(error) => {
+                            fatal_error = Some(wire_error(
+                                DistributedResearchErrorCode::CoordinatorUnavailable,
+                                format!("coordinator connection handler spawn failed: {error}"),
+                            ));
+                            break;
+                        }
+                    }
+                } else {
+                    write_saturated_503(stream);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL_INTERVAL);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Interrupted | ErrorKind::ConnectionAborted
+                ) => {}
+            Err(error) => {
+                fatal_error = Some(wire_error(
+                    DistributedResearchErrorCode::CoordinatorUnavailable,
+                    format!("coordinator accept failed: {error}"),
+                ));
+                break;
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    for handle in active_handlers {
+        let _ = handle.join();
+    }
+    match fatal_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -926,59 +1336,39 @@ pub fn serve_research_listener(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
 ) -> Result<(), LabError> {
-    listener.set_nonblocking(true).map_err(|error| {
-        wire_error(
-            DistributedResearchErrorCode::Internal,
-            format!("coordinator listener setup failed: {error}"),
-        )
-    })?;
-    let admission = Arc::new(ConnectionAdmission::new(MAX_IN_FLIGHT_CONNECTIONS));
-    while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let lab = Arc::clone(&lab);
-                let distributed = Arc::clone(&distributed);
-                match spawn_admitted_handler(&admission, move || {
-                    handle_connection(lab, distributed, stream, IO_TIMEOUT);
-                })
-                .map_err(|error| {
-                    wire_error(
-                        DistributedResearchErrorCode::CoordinatorUnavailable,
-                        format!("coordinator connection handler spawn failed: {error}"),
-                    )
-                })? {
-                    ConnectionSpawn::Spawned(handle) => drop(handle),
-                    ConnectionSpawn::Refused => {}
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(StdDuration::from_millis(10));
-            }
-            Err(error) => {
-                return Err(wire_error(
-                    DistributedResearchErrorCode::CoordinatorUnavailable,
-                    format!("coordinator accept failed: {error}"),
-                ));
-            }
-        }
-    }
-    Ok(())
+    serve_research_listener_with_limits(
+        lab,
+        distributed,
+        listener,
+        stop,
+        MAX_IN_FLIGHT_CONNECTIONS,
+        HEAD_DEADLINE,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read};
-    use std::sync::Arc;
+    use std::io::{self, Cursor, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
 
     use super::{
-        ConnectionAdmission, ConnectionSpawn, RequestHeaders, read_request_head_from,
-        spawn_admitted_handler,
+        ConnectionAdmission, RequestHeaders, read_request_head_from,
+        serve_research_listener_with_limits, spawn_with_permit, write_stream_response,
     };
     use crate::DistributedResearchErrorCode;
-    use alfars_lab::LabError;
+    use crate::error::sha256_hex_bytes;
+    use crate::transfer::{ResearchTransferBlobDescriptor, ResearchTransferMediaType};
+    use alfars_audit::{AuditEngine, SignerHandle};
+    use alfars_core::ids::StorageHandle;
+    use alfars_core::time::{FrozenClock, Timestamp};
+    use alfars_lab::{AlfarsLab, LabError};
+    use alfars_persistence::PersistenceStore;
+
+    const VALID_TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     struct PartialHeaderTimeout {
         bytes: &'static [u8],
@@ -997,38 +1387,268 @@ mod tests {
         }
     }
 
-    struct ClosedProbe(Arc<AtomicBool>);
+    struct ChunkedReader<'a> {
+        chunks: &'a [&'a [u8]],
+        index: usize,
+    }
 
-    impl Drop for ClosedProbe {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if self.index >= self.chunks.len() {
+                return Ok(0);
+            }
+            let chunk = self.chunks[self.index];
+            self.index += 1;
+            let count = output.len().min(chunk.len());
+            output[..count].copy_from_slice(&chunk[..count]);
+            Ok(count)
         }
+    }
+
+    fn dummy_lab() -> AlfarsLab {
+        let clock = FrozenClock::new(Timestamp::from_micros(100));
+        let audit = AuditEngine::new(&clock, SignerHandle::new(), StorageHandle::new(1));
+        AlfarsLab::new(
+            Box::new(clock),
+            PersistenceStore::new(StorageHandle::new(1), "http-test".into()),
+            audit,
+        )
+    }
+
+    fn read_http_response(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
     }
 
     #[test]
     fn distributed_http_authorization_owner_isolated_in_secret_bytes() {
         let mut headers = RequestHeaders::default();
-        headers.insert(
-            "authorization".into(),
-            "Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
+        headers.insert_authorization_token(VALID_TOKEN.as_bytes());
         assert!(headers.contains_key("authorization"));
         assert!(headers.get("authorization").is_none());
-        assert_eq!(
-            headers.authorization(),
-            Some(&b"Bearer AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"[..])
-        );
+        assert_eq!(headers.authorization_token(), Some(VALID_TOKEN.as_bytes()));
         let debug = format!("{:?}", headers.authorization.as_ref().unwrap());
         assert_eq!(debug, "SecretBytes([REDACTED])");
     }
 
     #[test]
+    fn incremental_header_scan_splits_crlf_across_chunks_and_preserves_body_prefix() {
+        let head = format!(
+            "POST /v1/tasks/lease HTTP/1.1\r\nAuthorization: Bearer {VALID_TOKEN}\r\nContent-Length: 10\r\nContent-Type: application/json\r\nHost: 127.0.0.1:8080\r\n\r\n0123456789"
+        );
+        let bytes = head.as_bytes();
+        let split_end = head.find("\r\n\r\n").unwrap();
+        // Test all 3 split boundaries inside \r\n\r\n (1+3, 2+2, 3+1) plus overflow body bytes.
+        for split_offset in [split_end + 1, split_end + 2, split_end + 3] {
+            let chunks = [&bytes[..split_offset], &bytes[split_offset..]];
+            let mut reader = ChunkedReader {
+                chunks: &chunks,
+                index: 0,
+            };
+            let request = read_request_head_from(&mut reader).unwrap();
+            assert_eq!(request.content_length, 10);
+            assert_eq!(request.body_prefix, b"0123456789");
+            assert_eq!(
+                request.headers.authorization_token(),
+                Some(VALID_TOKEN.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn control_byte_bearer_rejected_with_authentication_failed() {
+        for bad_byte in [0x00u8, 0x01, 0x1f, 0x20, 0x7f] {
+            let mut raw = format!(
+                "POST /v1/tasks/lease HTTP/1.1\r\nAuthorization: Bearer {}",
+                &VALID_TOKEN[..42]
+            )
+            .into_bytes();
+            raw.push(bad_byte);
+            raw.extend_from_slice(
+                b"\r\nContent-Length: 2\r\nContent-Type: application/json\r\nHost: 127.0.0.1:1\r\n\r\n{}",
+            );
+            let mut cursor = Cursor::new(raw);
+            let error = match read_request_head_from(&mut cursor) {
+                Ok(_) => panic!("control byte 0x{bad_byte:02x} was accepted in Bearer token"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(
+                    error,
+                    LabError::DistributedResearch {
+                        code: DistributedResearchErrorCode::AuthenticationFailed,
+                        ..
+                    }
+                ),
+                "unexpected error for control byte 0x{bad_byte:02x}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_post_rejected_404_before_16mib_body_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            serve_research_listener_with_limits(
+                Arc::new(Mutex::new(dummy_lab())),
+                Arc::new(Mutex::new(None)),
+                listener,
+                server_stop,
+                NonZeroUsize::MIN.saturating_add(3),
+                Duration::from_secs(2),
+            )
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let raw = format!(
+            "POST /v1/unknown/route HTTP/1.1\r\nAuthorization: Bearer {VALID_TOKEN}\r\nContent-Length: 16777216\r\nContent-Type: application/json\r\nHost: {addr}\r\n\r\n"
+        );
+        client.write_all(raw.as_bytes()).unwrap();
+        client.flush().unwrap();
+        // Do NOT send any body bytes: server must reject immediately with 404!
+        let response = read_http_response(&mut client);
+        assert!(
+            response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("Connection: close\r\n"), "{response}");
+        assert!(response.contains("\"code\":\"not_found\""), "{response}");
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn slowloris_header_timeout_returns_400_with_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            serve_research_listener_with_limits(
+                Arc::new(Mutex::new(dummy_lab())),
+                Arc::new(Mutex::new(None)),
+                listener,
+                server_stop,
+                NonZeroUsize::MIN.saturating_add(3),
+                Duration::from_millis(150),
+            )
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"POST /v1/tasks/lease ").unwrap();
+        client.flush().unwrap();
+        let start = Instant::now();
+        let response = read_http_response(&mut client);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("Connection: close\r\n"), "{response}");
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn saturation_returns_bounded_503_and_stop_joins_active_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            serve_research_listener_with_limits(
+                Arc::new(Mutex::new(dummy_lab())),
+                Arc::new(Mutex::new(None)),
+                listener,
+                server_stop,
+                NonZeroUsize::MIN, // Cap = 1 in-flight connection.
+                Duration::from_secs(5),
+            )
+        });
+
+        // Hold the sole connection permit open with an incomplete header.
+        let mut holder = TcpStream::connect(addr).unwrap();
+        holder.write_all(b"POST /v1/tasks/lease").unwrap();
+        holder.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Second connection hits saturation and receives bounded 503 with Connection: close.
+        let mut saturated = TcpStream::connect(addr).unwrap();
+        let response = read_http_response(&mut saturated);
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{response}"
+        );
+        assert!(response.contains("Connection: close\r\n"), "{response}");
+        assert!(
+            response.contains("\"code\":\"coordinator_unavailable\""),
+            "{response}"
+        );
+
+        // Stop must interrupt holder within STOP_POLL_INTERVAL and join all worker threads cleanly.
+        let shutdown_start = Instant::now();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(2));
+        drop(holder);
+    }
+
+    #[test]
+    fn post_header_stream_error_does_not_append_error_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let descriptor = ResearchTransferBlobDescriptor {
+            format_version: 1,
+            sha256: sha256_hex_bytes(b"0123456789").unwrap(),
+            byte_len: 10,
+            media_type: ResearchTransferMediaType::DataSnapshotMember,
+        };
+        let desc_clone = descriptor.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut truncated = Cursor::new(b"0123".as_slice());
+            let mut headers_sent = false;
+            let result = write_stream_response(
+                &mut stream,
+                &desc_clone,
+                &mut truncated,
+                Instant::now() + Duration::from_secs(2),
+                &stop_clone,
+                &mut headers_sent,
+            );
+            assert!(result.is_err());
+            assert!(headers_sent);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let raw = read_http_response(&mut client);
+        server.join().unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+        assert!(raw.contains("Connection: close\r\n"), "{raw}");
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(body, "0123");
+        assert!(!body.contains("format_version"));
+    }
+
+    #[test]
     fn distributed_http_connection_admission_saturates_and_releases_after_timeout() {
-        let admission = Arc::new(ConnectionAdmission::new(1));
+        let admission = Arc::new(ConnectionAdmission::new(NonZeroUsize::MIN));
         let (result_tx, result_rx) = mpsc::channel();
         let (timeout_tx, timeout_rx) = mpsc::channel();
         let (started_tx, started_rx) = mpsc::channel();
-        let first = spawn_admitted_handler(&admission, move || {
+        let permit = admission.try_acquire().unwrap();
+        let first_handle = spawn_with_permit(permit, move || {
             started_tx.send(()).unwrap();
             timeout_rx.recv().unwrap();
             let mut stream = PartialHeaderTimeout {
@@ -1038,25 +1658,9 @@ mod tests {
             result_tx.send(read_request_head_from(&mut stream)).unwrap();
         })
         .unwrap();
-        let first_handle = match first {
-            ConnectionSpawn::Spawned(handle) => handle,
-            ConnectionSpawn::Refused => panic!("first connection must acquire the only permit"),
-        };
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(admission.in_flight(), 1);
-
-        let refused_closed = Arc::new(AtomicBool::new(false));
-        let refused_ran = Arc::new(AtomicBool::new(false));
-        let refused_resource = ClosedProbe(Arc::clone(&refused_closed));
-        let refused_ran_in_handler = Arc::clone(&refused_ran);
-        let second = spawn_admitted_handler(&admission, move || {
-            refused_ran_in_handler.store(true, Ordering::Release);
-            drop(refused_resource);
-        })
-        .unwrap();
-        assert!(matches!(second, ConnectionSpawn::Refused));
-        assert!(refused_closed.load(Ordering::Acquire));
-        assert!(!refused_ran.load(Ordering::Acquire));
+        assert!(admission.try_acquire().is_none());
 
         timeout_tx.send(()).unwrap();
         let error = match result_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
@@ -1077,12 +1681,9 @@ mod tests {
 
     #[test]
     fn distributed_http_connection_admission_releases_after_handler_panic() {
-        let admission = Arc::new(ConnectionAdmission::new(1));
-        let spawned = spawn_admitted_handler(&admission, || panic!("test panic")).unwrap();
-        let handle = match spawned {
-            ConnectionSpawn::Spawned(handle) => handle,
-            ConnectionSpawn::Refused => panic!("panic-path connection must acquire a permit"),
-        };
+        let admission = Arc::new(ConnectionAdmission::new(NonZeroUsize::MIN));
+        let permit = admission.try_acquire().unwrap();
+        let handle = spawn_with_permit(permit, || panic!("test panic")).unwrap();
         assert!(handle.join().is_err());
         assert_eq!(admission.in_flight(), 0);
     }

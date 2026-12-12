@@ -5,7 +5,20 @@
 //! module, zero L2 dependencies, and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::panic))]
+#![deny(unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        unused_crate_dependencies,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::unused_self,
+        clippy::allow_attributes_without_reason,
+    )
+)]
 
 mod authority;
 mod config;

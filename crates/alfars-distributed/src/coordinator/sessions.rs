@@ -1,14 +1,13 @@
 //! Worker session registration, task leasing, renewal, checkpointing, result commit,
 //! status queries, and worker draining (Depth-3 submodule, ADR-021).
 
-use std::io::Read;
-
 use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, ResearchTaskCheckpointId, ResearchTaskReceiptId,
     ResearchWorkerId, ResearchWorkerSessionId,
 };
 use alfars_lab::{AlfarsLab, LabError};
 
+use crate::authority::PendingCoordinationAudit;
 use crate::config::normalized_node_name;
 use crate::coordination_audit::ResearchCoordinationAuditKind;
 use crate::coordinator::DistributedResearchCoordinator;
@@ -59,12 +58,15 @@ impl DistributedResearchCoordinator {
                 "worker declaration is not admitted by the authority policy",
             ));
         }
-        let credential_fingerprint = self.credential_roster.get(&node_name).ok_or_else(|| {
-            distributed_error(
-                DistributedResearchErrorCode::AuthenticationFailed,
-                "worker node is absent from the credential roster",
-            )
-        })?;
+        let credential_fingerprint = self
+            .credential_roster
+            .fingerprint_for_node(&node_name)
+            .ok_or_else(|| {
+                distributed_error(
+                    DistributedResearchErrorCode::AuthenticationFailed,
+                    "worker node is absent from the credential roster",
+                )
+            })?;
         let worker_id = ResearchWorkerId::from_digest(hash_canonical_bytes(
             b"alfars.research-worker\0",
             &(node_name.as_str(), credential_fingerprint.as_str()),
@@ -143,12 +145,34 @@ impl DistributedResearchCoordinator {
             registered_at: at,
         };
         next.sessions.insert(worker_id.clone(), session.clone());
-        self.persist_journal(&next)?;
-        self.journal = next;
         let released_task_owner_ids = released_tasks
             .iter()
             .map(|task_id| task_id.as_str().to_string())
             .collect::<Vec<_>>();
+        let mut audits = Vec::new();
+        if let Some(previous) = &previous {
+            audits.push(PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::WorkerOffline,
+                wave_id: None,
+                worker_id: Some(worker_id),
+                session_id: Some(previous.session_id.clone()),
+                task_id: None,
+                fencing_epoch: None,
+                owner_ids: released_task_owner_ids,
+                error: None,
+            });
+        }
+        audits.push(PendingCoordinationAudit {
+            kind: ResearchCoordinationAuditKind::WorkerRegistered,
+            wave_id: None,
+            worker_id: Some(session.worker_id.clone()),
+            session_id: Some(session.session_id.clone()),
+            task_id: None,
+            fencing_epoch: None,
+            owner_ids: vec![session.build.binary_sha256.clone()],
+            error: None,
+        });
+        self.commit_journal_and_audits(lab, next, audits)?;
         for task_id in &released_tasks {
             self.monotonic_deadlines.remove(task_id);
         }
@@ -157,30 +181,6 @@ impl DistributedResearchCoordinator {
         }
         self.session_capacities
             .insert(session_id, declaration.max_concurrent_tasks);
-        if let Some(previous) = previous {
-            self.append_research_audit(
-                lab,
-                ResearchCoordinationAuditKind::WorkerOffline,
-                None,
-                Some(worker_id.clone()),
-                Some(previous.session_id),
-                None,
-                None,
-                released_task_owner_ids,
-                None,
-            )?;
-        }
-        self.append_research_audit(
-            lab,
-            ResearchCoordinationAuditKind::WorkerRegistered,
-            None,
-            Some(session.worker_id.clone()),
-            Some(session.session_id.clone()),
-            None,
-            None,
-            vec![session.build.binary_sha256.clone()],
-            None,
-        )?;
         Ok(session)
     }
 
@@ -201,15 +201,13 @@ impl DistributedResearchCoordinator {
         let mut next = self.journal.clone();
         let mut next_deadlines = self.monotonic_deadlines.clone();
         let expired_tasks = self.expired_tasks(now);
-        let mut expired_audits = Vec::new();
-        expired_audits
-            .try_reserve_exact(expired_tasks.len())
-            .map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "expired-lease audit reservation failed",
-                )
-            })?;
+        let mut audits = Vec::new();
+        audits.try_reserve_exact(expired_tasks.len()).map_err(|_| {
+            distributed_error(
+                DistributedResearchErrorCode::ResourceLimit,
+                "expired-lease audit reservation failed",
+            )
+        })?;
         for task_id in expired_tasks {
             if let Some(status) = next.tasks.get(&task_id)
                 && matches!(
@@ -222,14 +220,16 @@ impl DistributedResearchCoordinator {
                 let worker_id = next.sessions.iter().find_map(|(worker_id, session)| {
                     (session.session_id == session_id).then_some(worker_id.clone())
                 });
-                expired_audits.push((
-                    envelope.wave_id.clone(),
+                audits.push(PendingCoordinationAudit {
+                    kind: ResearchCoordinationAuditKind::LeaseExpired,
+                    wave_id: Some(envelope.wave_id.clone()),
                     worker_id,
-                    session_id,
-                    task_id.clone(),
-                    status.fencing_epoch,
-                    envelope.fingerprint.clone(),
-                ));
+                    session_id: Some(session_id),
+                    task_id: Some(task_id.clone()),
+                    fencing_epoch: Some(status.fencing_epoch),
+                    owner_ids: vec![envelope.fingerprint.clone()],
+                    error: Some(DistributedResearchErrorCode::LeaseExpired),
+                });
             }
             if let Some(status) = next.tasks.get_mut(&task_id)
                 && matches!(
@@ -281,8 +281,7 @@ impl DistributedResearchCoordinator {
                         "offline session has no durable drain receipt",
                     )
                 })?;
-            self.persist_journal(&next)?;
-            self.journal = next;
+            self.commit_journal_and_audits(lab, next, audits)?;
             self.monotonic_deadlines = next_deadlines;
             return Ok(ResearchWorkerLeaseResponse {
                 format_version: FORMAT_VERSION,
@@ -317,22 +316,20 @@ impl DistributedResearchCoordinator {
             } else {
                 None
             };
-            self.persist_journal(&next)?;
-            self.journal = next;
-            self.monotonic_deadlines = next_deadlines;
             if let Some(receipt) = receipt.as_ref() {
-                self.append_research_audit(
-                    lab,
-                    ResearchCoordinationAuditKind::WorkerOffline,
-                    None,
-                    Some(worker_id.clone()),
-                    Some(receipt.session_id.clone()),
-                    None,
-                    None,
-                    Vec::new(),
-                    None,
-                )?;
+                audits.push(PendingCoordinationAudit {
+                    kind: ResearchCoordinationAuditKind::WorkerOffline,
+                    wave_id: None,
+                    worker_id: Some(worker_id),
+                    session_id: Some(receipt.session_id.clone()),
+                    task_id: None,
+                    fencing_epoch: None,
+                    owner_ids: Vec::new(),
+                    error: None,
+                });
             }
+            self.commit_journal_and_audits(lab, next, audits)?;
+            self.monotonic_deadlines = next_deadlines;
             return Ok(ResearchWorkerLeaseResponse {
                 format_version: FORMAT_VERSION,
                 directive: ResearchWorkerLeaseDirective::Drain,
@@ -430,40 +427,25 @@ impl DistributedResearchCoordinator {
                 renew_after,
             });
         }
-        self.persist_journal(&next)?;
-        self.journal = next;
-        self.monotonic_deadlines = next_deadlines;
-        for (wave_id, worker_id, session_id, task_id, fence, fingerprint) in expired_audits {
-            self.append_research_audit(
-                lab,
-                ResearchCoordinationAuditKind::LeaseExpired,
-                Some(wave_id),
-                worker_id,
-                Some(session_id),
-                Some(task_id),
-                Some(fence),
-                vec![fingerprint],
-                Some(DistributedResearchErrorCode::LeaseExpired),
-            )?;
-        }
         for lease in &leases {
             let kind = if lease.fencing_epoch > 1 {
                 ResearchCoordinationAuditKind::LeaseReassigned
             } else {
                 ResearchCoordinationAuditKind::LeaseGranted
             };
-            self.append_research_audit(
-                lab,
+            audits.push(PendingCoordinationAudit {
                 kind,
-                Some(lease.envelope.wave_id.clone()),
-                Some(worker_id.clone()),
-                Some(lease.worker_session_id.clone()),
-                Some(lease.envelope.task_id.clone()),
-                Some(lease.fencing_epoch),
-                vec![lease.envelope.fingerprint.clone()],
-                None,
-            )?;
+                wave_id: Some(lease.envelope.wave_id.clone()),
+                worker_id: Some(worker_id.clone()),
+                session_id: Some(lease.worker_session_id.clone()),
+                task_id: Some(lease.envelope.task_id.clone()),
+                fencing_epoch: Some(lease.fencing_epoch),
+                owner_ids: vec![lease.envelope.fingerprint.clone()],
+                error: None,
+            });
         }
+        self.commit_journal_and_audits(lab, next, audits)?;
+        self.monotonic_deadlines = next_deadlines;
         Ok(ResearchWorkerLeaseResponse {
             format_version: FORMAT_VERSION,
             directive: ResearchWorkerLeaseDirective::Continue,
@@ -477,8 +459,8 @@ impl DistributedResearchCoordinator {
         lab: &mut AlfarsLab,
         lease: &ResearchTaskLease,
     ) -> Result<ResearchTaskRenewResponse, LabError> {
-        let (now, _, state, _) = self.validate_live_lease(lease)?;
-        let directive = match state {
+        let (now, worker_id, state, _) = self.validate_live_lease(lease)?;
+        let (directive, renewed_deadline) = match state {
             ResearchWorkerState::Active => {
                 let deadline = now.checked_add(LEASE_TTL_MICROS).ok_or_else(|| {
                     distributed_error(
@@ -486,11 +468,9 @@ impl DistributedResearchCoordinator {
                         "renewed lease deadline overflow",
                     )
                 })?;
-                self.monotonic_deadlines
-                    .insert(lease.envelope.task_id.clone(), deadline);
-                ResearchWorkerLeaseDirective::Continue
+                (ResearchWorkerLeaseDirective::Continue, Some(deadline))
             }
-            ResearchWorkerState::Draining => ResearchWorkerLeaseDirective::Drain,
+            ResearchWorkerState::Draining => (ResearchWorkerLeaseDirective::Drain, None),
             ResearchWorkerState::Offline => {
                 return Err(distributed_error(
                     DistributedResearchErrorCode::StaleSession,
@@ -498,24 +478,23 @@ impl DistributedResearchCoordinator {
                 ));
             }
         };
-        let worker_id = self
-            .journal
-            .sessions
-            .iter()
-            .find_map(|(worker_id, session)| {
-                (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
-            });
-        self.append_research_audit(
+        self.append_single_audit(
             lab,
-            ResearchCoordinationAuditKind::LeaseRenewed,
-            Some(lease.envelope.wave_id.clone()),
-            worker_id,
-            Some(lease.worker_session_id.clone()),
-            Some(lease.envelope.task_id.clone()),
-            Some(lease.fencing_epoch),
-            vec![lease.envelope.fingerprint.clone()],
-            None,
+            PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::LeaseRenewed,
+                wave_id: Some(lease.envelope.wave_id.clone()),
+                worker_id: Some(worker_id),
+                session_id: Some(lease.worker_session_id.clone()),
+                task_id: Some(lease.envelope.task_id.clone()),
+                fencing_epoch: Some(lease.fencing_epoch),
+                owner_ids: vec![lease.envelope.fingerprint.clone()],
+                error: None,
+            },
         )?;
+        if let Some(deadline) = renewed_deadline {
+            self.monotonic_deadlines
+                .insert(lease.envelope.task_id.clone(), deadline);
+        }
         Ok(ResearchTaskRenewResponse {
             format_version: FORMAT_VERSION,
             directive,
@@ -621,25 +600,22 @@ impl DistributedResearchCoordinator {
         next_status.checkpoint = Some(receipt.clone());
         next.task_checkpoints
             .insert(checkpoint.task_id.clone(), checkpoint.clone());
-        self.persist_journal(&next)?;
-        self.journal = next;
-        let worker_id = self
-            .journal
-            .sessions
-            .iter()
-            .find_map(|(worker_id, session)| {
-                (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
-            });
-        self.append_research_audit(
+        let worker_id = next.sessions.iter().find_map(|(worker_id, session)| {
+            (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
+        });
+        self.commit_journal_and_audits(
             lab,
-            ResearchCoordinationAuditKind::CheckpointCommitted,
-            Some(lease.envelope.wave_id.clone()),
-            worker_id,
-            Some(lease.worker_session_id.clone()),
-            Some(lease.envelope.task_id.clone()),
-            Some(lease.fencing_epoch),
-            vec![checkpoint.payload.sha256.clone()],
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::CheckpointCommitted,
+                wave_id: Some(lease.envelope.wave_id.clone()),
+                worker_id,
+                session_id: Some(lease.worker_session_id.clone()),
+                task_id: Some(lease.envelope.task_id.clone()),
+                fencing_epoch: Some(lease.fencing_epoch),
+                owner_ids: vec![checkpoint.payload.sha256.clone()],
+                error: None,
+            }],
         )?;
         Ok(receipt)
     }
@@ -742,19 +718,21 @@ impl DistributedResearchCoordinator {
                     .find_map(|(worker_id, session)| {
                         (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
                     });
-                self.append_research_audit(
+                self.append_single_audit(
                     lab,
-                    ResearchCoordinationAuditKind::ResultReplay,
-                    Some(lease.envelope.wave_id.clone()),
-                    worker_id,
-                    Some(lease.worker_session_id.clone()),
-                    Some(lease.envelope.task_id.clone()),
-                    Some(lease.fencing_epoch),
-                    vec![
-                        result.semantic_owner_id.clone(),
-                        result.semantic_owner_sha256.clone(),
-                    ],
-                    None,
+                    PendingCoordinationAudit {
+                        kind: ResearchCoordinationAuditKind::ResultReplay,
+                        wave_id: Some(lease.envelope.wave_id.clone()),
+                        worker_id,
+                        session_id: Some(lease.worker_session_id.clone()),
+                        task_id: Some(lease.envelope.task_id.clone()),
+                        fencing_epoch: Some(lease.fencing_epoch),
+                        owner_ids: vec![
+                            result.semantic_owner_id.clone(),
+                            result.semantic_owner_sha256.clone(),
+                        ],
+                        error: None,
+                    },
                 )?;
                 return Ok(receipt);
             }
@@ -772,28 +750,25 @@ impl DistributedResearchCoordinator {
                 wave.terminal_error = Some(DistributedResearchErrorCode::NondeterministicResult);
                 wave.updated_at = at;
             }
-            self.persist_journal(&next)?;
-            self.journal = next;
-            let worker_id = self
-                .journal
-                .sessions
-                .iter()
-                .find_map(|(worker_id, session)| {
-                    (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
-                });
-            self.append_research_audit(
+            let worker_id = next.sessions.iter().find_map(|(worker_id, session)| {
+                (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
+            });
+            self.commit_journal_and_audits(
                 lab,
-                ResearchCoordinationAuditKind::ResultNondeterministic,
-                Some(lease.envelope.wave_id.clone()),
-                worker_id,
-                Some(lease.worker_session_id.clone()),
-                Some(lease.envelope.task_id.clone()),
-                Some(lease.fencing_epoch),
-                vec![
-                    result.semantic_owner_id.clone(),
-                    result.semantic_owner_sha256.clone(),
-                ],
-                Some(DistributedResearchErrorCode::NondeterministicResult),
+                next,
+                vec![PendingCoordinationAudit {
+                    kind: ResearchCoordinationAuditKind::ResultNondeterministic,
+                    wave_id: Some(lease.envelope.wave_id.clone()),
+                    worker_id,
+                    session_id: Some(lease.worker_session_id.clone()),
+                    task_id: Some(lease.envelope.task_id.clone()),
+                    fencing_epoch: Some(lease.fencing_epoch),
+                    owner_ids: vec![
+                        result.semantic_owner_id.clone(),
+                        result.semantic_owner_sha256.clone(),
+                    ],
+                    error: Some(DistributedResearchErrorCode::NondeterministicResult),
+                }],
             )?;
             return Err(distributed_error(
                 DistributedResearchErrorCode::NondeterministicResult,
@@ -812,32 +787,10 @@ impl DistributedResearchCoordinator {
             && result.payload.byte_len <= lease.envelope.limits.max_result_bytes
             && result.payload.byte_len <= lease.envelope.limits.max_transfer_blob_bytes;
         let decoded = if result_shape_valid {
-            let mut file = self.transfer_store.open_blob(&result.payload)?;
-            let length = usize::try_from(result.payload.byte_len).map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "result length exceeds host width",
-                )
-            })?;
-            if length > lease.envelope.limits.max_task_allocation_bytes {
-                return Err(distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "result exceeds the task allocation cap",
-                ));
-            }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(length).map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "result buffer reservation failed",
-                )
-            })?;
-            file.read_to_end(&mut bytes).map_err(|error| {
-                distributed_error(
-                    DistributedResearchErrorCode::Integrity,
-                    format!("result blob read failed: {error}"),
-                )
-            })?;
+            let bytes = self.transfer_store.read_blob_exact(
+                &result.payload,
+                lease.envelope.limits.max_task_allocation_bytes,
+            )?;
             alfars_mine::MineRunRecord::decode_canonical(&bytes).ok()
         } else {
             None
@@ -881,30 +834,27 @@ impl DistributedResearchCoordinator {
                 wave.terminal_error = Some(DistributedResearchErrorCode::InvalidResult);
                 wave.updated_at = at;
             }
-            self.persist_journal(&next)?;
-            self.journal = next;
-            self.monotonic_deadlines.remove(&lease.envelope.task_id);
-            let worker_id = self
-                .journal
-                .sessions
-                .iter()
-                .find_map(|(worker_id, session)| {
-                    (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
-                });
-            self.append_research_audit(
+            let worker_id = next.sessions.iter().find_map(|(worker_id, session)| {
+                (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
+            });
+            self.commit_journal_and_audits(
                 lab,
-                ResearchCoordinationAuditKind::ResultInvalid,
-                Some(lease.envelope.wave_id.clone()),
-                worker_id,
-                Some(lease.worker_session_id.clone()),
-                Some(lease.envelope.task_id.clone()),
-                Some(lease.fencing_epoch),
-                vec![
-                    result.semantic_owner_id.clone(),
-                    result.semantic_owner_sha256.clone(),
-                ],
-                Some(DistributedResearchErrorCode::InvalidResult),
+                next,
+                vec![PendingCoordinationAudit {
+                    kind: ResearchCoordinationAuditKind::ResultInvalid,
+                    wave_id: Some(lease.envelope.wave_id.clone()),
+                    worker_id,
+                    session_id: Some(lease.worker_session_id.clone()),
+                    task_id: Some(lease.envelope.task_id.clone()),
+                    fencing_epoch: Some(lease.fencing_epoch),
+                    owner_ids: vec![
+                        result.semantic_owner_id.clone(),
+                        result.semantic_owner_sha256.clone(),
+                    ],
+                    error: Some(DistributedResearchErrorCode::InvalidResult),
+                }],
             )?;
+            self.monotonic_deadlines.remove(&lease.envelope.task_id);
             return Err(distributed_error(
                 DistributedResearchErrorCode::InvalidResult,
                 "Mine result owner failed canonical validation",
@@ -958,30 +908,27 @@ impl DistributedResearchCoordinator {
                 )
             })?;
         wave.updated_at = at;
-        self.persist_journal(&next)?;
-        self.journal = next;
-        self.monotonic_deadlines.remove(&lease.envelope.task_id);
-        let worker_id = self
-            .journal
-            .sessions
-            .iter()
-            .find_map(|(worker_id, session)| {
-                (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
-            });
-        self.append_research_audit(
+        let worker_id = next.sessions.iter().find_map(|(worker_id, session)| {
+            (session.session_id == lease.worker_session_id).then_some(worker_id.clone())
+        });
+        self.commit_journal_and_audits(
             lab,
-            ResearchCoordinationAuditKind::ResultCommitted,
-            Some(lease.envelope.wave_id.clone()),
-            worker_id,
-            Some(lease.worker_session_id.clone()),
-            Some(lease.envelope.task_id.clone()),
-            Some(lease.fencing_epoch),
-            vec![
-                result.semantic_owner_id.clone(),
-                result.semantic_owner_sha256.clone(),
-            ],
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::ResultCommitted,
+                wave_id: Some(lease.envelope.wave_id.clone()),
+                worker_id,
+                session_id: Some(lease.worker_session_id.clone()),
+                task_id: Some(lease.envelope.task_id.clone()),
+                fencing_epoch: Some(lease.fencing_epoch),
+                owner_ids: vec![
+                    result.semantic_owner_id.clone(),
+                    result.semantic_owner_sha256.clone(),
+                ],
+                error: None,
+            }],
         )?;
+        self.monotonic_deadlines.remove(&lease.envelope.task_id);
         Ok(receipt)
     }
 
@@ -1081,23 +1028,24 @@ impl DistributedResearchCoordinator {
         };
         next.drain_receipts
             .insert(worker_id.clone(), receipt.clone());
-        self.persist_journal(&next)?;
-        self.journal = next;
         let kind = if state == ResearchWorkerState::Offline {
             ResearchCoordinationAuditKind::WorkerOffline
         } else {
             ResearchCoordinationAuditKind::WorkerDraining
         };
-        self.append_research_audit(
+        self.commit_journal_and_audits(
             lab,
-            kind,
-            None,
-            Some(worker_id.clone()),
-            Some(receipt.session_id.clone()),
-            None,
-            None,
-            Vec::new(),
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind,
+                wave_id: None,
+                worker_id: Some(worker_id.clone()),
+                session_id: Some(receipt.session_id.clone()),
+                task_id: None,
+                fencing_epoch: None,
+                owner_ids: Vec::new(),
+                error: None,
+            }],
         )?;
         Ok(receipt)
     }

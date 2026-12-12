@@ -350,14 +350,14 @@ impl DistributedResearchCoordinator {
                 ));
             }
             None => {
-                self.snapshots.insert(manifest.id.clone(), manifest.clone());
-                self.journal
-                    .snapshot_descriptors
+                let mut next = self.journal.clone();
+                next.snapshot_descriptors
                     .insert(manifest.id.clone(), descriptor);
-                self.journal
-                    .snapshot_datasets
+                next.snapshot_datasets
                     .insert(manifest.id.clone(), dataset_handle);
-                self.persist()?;
+                self.persist_journal(&next)?;
+                self.journal = next;
+                self.snapshots.insert(manifest.id.clone(), manifest.clone());
             }
         }
         Ok((manifest.id, research_scope_id, instrument_ids))

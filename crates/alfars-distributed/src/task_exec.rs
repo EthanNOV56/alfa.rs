@@ -28,41 +28,7 @@ pub(crate) fn read_cached_blob(
     descriptor: &ResearchTransferBlobDescriptor,
     allocation_cap: usize,
 ) -> Result<Vec<u8>, LabError> {
-    let length = usize::try_from(descriptor.byte_len).map_err(|_| {
-        distributed_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "cached blob length exceeds host width",
-        )
-    })?;
-    if length > allocation_cap {
-        return Err(distributed_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "cached blob exceeds task allocation cap",
-        ));
-    }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| {
-        distributed_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "cached blob reservation failed",
-        )
-    })?;
-    store
-        .open_blob(descriptor)?
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            distributed_error(
-                DistributedResearchErrorCode::Integrity,
-                format!("cached blob read failed: {error}"),
-            )
-        })?;
-    if bytes.len() != length {
-        return Err(distributed_error(
-            DistributedResearchErrorCode::Integrity,
-            "cached blob length changed after validation",
-        ));
-    }
-    Ok(bytes)
+    store.read_blob_exact(descriptor, allocation_cap)
 }
 
 pub(crate) fn execute_cached_research_task(

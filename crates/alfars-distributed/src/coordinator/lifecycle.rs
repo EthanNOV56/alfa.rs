@@ -2,24 +2,24 @@
 //! and coordination audit emission (Depth-3 submodule, ADR-021).
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::io::Read;
 use std::net::TcpListener;
 use std::time::Instant;
 
 use alfars_contracts::domain_ids::distributed::{
-    DistributedResearchErrorCode, MiningWaveId, ResearchTaskId, ResearchWorkerId,
-    ResearchWorkerSessionId,
+    DistributedResearchErrorCode, ResearchTaskId, ResearchWorkerId, ResearchWorkerSessionId,
 };
 use alfars_core::time::Timestamp;
 use alfars_lab::{AlfarsLab, LabError};
 use alfars_persistence::{Checkpoint, CheckpointStore, ResearchLocalPersistenceStore};
 
-use crate::authority::{DistributedResearchJournal, FactorWarehouseCoordinatorAuthority};
-use crate::config::DistributedResearchLaunchConfig;
-use crate::coordination_audit::{
-    MAX_RESEARCH_AUDIT_BYTES, RESEARCH_COORDINATION_AUDIT_SCHEMA, ResearchCoordinationAudit,
-    ResearchCoordinationAuditKind,
+use crate::authority::{
+    CredentialRoster, DistributedResearchJournal, FactorWarehouseCoordinatorAuthority,
+    PendingCoordinationAudit,
 };
+use crate::config::DistributedResearchLaunchConfig;
+use crate::coordination_audit::ResearchCoordinationAuditKind;
 use crate::coordinator::DistributedResearchCoordinator;
 use crate::error::{
     FORMAT_VERSION, distributed_error, distributed_persistence_error, hash_canonical, valid_sha256,
@@ -154,32 +154,8 @@ impl DistributedResearchCoordinator {
             .map_err(distributed_persistence_error)?;
         let mut snapshots = BTreeMap::new();
         for (snapshot_id, descriptor) in &journal.snapshot_descriptors {
-            let mut file = transfer_store.open_blob(descriptor)?;
-            let byte_len = usize::try_from(descriptor.byte_len).map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "snapshot manifest length exceeds host width",
-                )
-            })?;
-            if byte_len > launch.journal_max_task_allocation_bytes {
-                return Err(distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "snapshot manifest exceeds journal task cap",
-                ));
-            }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(byte_len).map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "snapshot manifest restart reservation failed",
-                )
-            })?;
-            file.read_to_end(&mut bytes).map_err(|error| {
-                distributed_error(
-                    DistributedResearchErrorCode::Integrity,
-                    format!("snapshot manifest restart read failed: {error}"),
-                )
-            })?;
+            let bytes = transfer_store
+                .read_blob_exact(descriptor, launch.journal_max_task_allocation_bytes)?;
             let manifest =
                 alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
                     &bytes,
@@ -200,17 +176,14 @@ impl DistributedResearchCoordinator {
             }
             snapshots.insert(snapshot_id.clone(), manifest);
         }
+        let credential_roster = CredentialRoster::from_admissions(&launch.credential_roster)?;
         Ok(Self {
             journal,
             journal_store,
             transfer_store,
             snapshots,
             worker_policy,
-            credential_roster: launch
-                .credential_roster
-                .iter()
-                .map(|entry| (entry.node_name.clone(), entry.credential_sha256.clone()))
-                .collect(),
+            credential_roster,
             listen: launch.listen.clone(),
             running: false,
             listener: None,
@@ -220,10 +193,6 @@ impl DistributedResearchCoordinator {
             session_capacities: BTreeMap::new(),
             authority,
         })
-    }
-
-    pub(crate) fn persist(&self) -> Result<(), LabError> {
-        self.persist_journal(&self.journal)
     }
 
     pub(crate) fn persist_journal(
@@ -363,19 +332,9 @@ impl DistributedResearchCoordinator {
 
     pub(crate) fn authenticate_research_credential(
         &self,
-        credential_sha256: &str,
+        credential_sha256: &[u8; 32],
     ) -> Result<String, LabError> {
-        self.credential_roster
-            .iter()
-            .find_map(|(node, expected)| {
-                (expected.as_bytes() == credential_sha256.as_bytes()).then_some(node.clone())
-            })
-            .ok_or_else(|| {
-                distributed_error(
-                    DistributedResearchErrorCode::AuthenticationFailed,
-                    "worker credential is not admitted",
-                )
-            })
+        self.credential_roster.authenticate(credential_sha256)
     }
 
     pub(crate) fn research_session_node(
@@ -523,12 +482,11 @@ impl DistributedResearchCoordinator {
         Ok((descriptor, file))
     }
 
-    pub(crate) fn admit_research_task_blob<R: Read>(
+    pub(crate) fn prepare_blob_upload(
         &mut self,
         authorization: &ResearchBlobLeaseAuthorization,
         descriptor: &ResearchTransferBlobDescriptor,
-        reader: &mut R,
-    ) -> Result<ResearchBlobUploadReceipt, LabError> {
+    ) -> Result<ResearchTransferStore, LabError> {
         let envelope = self.validate_blob_authorization(authorization)?;
         if descriptor.format_version != FORMAT_VERSION
             || !matches!(
@@ -547,7 +505,16 @@ impl DistributedResearchCoordinator {
                 "blob upload is outside the task output capability",
             ));
         }
-        let staged = self.transfer_store.stage(descriptor, reader)?;
+        descriptor.validate(self.transfer_store.max_blob_bytes())?;
+        Ok(self.transfer_store.clone())
+    }
+
+    pub(crate) fn commit_blob_upload(
+        &mut self,
+        authorization: &ResearchBlobLeaseAuthorization,
+        descriptor: &ResearchTransferBlobDescriptor,
+        staged: alfars_persistence::blob::StagedBlob,
+    ) -> Result<ResearchBlobUploadReceipt, LabError> {
         self.validate_blob_authorization(authorization)?;
         ResearchTransferStore::publish_staged(staged, descriptor)?;
         Ok(ResearchBlobUploadReceipt {
@@ -557,61 +524,33 @@ impl DistributedResearchCoordinator {
         })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "internal coordination audit helper consolidated into PendingCoordinationAudit in Stage 1b"
-    )]
-    pub(crate) fn append_research_audit(
+    #[cfg(test)]
+    pub(crate) fn admit_research_task_blob<R: Read>(
+        &mut self,
+        authorization: &ResearchBlobLeaseAuthorization,
+        descriptor: &ResearchTransferBlobDescriptor,
+        reader: &mut R,
+    ) -> Result<ResearchBlobUploadReceipt, LabError> {
+        let store = self.prepare_blob_upload(authorization, descriptor)?;
+        let staged = store.stage(descriptor, reader)?;
+        self.commit_blob_upload(authorization, descriptor, staged)
+    }
+
+    pub(crate) fn append_single_audit(
         &self,
         lab: &mut AlfarsLab,
-        kind: ResearchCoordinationAuditKind,
-        wave_id: Option<MiningWaveId>,
-        worker_id: Option<ResearchWorkerId>,
-        session_id: Option<ResearchWorkerSessionId>,
-        task_id: Option<ResearchTaskId>,
-        fencing_epoch: Option<u64>,
-        mut owner_ids: Vec<String>,
-        error: Option<DistributedResearchErrorCode>,
+        pending: PendingCoordinationAudit,
     ) -> Result<(), LabError> {
-        owner_ids.sort_unstable();
-        owner_ids.dedup();
-        let payload = ResearchCoordinationAudit {
-            format_version: FORMAT_VERSION,
-            kind,
-            authority_id: self.authority.binding().authority_id.clone(),
-            coordinator_generation: self.journal.coordinator_generation,
-            wave_id,
-            worker_id,
-            session_id,
-            task_id,
-            fencing_epoch,
-            owner_ids,
-            error,
-        };
-        let payload_bytes = alfars_core::codec::canonical_json::canonical_json_to_vec_bounded(
-            &payload,
-            MAX_RESEARCH_AUDIT_BYTES,
-        )
-        .map_err(|codec_error| {
-            distributed_error(
-                DistributedResearchErrorCode::Internal,
-                format!("distributed coordination audit encode failed: {codec_error}"),
-            )
-        })?;
-        let payload_json = String::from_utf8(payload_bytes).map_err(|utf8_error| {
-            distributed_error(
-                DistributedResearchErrorCode::Internal,
-                format!("distributed coordination audit utf8 failed: {utf8_error}"),
-            )
-        })?;
+        let prepared = pending.prepare(
+            self.authority.binding().authority_id.clone(),
+            self.journal.coordinator_generation,
+        )?;
+        let payload = prepared.into_audit_payload();
         lab.audit_engine_mut()
             .append(
                 &alfars_audit::AuditEventKind::ResearchCoordination,
                 "distributed-coordinator",
-                &alfars_audit::AuditPayload::Structured {
-                    schema: RESEARCH_COORDINATION_AUDIT_SCHEMA.to_string(),
-                    payload_json,
-                },
+                &payload,
             )
             .map(|_| ())
             .map_err(|audit_error| {
@@ -622,52 +561,128 @@ impl DistributedResearchCoordinator {
             })
     }
 
-    pub fn start_research_coordinator(&mut self, lab: &mut AlfarsLab) -> Result<String, LabError> {
-        let (listen, opened) = {
-            self.authority.binding().validate()?;
-            if self.running {
-                (self.listen.clone(), false)
-            } else {
-                let listener = TcpListener::bind(&self.listen).map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::AuthorityBusy,
-                        format!("coordinator loopback bind failed: {error}"),
-                    )
-                })?;
-                listener.set_nonblocking(true).map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Internal,
-                        format!("coordinator listener setup failed: {error}"),
-                    )
-                })?;
-                self.listen = listener
-                    .local_addr()
-                    .map_err(|error| {
-                        distributed_error(
-                            DistributedResearchErrorCode::Internal,
-                            format!("coordinator listener identity failed: {error}"),
-                        )
-                    })?
-                    .to_string();
-                self.listener = Some(listener);
-                self.running = true;
-                (self.listen.clone(), true)
-            }
-        };
-        if opened {
-            self.append_research_audit(
-                lab,
-                ResearchCoordinationAuditKind::AuthorityOpened,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Vec::new(),
-                None,
-            )?;
+    pub(crate) fn commit_journal_and_audits(
+        &mut self,
+        lab: &mut AlfarsLab,
+        next: DistributedResearchJournal,
+        audits: Vec<PendingCoordinationAudit>,
+    ) -> Result<(), LabError> {
+        let authority_id = self.authority.binding().authority_id.clone();
+        let mut prepared = Vec::new();
+        prepared.try_reserve_exact(audits.len()).map_err(|_| {
+            distributed_error(
+                DistributedResearchErrorCode::ResourceLimit,
+                "coordination audit preparation reservation failed",
+            )
+        })?;
+        for pending in audits {
+            prepared.push(pending.prepare(authority_id.clone(), next.coordinator_generation)?);
         }
-        Ok(listen)
+        let next_bytes = serde_json::to_vec(&next).map_err(|error| {
+            distributed_error(
+                DistributedResearchErrorCode::Internal,
+                format!("distributed journal encode failed: {error}"),
+            )
+        })?;
+        let rollback_bytes = if prepared.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_vec(&self.journal).map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::Internal,
+                    format!("distributed rollback journal encode failed: {error}"),
+                )
+            })?)
+        };
+        let checkpoints = CheckpointStore::from_research_local(&self.journal_store);
+        let key = Checkpoint::new("distributed-research.journal.v1");
+        checkpoints
+            .save(&key, &next_bytes)
+            .map_err(distributed_persistence_error)?;
+        for entry in prepared {
+            let payload = entry.into_audit_payload();
+            if let Err(audit_error) = lab.audit_engine_mut().append(
+                &alfars_audit::AuditEventKind::ResearchCoordination,
+                "distributed-coordinator",
+                &payload,
+            ) {
+                if let Some(previous_bytes) = rollback_bytes.as_deref()
+                    && let Err(rollback_error) = checkpoints.save(&key, previous_bytes)
+                {
+                    return Err(distributed_error(
+                        DistributedResearchErrorCode::Integrity,
+                        format!(
+                            "distributed coordination audit append failed ({audit_error}) and journal rollback failed ({rollback_error})"
+                        ),
+                    ));
+                }
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::Internal,
+                    format!("distributed coordination audit append failed: {audit_error}"),
+                ));
+            }
+        }
+        self.journal = next;
+        Ok(())
+    }
+
+    pub fn start_research_coordinator(&mut self, lab: &mut AlfarsLab) -> Result<String, LabError> {
+        self.authority.binding().validate()?;
+        if self.running {
+            return Ok(self.listen.clone());
+        }
+        let prepared = PendingCoordinationAudit {
+            kind: ResearchCoordinationAuditKind::AuthorityOpened,
+            wave_id: None,
+            worker_id: None,
+            session_id: None,
+            task_id: None,
+            fencing_epoch: None,
+            owner_ids: Vec::new(),
+            error: None,
+        }
+        .prepare(
+            self.authority.binding().authority_id.clone(),
+            self.journal.coordinator_generation,
+        )?;
+        let listener = TcpListener::bind(&self.listen).map_err(|error| {
+            distributed_error(
+                DistributedResearchErrorCode::AuthorityBusy,
+                format!("coordinator loopback bind failed: {error}"),
+            )
+        })?;
+        listener.set_nonblocking(true).map_err(|error| {
+            distributed_error(
+                DistributedResearchErrorCode::Internal,
+                format!("coordinator listener setup failed: {error}"),
+            )
+        })?;
+        let bound_listen = listener
+            .local_addr()
+            .map_err(|error| {
+                distributed_error(
+                    DistributedResearchErrorCode::Internal,
+                    format!("coordinator listener identity failed: {error}"),
+                )
+            })?
+            .to_string();
+        let payload = prepared.into_audit_payload();
+        lab.audit_engine_mut()
+            .append(
+                &alfars_audit::AuditEventKind::ResearchCoordination,
+                "distributed-coordinator",
+                &payload,
+            )
+            .map_err(|audit_error| {
+                distributed_error(
+                    DistributedResearchErrorCode::Internal,
+                    format!("distributed coordination audit append failed: {audit_error}"),
+                )
+            })?;
+        self.listen = bound_listen.clone();
+        self.listener = Some(listener);
+        self.running = true;
+        Ok(bound_listen)
     }
 
     pub fn research_listener_clone(&self) -> Result<TcpListener, LabError> {

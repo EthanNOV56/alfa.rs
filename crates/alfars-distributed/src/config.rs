@@ -1,6 +1,7 @@
 //! Coordinator & worker TOML launch configuration loading and strict zero-`reqwest`
 //! loopback `http://` URI parsing (Depth-2a module, ADR-021).
 
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
@@ -17,6 +18,166 @@ use crate::types::{
     MAX_AUTHORITY_WORKERS, MAX_LEASE_BATCH, ResearchWorkerBinaryAdmission,
     ResearchWorkerCapability, ResearchWorkerCompatibilityPolicy,
 };
+
+const MAX_CONFIG_BYTES: usize = 1_048_576;
+
+#[cfg(unix)]
+fn read_toml_file_bounded(path: &Path, stage: &str) -> Result<String, LabError> {
+    use std::fs::File;
+    use std::io::{ErrorKind, Read};
+
+    use alfars_persistence::fs::unix::{
+        UnixOpenFlags, fstat_fd, is_symlink_loop, open_dir_nofollow, openat_fd,
+    };
+
+    let file_name = path.file_name().ok_or_else(|| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} read failed: path has no file name"),
+        )
+    })?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let dir_fd = open_dir_nofollow(parent).map_err(|error| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} parent directory open failed: {error}"),
+        )
+    })?;
+    let file_fd = openat_fd(
+        &dir_fd,
+        file_name,
+        UnixOpenFlags::RDONLY | UnixOpenFlags::NOFOLLOW | UnixOpenFlags::CLOEXEC,
+        0,
+    )
+    .map_err(|error| {
+        if is_symlink_loop(&error) {
+            distributed_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                format!("{stage} must not be a symlink"),
+            )
+        } else {
+            distributed_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                format!("{stage} read failed: {error}"),
+            )
+        }
+    })?;
+    let stat = fstat_fd(&file_fd).map_err(|error| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} stat failed: {error}"),
+        )
+    })?;
+    if !stat.is_file {
+        return Err(distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} must be a regular file"),
+        ));
+    }
+    let mut file = File::from(file_fd);
+    let mut limited = (&mut file).take((MAX_CONFIG_BYTES as u64).saturating_add(1));
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8_192];
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > MAX_CONFIG_BYTES {
+                    return Err(distributed_error(
+                        DistributedResearchErrorCode::ResourceLimit,
+                        format!("{stage} exceeds {MAX_CONFIG_BYTES}-byte limit"),
+                    ));
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    format!("{stage} read failed: {error}"),
+                ));
+            }
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} is not valid UTF-8: {error}"),
+        )
+    })
+}
+
+#[cfg(windows)]
+fn read_toml_file_bounded(path: &Path, stage: &str) -> Result<String, LabError> {
+    let mut input =
+        alfars_persistence::fs::windows::open_stable_input(path, MAX_CONFIG_BYTES as u64).map_err(
+            |detail| {
+                let code = if detail.contains("exceeds") {
+                    DistributedResearchErrorCode::ResourceLimit
+                } else {
+                    DistributedResearchErrorCode::InvalidRequest
+                };
+                distributed_error(code, format!("{stage} read failed: {detail}"))
+            },
+        )?;
+    let bytes = input.read_bytes().map_err(|detail| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} read failed: {detail}"),
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|error| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} is not valid UTF-8: {error}"),
+        )
+    })
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn read_toml_file_bounded(path: &Path, stage: &str) -> Result<String, LabError> {
+    use std::io::{ErrorKind, Read};
+
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} read failed: {error}"),
+        )
+    })?;
+    let mut limited = (&mut file).take((MAX_CONFIG_BYTES as u64).saturating_add(1));
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8_192];
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > MAX_CONFIG_BYTES {
+                    return Err(distributed_error(
+                        DistributedResearchErrorCode::ResourceLimit,
+                        format!("{stage} exceeds {MAX_CONFIG_BYTES}-byte limit"),
+                    ));
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(distributed_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    format!("{stage} read failed: {error}"),
+                ));
+            }
+        }
+    }
+    String::from_utf8(bytes).map_err(|error| {
+        distributed_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            format!("{stage} is not valid UTF-8: {error}"),
+        )
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoopbackHost {
@@ -262,6 +423,11 @@ impl DistributedResearchLaunchConfig {
         self.credential_roster
             .sort_unstable_by(|left, right| left.node_name.cmp(&right.node_name));
         self.allowed_binaries.sort_unstable();
+        let mut unique_credentials = BTreeSet::new();
+        let unique_digests = self
+            .credential_roster
+            .iter()
+            .all(|credential| unique_credentials.insert(credential.credential_sha256.as_str()));
         if self.format_version != FORMAT_VERSION
             || !listen.ip().is_loopback()
             || self.journal_schema != "distributed-research-v1"
@@ -274,6 +440,7 @@ impl DistributedResearchLaunchConfig {
                 .credential_roster
                 .windows(2)
                 .all(|pair| pair[0].node_name < pair[1].node_name)
+            || !unique_digests
             || self
                 .credential_roster
                 .iter()
@@ -340,12 +507,7 @@ impl DistributedResearchLaunchConfig {
 pub fn load_distributed_research_config(
     path: &Path,
 ) -> Result<Option<DistributedResearchLaunchConfig>, LabError> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        distributed_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            format!("distributed config read failed: {error}"),
-        )
-    })?;
+    let text = read_toml_file_bounded(path, "distributed config")?;
     let shared: DistributedSharedConfigFile = toml::from_str(&text).map_err(|error| {
         distributed_error(
             DistributedResearchErrorCode::InvalidRequest,
@@ -377,12 +539,7 @@ pub fn load_distributed_research_config(
 pub(crate) fn load_research_worker_config(
     path: &Path,
 ) -> Result<ResearchWorkerLaunchConfig, LabError> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        distributed_error(
-            DistributedResearchErrorCode::InvalidRequest,
-            format!("worker config read failed: {error}"),
-        )
-    })?;
+    let text = read_toml_file_bounded(path, "worker config")?;
     let shared: WorkerSharedConfigFile = toml::from_str(&text).map_err(|error| {
         distributed_error(
             DistributedResearchErrorCode::InvalidRequest,
@@ -485,5 +642,37 @@ mod tests {
                 "unexpectedly accepted {invalid:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_toml_loader_rejects_symlink_and_oversize_config() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "version = 1\n[env]\n[data]\n").unwrap();
+        assert!(load_distributed_research_config(&target).unwrap().is_none());
+
+        let link = dir.path().join("link.toml");
+        symlink(&target, &link).unwrap();
+        assert!(matches!(
+            load_distributed_research_config(&link),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::InvalidRequest,
+                detail,
+            }) if detail.contains("symlink")
+        ));
+
+        let huge = dir.path().join("huge.toml");
+        let oversize = vec![b' '; MAX_CONFIG_BYTES + 1];
+        std::fs::write(&huge, oversize).unwrap();
+        assert!(matches!(
+            load_distributed_research_config(&huge),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::ResourceLimit,
+                ..
+            })
+        ));
     }
 }

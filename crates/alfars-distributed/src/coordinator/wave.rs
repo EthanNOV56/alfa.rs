@@ -2,7 +2,7 @@
 //! factor-warehouse admission (Depth-3 submodule, ADR-021).
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, MiningWaveId, ResearchTaskId,
@@ -22,6 +22,7 @@ use alfars_lab::legacy::task_graph::{
 };
 use alfars_lab::{AlfarsLab, LabError};
 
+use crate::authority::PendingCoordinationAudit;
 use crate::coordination_audit::ResearchCoordinationAuditKind;
 use crate::coordinator::DistributedResearchCoordinator;
 use crate::error::{
@@ -63,8 +64,9 @@ impl DistributedResearchCoordinator {
         {
             return Ok(existing.clone());
         }
-        let sequence = self.journal.next_wave_sequence;
-        self.journal.next_wave_sequence = sequence.checked_add(1).ok_or_else(|| {
+        let mut next = self.journal.clone();
+        let sequence = next.next_wave_sequence;
+        next.next_wave_sequence = sequence.checked_add(1).ok_or_else(|| {
             distributed_error(
                 DistributedResearchErrorCode::Internal,
                 "mining wave sequence overflow",
@@ -80,7 +82,7 @@ impl DistributedResearchCoordinator {
             spec_id: spec.spec_id.clone(),
             sequence,
             state: MiningWaveState::Draft,
-            coordinator_generation: self.journal.coordinator_generation,
+            coordinator_generation: next.coordinator_generation,
             profile_fingerprint: spec.profile.deterministic_fingerprint.clone(),
             research_scope_id: spec.research_scope_id.clone(),
             data_snapshot_id: spec.data_snapshot_id.clone(),
@@ -92,21 +94,21 @@ impl DistributedResearchCoordinator {
             created_at: at,
             updated_at: at,
         };
-        self.journal
-            .specs
-            .insert(spec.spec_id.clone(), spec.clone());
-        self.journal.waves.insert(id, wave.clone());
-        self.persist()?;
-        self.append_research_audit(
+        next.specs.insert(spec.spec_id.clone(), spec.clone());
+        next.waves.insert(id, wave.clone());
+        self.commit_journal_and_audits(
             lab,
-            ResearchCoordinationAuditKind::WaveTransition,
-            Some(wave.id.clone()),
-            None,
-            None,
-            None,
-            None,
-            vec![wave.spec_id.as_str().to_string()],
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::WaveTransition,
+                wave_id: Some(wave.id.clone()),
+                worker_id: None,
+                session_id: None,
+                task_id: None,
+                fencing_epoch: None,
+                owner_ids: vec![wave.spec_id.as_str().to_string()],
+                error: None,
+            }],
         )?;
         Ok(wave)
     }
@@ -405,18 +407,19 @@ impl DistributedResearchCoordinator {
         wave.state = MiningWaveState::Discovering;
         wave.updated_at = at;
         let published = wave.clone();
-        self.persist_journal(&next)?;
-        self.journal = next;
-        self.append_research_audit(
+        self.commit_journal_and_audits(
             lab,
-            ResearchCoordinationAuditKind::WaveTransition,
-            Some(published.id.clone()),
-            None,
-            None,
-            None,
-            None,
-            vec![published.spec_id.as_str().to_string()],
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::WaveTransition,
+                wave_id: Some(published.id.clone()),
+                worker_id: None,
+                session_id: None,
+                task_id: None,
+                fencing_epoch: None,
+                owner_ids: vec![published.spec_id.as_str().to_string()],
+                error: None,
+            }],
         )?;
         Ok(published)
     }
@@ -518,34 +521,9 @@ impl DistributedResearchCoordinator {
             }
             let semantic_payload = committed_mine_payload(&self.transfer_store, envelope)?;
             let semantic_task_fingerprint = semantic_payload.task_fingerprint.clone();
-            let length = usize::try_from(result.payload.byte_len).map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "discovery result length exceeds host width",
-                )
-            })?;
-            if length > spec.limits.max_task_allocation_bytes {
-                return Err(distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "discovery result exceeds its allocation cap",
-                ));
-            }
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(length).map_err(|_| {
-                distributed_error(
-                    DistributedResearchErrorCode::ResourceLimit,
-                    "discovery result reservation failed",
-                )
-            })?;
-            self.transfer_store
-                .open_blob(&result.payload)?
-                .read_to_end(&mut bytes)
-                .map_err(|error| {
-                    distributed_error(
-                        DistributedResearchErrorCode::Integrity,
-                        format!("discovery result read failed: {error}"),
-                    )
-                })?;
+            let bytes = self
+                .transfer_store
+                .read_blob_exact(&result.payload, spec.limits.max_task_allocation_bytes)?;
             let record = alfars_mine::MineRunRecord::decode_canonical(&bytes).map_err(|error| {
                 distributed_error(
                     DistributedResearchErrorCode::Integrity,
@@ -622,18 +600,19 @@ impl DistributedResearchCoordinator {
         wave.directed_candidate_count = directed_count;
         wave.updated_at = at;
         let published = wave.clone();
-        self.persist_journal(&next)?;
-        self.journal = next;
-        self.append_research_audit(
+        self.commit_journal_and_audits(
             lab,
-            ResearchCoordinationAuditKind::WaveTransition,
-            Some(published.id.clone()),
-            None,
-            None,
-            None,
-            None,
-            vec![published.spec_id.as_str().to_string()],
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::WaveTransition,
+                wave_id: Some(published.id.clone()),
+                worker_id: None,
+                session_id: None,
+                task_id: None,
+                fencing_epoch: None,
+                owner_ids: vec![published.spec_id.as_str().to_string()],
+                error: None,
+            }],
         )?;
         Ok(published)
     }
@@ -972,21 +951,22 @@ impl DistributedResearchCoordinator {
         wave.state = MiningWaveState::Published;
         wave.warehouse_batch_id = Some(report.warehouse_batch_id.clone());
         wave.updated_at = at;
-        self.persist_journal(&next)?;
-        self.journal = next;
-        self.append_research_audit(
+        self.commit_journal_and_audits(
             lab,
-            ResearchCoordinationAuditKind::AdmissionCommitted,
-            Some(id.clone()),
-            None,
-            None,
-            None,
-            None,
-            vec![
-                report.warehouse_batch_id.as_str().to_string(),
-                report_fingerprint,
-            ],
-            None,
+            next,
+            vec![PendingCoordinationAudit {
+                kind: ResearchCoordinationAuditKind::AdmissionCommitted,
+                wave_id: Some(id.clone()),
+                worker_id: None,
+                session_id: None,
+                task_id: None,
+                fencing_epoch: None,
+                owner_ids: vec![
+                    report.warehouse_batch_id.as_str().to_string(),
+                    report_fingerprint,
+                ],
+                error: None,
+            }],
         )?;
         Ok(report)
     }

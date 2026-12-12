@@ -9,7 +9,9 @@ use alfars_contracts::domain_ids::distributed::{ResearchTaskId, ResearchWorkerSe
 use alfars_data::legacy::research::MiningDataSnapshotId;
 use alfars_persistence::ResearchLocalPersistenceStore;
 
-use crate::authority::{DistributedResearchJournal, FactorWarehouseCoordinatorAuthority};
+use crate::authority::{
+    CredentialRoster, DistributedResearchJournal, FactorWarehouseCoordinatorAuthority,
+};
 use crate::transfer::ResearchTransferStore;
 use crate::types::ResearchWorkerCompatibilityPolicy;
 
@@ -25,7 +27,7 @@ pub struct DistributedResearchCoordinator {
     pub(crate) snapshots:
         BTreeMap<MiningDataSnapshotId, alfars_data::legacy::research::MiningDataSnapshotManifest>,
     pub(crate) worker_policy: ResearchWorkerCompatibilityPolicy,
-    pub(crate) credential_roster: BTreeMap<String, String>,
+    pub(crate) credential_roster: CredentialRoster,
     pub(crate) listen: String,
     pub(crate) running: bool,
     pub(crate) listener: Option<TcpListener>,
@@ -764,20 +766,22 @@ mod tests {
             .transfer_store
             .admit(&checkpoint_descriptor, &mut Cursor::new(&checkpoint_bytes))
             .unwrap();
-        coordinator.persist().unwrap();
+        coordinator.persist_journal(&coordinator.journal).unwrap();
         let old_worker = coordinator.journal.sessions.keys().next().unwrap().clone();
         let mut lab = test_lab(20, 13);
         coordinator
-            .append_research_audit(
+            .append_single_audit(
                 &mut lab,
-                ResearchCoordinationAuditKind::AuthorityOpened,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Vec::new(),
-                None,
+                crate::authority::PendingCoordinationAudit {
+                    kind: ResearchCoordinationAuditKind::AuthorityOpened,
+                    wave_id: None,
+                    worker_id: None,
+                    session_id: None,
+                    task_id: None,
+                    fencing_epoch: None,
+                    owner_ids: Vec::new(),
+                    error: None,
+                },
             )
             .unwrap();
         let granted = coordinator
@@ -1112,7 +1116,7 @@ mod tests {
             .journal
             .waves
             .insert(wave.id.clone(), wave.clone());
-        coordinator.persist().unwrap();
+        coordinator.persist_journal(&coordinator.journal).unwrap();
         let before = serde_json::to_vec(&coordinator.journal).unwrap();
         let mut lab = test_lab(20, 10);
         let error = coordinator
@@ -1153,7 +1157,7 @@ mod tests {
         let mut first = fixture.coordinator.take().unwrap();
         first.journal.specs.insert(spec.spec_id.clone(), spec);
         first.journal.waves.insert(wave.id.clone(), wave.clone());
-        first.persist().unwrap();
+        first.persist_journal(&first.journal).unwrap();
         drop(first);
         assert!(matches!(
             fixture.warehouse.committed_view(),
@@ -1166,7 +1170,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            reopened.journal.waves.get(&wave.id).unwrap().state,
+            reopened.journal.waves[&wave.id].state,
             MiningWaveState::Draft
         );
         assert!(matches!(
@@ -1176,6 +1180,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_data_snapshot_manifest_exact() {
         let evidence = authentic_execution();
         let manifest = alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
@@ -1204,6 +1209,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_cache_member_admission_exact() {
         let evidence = authentic_execution();
         let root = private_root();
@@ -1254,6 +1260,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_stage_visibility_fail_closed() {
         let evidence = authentic_execution();
         let manifest = alfars_data::legacy::research::MiningDataSnapshotManifest::decode_canonical(
@@ -1280,6 +1287,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_two_node_serial_parity_real_data() {
         let evidence = authentic_execution();
         let mut other_node = evidence.lease.clone();
@@ -1310,6 +1318,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_worker_has_no_admission_capability() {
         assert!(serde_json::from_str::<ResearchWorkerCapability>("\"factor_admission\"").is_err());
         assert!(serde_json::from_str::<ResearchSemanticOwnerKind>("\"factor_batch\"").is_err());
@@ -1321,6 +1330,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_worker_drain_resume_bitwise() {
         let events = audit_path();
         let research = replay_research_coordination(&events).unwrap();
@@ -1352,6 +1362,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_audit_transition_complete() {
         let events = audit_path();
         let replay = replay_research_coordination(&events).unwrap();
@@ -1382,6 +1393,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_audit_replay_exact() {
         let events = audit_path();
         let replay = replay_research_coordination(&events).unwrap();
@@ -1446,7 +1458,7 @@ mod tests {
             .journal
             .waves
             .insert(wave.id.clone(), wave.clone());
-        coordinator.persist().unwrap();
+        coordinator.persist_journal(&coordinator.journal).unwrap();
         let mut lab = test_lab(20, 12);
         assert_eq!(
             coordinator
@@ -1461,6 +1473,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_result_replay_lost_ack_nondeterminism_exact() {
         let evidence = authentic_execution();
         let mut fixture = fixture();
@@ -1589,17 +1602,13 @@ mod tests {
             .unwrap_err();
         assert_code(error, DistributedResearchErrorCode::NondeterministicResult);
         assert_eq!(
-            coordinator
-                .journal
-                .tasks
-                .get(&lease.envelope.task_id)
-                .unwrap()
-                .state,
+            coordinator.journal.tasks[&lease.envelope.task_id].state,
             ResearchTaskState::Nondeterministic
         );
     }
 
     #[test]
+    #[ignore = "requires local Tushare lake"]
     fn distributed_mining_semantic_owner_ignores_operational_ids_real_data() {
         let evidence = authentic_execution();
         let semantic_payload =
@@ -1825,5 +1834,191 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn atomic_journal_audit_failure_rolls_back_disk_and_memory() {
+        let mut fixture = fixture();
+        let mut coordinator = fixture.coordinator.take().unwrap();
+        let before_disk =
+            alfars_persistence::CheckpointStore::from_research_local(&coordinator.journal_store)
+                .load(&alfars_persistence::Checkpoint::new(
+                    "distributed-research.journal.v1",
+                ))
+                .unwrap();
+        let before_mem = serde_json::to_vec(&coordinator.journal).unwrap();
+
+        let clock = FrozenClock::new(Timestamp::from_micros(50));
+        let disabled_audit =
+            AuditEngine::new(&clock, SignerHandle::disabled(), StorageHandle::new(99));
+        let mut disabled_lab = AlfarsLab::new(
+            Box::new(clock),
+            PersistenceStore::new(StorageHandle::new(99), "rollback-test".into()),
+            disabled_audit,
+        );
+        let err = coordinator
+            .register_research_worker(&mut disabled_lab, &worker_declaration())
+            .unwrap_err();
+        assert_code(err, DistributedResearchErrorCode::Internal);
+        assert!(coordinator.journal.sessions.is_empty());
+        assert_eq!(
+            serde_json::to_vec(&coordinator.journal).unwrap(),
+            before_mem
+        );
+        let after_disk =
+            alfars_persistence::CheckpointStore::from_research_local(&coordinator.journal_store)
+                .load(&alfars_persistence::Checkpoint::new(
+                    "distributed-research.journal.v1",
+                ))
+                .unwrap();
+        assert_eq!(after_disk, before_disk);
+
+        // Start coordinator with disabled audit must not mark running or keep listener.
+        let start_err = coordinator
+            .start_research_coordinator(&mut disabled_lab)
+            .unwrap_err();
+        assert_code(start_err, DistributedResearchErrorCode::Internal);
+        assert!(!coordinator.is_running());
+        assert!(coordinator.listener.is_none());
+    }
+
+    #[test]
+    fn http_loopback_host_mismatch_bearer_auth_and_lock_free_concurrent_put() {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let token_sha256 = sha256_hex_bytes(TOKEN.as_bytes()).unwrap();
+        let warehouse_root = private_root();
+        let journal_root = private_root();
+        let transfer_root = private_root();
+        let warehouse_config = FactorWarehouseConfig {
+            format_version: alfars_warehouse::WAREHOUSE_FORMAT_VERSION,
+            research_namespace: "distributed-test".into(),
+            root: warehouse_root.path().to_path_buf(),
+            max_artifact_bytes: 32 * 1024 * 1024,
+            max_inline_metadata_bytes: 256 * 1024,
+            max_batch_metadata_bytes: 1024 * 1024,
+            max_batch_metadata_rows: 256,
+            max_batch_candidates: 32,
+            max_query_rows: 64,
+            orphan_grace_micros: 1,
+        };
+        let warehouse = alfars_warehouse::FactorWarehouseStore::open(&warehouse_config).unwrap();
+        warehouse.initialize().unwrap();
+        let mut decl = launch(journal_root.path(), transfer_root.path());
+        decl.credential_roster = vec![ResearchWorkerCredentialAdmission {
+            node_name: "linux-one".into(),
+            credential_sha256: token_sha256,
+        }];
+        decl.validate().unwrap();
+        let mut coordinator =
+            DistributedResearchCoordinator::open(&decl, Timestamp::from_micros(10), &warehouse)
+                .unwrap();
+        let (lease, authorization) = lease_fixture(&mut coordinator);
+        let mut lab = test_lab(20, 42);
+        let endpoint = coordinator.start_research_coordinator(&mut lab).unwrap();
+        let listener = coordinator.research_listener_clone().unwrap();
+
+        let lab_arc = Arc::new(Mutex::new(lab));
+        let dist_arc = Arc::new(Mutex::new(Some(coordinator)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server_lab = Arc::clone(&lab_arc);
+        let server_dist = Arc::clone(&dist_arc);
+        let server = thread::spawn(move || {
+            crate::http::serve_research_listener(server_lab, server_dist, listener, server_stop)
+        });
+
+        let read_response = |stream: &mut TcpStream| -> String {
+            stream
+                .set_read_timeout(Some(StdDuration::from_secs(3)))
+                .unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        // 1. Host mismatch rejected with 400 Bad Request + Connection: close.
+        let lease_body = serde_json::to_vec(&lease).unwrap();
+        {
+            let mut client = TcpStream::connect(&endpoint).unwrap();
+            let req = format!(
+                "POST /v1/tasks/status HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nHost: 127.0.0.1:9\r\n\r\n",
+                lease_body.len()
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            client.write_all(&lease_body).unwrap();
+            let resp = read_response(&mut client);
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp}");
+            assert!(resp.contains("Connection: close\r\n"), "{resp}");
+        }
+
+        // 2. Control byte in Bearer rejected with 401 Unauthorized.
+        {
+            let mut client = TcpStream::connect(&endpoint).unwrap();
+            let mut req = format!(
+                "POST /v1/tasks/status HTTP/1.1\r\nAuthorization: Bearer {}",
+                &TOKEN[..42]
+            )
+            .into_bytes();
+            req.push(0x01);
+            req.extend_from_slice(
+                format!(
+                    "\r\nContent-Length: {}\r\nContent-Type: application/json\r\nHost: {endpoint}\r\n\r\n",
+                    lease_body.len()
+                )
+                .as_bytes(),
+            );
+            client.write_all(&req).unwrap();
+            let resp = read_response(&mut client);
+            assert!(resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{resp}");
+            assert!(resp.contains("Connection: close\r\n"), "{resp}");
+        }
+
+        // 3. Lock-free concurrent PUT: start slow PUT, pause mid-stream, execute POST /v1/tasks/status concurrently!
+        let payload = b"lock-free-streaming-checkpoint-bytes";
+        let payload_sha = sha256_hex_bytes(payload).unwrap();
+        let mut uploader = TcpStream::connect(&endpoint).unwrap();
+        let put_head = format!(
+            "PUT /v1/tasks/{}/blobs/{payload_sha} HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nHost: {endpoint}\r\nX-Alfars-Coordinator-Generation: {}\r\nX-Alfars-Fencing-Epoch: {}\r\nX-Alfars-Format-Version: 1\r\nX-Alfars-Media-Type: mine_discovery_checkpoint\r\nX-Alfars-SHA256: {payload_sha}\r\nX-Alfars-Task-Fingerprint: {}\r\nX-Alfars-Worker-Session-Id: {}\r\n\r\n",
+            authorization.task_id.as_str(),
+            payload.len(),
+            authorization.coordinator_generation,
+            authorization.fencing_epoch,
+            authorization.task_fingerprint,
+            authorization.worker_session_id.as_str(),
+        );
+        uploader.write_all(put_head.as_bytes()).unwrap();
+        uploader.write_all(&payload[..8]).unwrap();
+        uploader.flush().unwrap();
+        thread::sleep(StdDuration::from_millis(50));
+
+        // While uploader is stalled mid-PUT, concurrent POST /v1/tasks/status MUST succeed immediately!
+        {
+            let mut status_client = TcpStream::connect(&endpoint).unwrap();
+            let req = format!(
+                "POST /v1/tasks/status HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nHost: {endpoint}\r\n\r\n",
+                lease_body.len()
+            );
+            status_client.write_all(req.as_bytes()).unwrap();
+            status_client.write_all(&lease_body).unwrap();
+            status_client.flush().unwrap();
+            let resp = read_response(&mut status_client);
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+            assert!(resp.contains("Connection: close\r\n"), "{resp}");
+        }
+
+        // Now complete the PUT stream and confirm 200 OK upload receipt!
+        uploader.write_all(&payload[8..]).unwrap();
+        uploader.flush().unwrap();
+        let put_resp = read_response(&mut uploader);
+        assert!(put_resp.starts_with("HTTP/1.1 200 OK\r\n"), "{put_resp}");
+        assert!(put_resp.contains(&payload_sha), "{put_resp}");
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
     }
 }

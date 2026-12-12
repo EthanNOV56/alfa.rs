@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
@@ -42,12 +42,16 @@ use crate::types::{
 };
 
 const HEADER_BYTES: usize = 4_608;
+const HEADER_READ_CHUNK_BYTES: usize = 1_024;
 const ERROR_BYTES: usize = 8_192;
 const CONTROL_BYTES: usize = 16_777_216;
-const CONTROL_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-const BLOB_TIMEOUT: StdDuration = StdDuration::from_secs(100);
+const CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+const CONTROL_DEADLINE: StdDuration = StdDuration::from_secs(30);
+const BLOB_DEADLINE: StdDuration = StdDuration::from_secs(100);
 const IDLE_POLL: StdDuration = StdDuration::from_secs(1);
 const LOOP_TICK: StdDuration = StdDuration::from_millis(100);
+const RENEW_RETRY_BACKOFFS: [StdDuration; 2] =
+    [StdDuration::from_millis(200), StdDuration::from_millis(500)];
 
 fn worker_error(code: DistributedResearchErrorCode, detail: impl Into<String>) -> LabError {
     LabError::DistributedResearch {
@@ -88,6 +92,99 @@ fn decode_json<T: DeserializeOwned>(bytes: &[u8], maximum: usize) -> Result<T, L
     })
 }
 
+struct WorkerDeadlineReader<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> WorkerDeadlineReader<'a> {
+    fn new(stream: &'a mut TcpStream, deadline: Instant) -> Self {
+        Self { stream, deadline }
+    }
+}
+
+impl Read for WorkerDeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let Some(remaining) = self.deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "worker cumulative read deadline exceeded",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "worker cumulative read deadline exceeded",
+                ));
+            }
+            self.stream.set_read_timeout(Some(remaining))?;
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "worker cumulative write deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "worker cumulative write deadline exceeded",
+            ));
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::WriteZero,
+                    "worker failed to write whole buffer",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn flush_deadline(stream: &mut TcpStream, deadline: Instant) -> io::Result<()> {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "worker cumulative flush deadline exceeded",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "worker cumulative flush deadline exceeded",
+            ));
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ResponseHead {
     status: u16,
@@ -95,10 +192,193 @@ struct ResponseHead {
     headers: BTreeMap<String, String>,
 }
 
+fn read_response_head_from(reader: &mut impl Read) -> Result<(ResponseHead, Vec<u8>), LabError> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(HEADER_BYTES).map_err(|_| {
+        worker_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            "worker response header reservation failed",
+        )
+    })?;
+    let mut chunk = [0u8; HEADER_READ_CHUNK_BYTES];
+    let end = loop {
+        let remaining_cap = HEADER_BYTES - bytes.len();
+        if remaining_cap == 0 {
+            return Err(worker_error(
+                DistributedResearchErrorCode::ResourceLimit,
+                "worker response header exceeds its cap",
+            ));
+        }
+        let to_read = chunk.len().min(remaining_cap);
+        let read = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(worker_error(
+                    DistributedResearchErrorCode::InvalidRequest,
+                    "worker response ended before its header",
+                ));
+            }
+            Ok(n) => n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error("worker response header read failed", error)),
+        };
+        let prev_len = bytes.len();
+        bytes.extend_from_slice(&chunk[..read]);
+        let scan_start = prev_len.saturating_sub(3);
+        if let Some(rel) = bytes[scan_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            break scan_start + rel + 4;
+        }
+    };
+    let text = std::str::from_utf8(&bytes[..end]).map_err(|_| {
+        worker_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            "worker response header is not UTF-8 ASCII",
+        )
+    })?;
+    let mut lines = text[..text.len() - 4].split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let mut status_parts = status_line.split(' ');
+    if status_parts.next() != Some("HTTP/1.1") {
+        return Err(worker_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            "worker response uses an unsupported HTTP version",
+        ));
+    }
+    let status = status_parts
+        .next()
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| {
+            worker_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "worker response status is invalid",
+            )
+        })?;
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        let (name, value) = line.split_once(": ").ok_or_else(|| {
+            worker_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "worker response header is malformed",
+            )
+        })?;
+        if name.is_empty()
+            || name.len() > 64
+            || value.len() > 512
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(worker_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "worker response header violates the closed ASCII grammar",
+            ));
+        }
+        if headers
+            .insert(name.to_ascii_lowercase(), value.to_string())
+            .is_some()
+        {
+            return Err(worker_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "worker response contains a duplicate header",
+            ));
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| {
+            worker_error(
+                DistributedResearchErrorCode::InvalidRequest,
+                "worker response Content-Length is invalid",
+            )
+        })?;
+    let body_prefix = bytes[end..].to_vec();
+    if body_prefix.len() > content_length {
+        return Err(worker_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            "worker response contains trailing bytes past Content-Length",
+        ));
+    }
+    Ok((
+        ResponseHead {
+            status,
+            content_length,
+            headers,
+        },
+        body_prefix,
+    ))
+}
+
+fn read_response_head(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(ResponseHead, Vec<u8>), LabError> {
+    let mut reader = WorkerDeadlineReader::new(stream, deadline);
+    read_response_head_from(&mut reader)
+}
+
+fn read_response_body(
+    stream: &mut TcpStream,
+    head: &ResponseHead,
+    body_prefix: Vec<u8>,
+    maximum: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, LabError> {
+    if head.content_length > maximum {
+        return Err(worker_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            "worker response body exceeds its cap",
+        ));
+    }
+    let mut body = Vec::new();
+    body.try_reserve_exact(head.content_length).map_err(|_| {
+        worker_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            "worker response body reservation failed",
+        )
+    })?;
+    let prefix_len = body_prefix.len();
+    body.extend_from_slice(&body_prefix);
+    if prefix_len == head.content_length {
+        return Ok(body);
+    }
+    body.resize(head.content_length, 0);
+    let mut reader = WorkerDeadlineReader::new(stream, deadline);
+    reader
+        .read_exact(&mut body[prefix_len..])
+        .map_err(|error| io_error("worker response body read failed", error))?;
+    Ok(body)
+}
+
+fn finish_json<T: DeserializeOwned>(
+    stream: &mut TcpStream,
+    maximum: usize,
+    deadline: Instant,
+) -> Result<T, LabError> {
+    let (head, body_prefix) = read_response_head(stream, deadline)?;
+    let body = read_response_body(stream, &head, body_prefix, maximum, deadline)?;
+    if head.status != 200 {
+        let error: DistributedResearchErrorBody = decode_json(&body, ERROR_BYTES)?;
+        return Err(worker_error(error.code, error.detail));
+    }
+    if head.headers.len() != 3
+        || head.headers.get("connection").map(String::as_str) != Some("close")
+        || head.headers.get("content-type").map(String::as_str) != Some("application/json")
+    {
+        return Err(worker_error(
+            DistributedResearchErrorCode::InvalidRequest,
+            "worker JSON response header roster differs from the protocol",
+        ));
+    }
+    decode_json(&body, maximum)
+}
+
 #[derive(Clone)]
 struct ResearchHttpClient {
-    address: SocketAddr,
-    host: String,
+    candidates: Vec<SocketAddr>,
     credential: Arc<WorkerCredential>,
 }
 
@@ -110,218 +390,93 @@ impl WorkerCredential {
     }
 }
 
+struct RequestStart<'a> {
+    host: &'a str,
+    method: &'a str,
+    path: &'a str,
+    content_type: Option<&'a str>,
+    content_length: usize,
+    extra: &'a [(&'a str, String)],
+}
+
 impl ResearchHttpClient {
     fn new(
         config: &ResearchWorkerLaunchConfig,
         credential: Arc<WorkerCredential>,
     ) -> Result<Self, LabError> {
         let endpoint = parse_loopback_http_endpoint(&config.endpoint)?;
-        let address = endpoint.socket_addrs().into_iter().next().ok_or_else(|| {
-            worker_error(
+        let candidates = endpoint.socket_addrs();
+        if candidates.is_empty() {
+            return Err(worker_error(
                 DistributedResearchErrorCode::InvalidRequest,
                 "worker endpoint did not resolve to loopback",
-            )
-        })?;
-        let host = address.to_string();
+            ));
+        }
         Ok(Self {
-            address,
-            host,
+            candidates,
             credential,
         })
     }
 
-    fn connect(&self, timeout: StdDuration) -> Result<TcpStream, LabError> {
-        let stream = TcpStream::connect_timeout(&self.address, CONTROL_TIMEOUT)
-            .map_err(|error| io_error("worker connect failed", error))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|error| io_error("worker read-timeout setup failed", error))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|error| io_error("worker write-timeout setup failed", error))?;
-        Ok(stream)
+    fn connect(&self, deadline: Instant) -> Result<(TcpStream, String), LabError> {
+        let mut last_error: Option<io::Error> = None;
+        for &address in &self.candidates {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(io_error(
+                    "worker connect failed",
+                    "cumulative deadline expired before connect",
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(io_error(
+                    "worker connect failed",
+                    "cumulative deadline expired before connect",
+                ));
+            }
+            match TcpStream::connect_timeout(&address, remaining.min(CONNECT_TIMEOUT)) {
+                Ok(stream) => return Ok((stream, address.to_string())),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(io_error(
+            "worker connect failed",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "no loopback address reachable".to_string()),
+        ))
     }
 
     fn write_start(
         &self,
         stream: &mut TcpStream,
-        method: &str,
-        path: &str,
-        content_type: Option<&str>,
-        content_length: usize,
-        extra: &[(&str, String)],
+        spec: &RequestStart<'_>,
+        deadline: Instant,
     ) -> Result<(), LabError> {
-        write!(stream, "{method} {path} HTTP/1.1\r\n")
-            .map_err(|error| io_error("worker request start write failed", error))?;
-        stream
-            .write_all(b"Authorization: Bearer ")
-            .and_then(|()| stream.write_all(self.credential.as_bytes()))
-            .and_then(|()| stream.write_all(b"\r\n"))
+        let prefix = format!(
+            "{} {} HTTP/1.1\r\nAuthorization: Bearer ",
+            spec.method, spec.path
+        );
+        write_all_deadline(stream, prefix.as_bytes(), deadline)
+            .and_then(|()| write_all_deadline(stream, self.credential.as_bytes(), deadline))
             .map_err(|error| io_error("worker request authorization write failed", error))?;
-        write!(stream, "Content-Length: {content_length}\r\n")
-            .map_err(|error| io_error("worker request content-length write failed", error))?;
-        if let Some(content_type) = content_type {
-            write!(stream, "Content-Type: {content_type}\r\n")
-                .map_err(|error| io_error("worker request content-type write failed", error))?;
+        let mut tail = format!("\r\nContent-Length: {}\r\n", spec.content_length);
+        if let Some(content_type) = spec.content_type {
+            tail.push_str("Content-Type: ");
+            tail.push_str(content_type);
+            tail.push_str("\r\n");
         }
-        write!(stream, "Host: {}\r\n", self.host)
-            .map_err(|error| io_error("worker request host write failed", error))?;
-        for (name, value) in extra {
-            write!(stream, "{name}: {value}\r\n")
-                .map_err(|error| io_error("worker request header write failed", error))?;
+        tail.push_str("Host: ");
+        tail.push_str(spec.host);
+        tail.push_str("\r\n");
+        for (name, value) in spec.extra {
+            tail.push_str(name);
+            tail.push_str(": ");
+            tail.push_str(value);
+            tail.push_str("\r\n");
         }
-        stream
-            .write_all(b"\r\n")
-            .map_err(|error| io_error("worker request header termination failed", error))
-    }
-
-    fn read_head(&self, stream: &mut TcpStream) -> Result<ResponseHead, LabError> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(HEADER_BYTES).map_err(|_| {
-            worker_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "worker response header reservation failed",
-            )
-        })?;
-        while bytes.len() < HEADER_BYTES {
-            let mut byte = [0u8; 1];
-            let read = stream
-                .read(&mut byte)
-                .map_err(|error| io_error("worker response header read failed", error))?;
-            if read == 0 {
-                return Err(worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker response ended before its header",
-                ));
-            }
-            bytes.push(byte[0]);
-            if bytes.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        if !bytes.ends_with(b"\r\n\r\n") {
-            return Err(worker_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "worker response header exceeds its cap",
-            ));
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker response header is not UTF-8 ASCII",
-            )
-        })?;
-        let mut lines = text[..text.len() - 4].split("\r\n");
-        let status_line = lines.next().unwrap_or_default();
-        let mut status_parts = status_line.split(' ');
-        if status_parts.next() != Some("HTTP/1.1") {
-            return Err(worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker response uses an unsupported HTTP version",
-            ));
-        }
-        let status = status_parts
-            .next()
-            .and_then(|value| value.parse::<u16>().ok())
-            .ok_or_else(|| {
-                worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker response status is invalid",
-                )
-            })?;
-        let mut headers = BTreeMap::new();
-        for line in lines {
-            let (name, value) = line.split_once(": ").ok_or_else(|| {
-                worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker response header is malformed",
-                )
-            })?;
-            if name.is_empty()
-                || name.len() > 64
-                || value.len() > 512
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-            {
-                return Err(worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker response header violates the closed ASCII grammar",
-                ));
-            }
-            if headers
-                .insert(name.to_ascii_lowercase(), value.to_string())
-                .is_some()
-            {
-                return Err(worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker response contains a duplicate header",
-                ));
-            }
-        }
-        let content_length = headers
-            .get("content-length")
-            .and_then(|value| value.parse::<usize>().ok())
-            .ok_or_else(|| {
-                worker_error(
-                    DistributedResearchErrorCode::InvalidRequest,
-                    "worker response Content-Length is invalid",
-                )
-            })?;
-        Ok(ResponseHead {
-            status,
-            content_length,
-            headers,
-        })
-    }
-
-    fn read_body(
-        &self,
-        stream: &mut TcpStream,
-        head: &ResponseHead,
-        maximum: usize,
-    ) -> Result<Vec<u8>, LabError> {
-        if head.content_length > maximum {
-            return Err(worker_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "worker response body exceeds its cap",
-            ));
-        }
-        let mut body = Vec::new();
-        body.try_reserve_exact(head.content_length).map_err(|_| {
-            worker_error(
-                DistributedResearchErrorCode::ResourceLimit,
-                "worker response body reservation failed",
-            )
-        })?;
-        body.resize(head.content_length, 0);
-        stream
-            .read_exact(&mut body)
-            .map_err(|error| io_error("worker response body read failed", error))?;
-        Ok(body)
-    }
-
-    fn finish_json<T: DeserializeOwned>(
-        &self,
-        stream: &mut TcpStream,
-        maximum: usize,
-    ) -> Result<T, LabError> {
-        let head = self.read_head(stream)?;
-        let body = self.read_body(stream, &head, maximum)?;
-        if head.status != 200 {
-            let error: DistributedResearchErrorBody = decode_json(&body, ERROR_BYTES)?;
-            return Err(worker_error(error.code, error.detail));
-        }
-        if head.headers.len() != 2
-            || head.headers.get("content-type").map(String::as_str) != Some("application/json")
-        {
-            return Err(worker_error(
-                DistributedResearchErrorCode::InvalidRequest,
-                "worker JSON response header roster differs from the protocol",
-            ));
-        }
-        decode_json(&body, maximum)
+        tail.push_str("\r\n");
+        write_all_deadline(stream, tail.as_bytes(), deadline)
+            .map_err(|error| io_error("worker request header write failed", error))
     }
 
     fn post<Req: Serialize, Resp: DeserializeOwned>(
@@ -342,22 +497,25 @@ impl ResearchHttpClient {
                 "worker request exceeds its endpoint cap",
             ));
         }
-        let mut stream = self.connect(CONTROL_TIMEOUT)?;
+        let deadline = Instant::now() + CONTROL_DEADLINE;
+        let (mut stream, host) = self.connect(deadline)?;
         self.write_start(
             &mut stream,
-            "POST",
-            path,
-            Some("application/json"),
-            body.len(),
-            &[],
+            &RequestStart {
+                host: &host,
+                method: "POST",
+                path,
+                content_type: Some("application/json"),
+                content_length: body.len(),
+                extra: &[],
+            },
+            deadline,
         )?;
-        stream
-            .write_all(&body)
+        write_all_deadline(&mut stream, &body, deadline)
             .map_err(|error| io_error("worker request body write failed", error))?;
-        stream
-            .flush()
+        flush_deadline(&mut stream, deadline)
             .map_err(|error| io_error("worker request flush failed", error))?;
-        self.finish_json(&mut stream, maximum)
+        finish_json(&mut stream, maximum, deadline)
     }
 
     fn authorization_headers(lease: &ResearchTaskLease) -> [(&'static str, String); 5] {
@@ -393,26 +551,32 @@ impl ResearchHttpClient {
             lease.envelope.task_id.as_str(),
             descriptor.sha256
         );
-        let mut stream = self.connect(BLOB_TIMEOUT)?;
+        let deadline = Instant::now() + BLOB_DEADLINE;
+        let (mut stream, host) = self.connect(deadline)?;
+        let extra = Self::authorization_headers(lease);
         self.write_start(
             &mut stream,
-            "GET",
-            &path,
-            None,
-            0,
-            &Self::authorization_headers(lease),
+            &RequestStart {
+                host: &host,
+                method: "GET",
+                path: &path,
+                content_type: None,
+                content_length: 0,
+                extra: &extra,
+            },
+            deadline,
         )?;
-        stream
-            .flush()
+        flush_deadline(&mut stream, deadline)
             .map_err(|error| io_error("worker blob GET flush failed", error))?;
-        let head = self.read_head(&mut stream)?;
+        let (head, body_prefix) = read_response_head(&mut stream, deadline)?;
         if head.status != 200 {
-            let body = self.read_body(&mut stream, &head, ERROR_BYTES)?;
+            let body = read_response_body(&mut stream, &head, body_prefix, ERROR_BYTES, deadline)?;
             let error: DistributedResearchErrorBody = decode_json(&body, ERROR_BYTES)?;
             return Err(worker_error(error.code, error.detail));
         }
         if head.content_length != usize::try_from(descriptor.byte_len).unwrap_or(usize::MAX)
-            || head.headers.len() != 4
+            || head.headers.len() != 5
+            || head.headers.get("connection").map(String::as_str) != Some("close")
             || head.headers.get("content-type").map(String::as_str)
                 != Some("application/octet-stream")
             || head.headers.get("x-alfars-sha256") != Some(&descriptor.sha256)
@@ -424,7 +588,10 @@ impl ResearchHttpClient {
                 "worker blob response differs from its descriptor",
             ));
         }
-        let mut body = (&mut stream).take(descriptor.byte_len);
+        let deadline_reader = WorkerDeadlineReader::new(&mut stream, deadline);
+        let mut body = Cursor::new(body_prefix)
+            .chain(deadline_reader)
+            .take(descriptor.byte_len);
         cache.admit(descriptor, &mut body)?;
         Ok(())
     }
@@ -455,22 +622,25 @@ impl ResearchHttpClient {
         ));
         extra.push(("X-Alfars-SHA256", descriptor.sha256.clone()));
         extra.sort_unstable_by(|left, right| left.0.cmp(right.0));
-        let mut stream = self.connect(BLOB_TIMEOUT)?;
+        let deadline = Instant::now() + BLOB_DEADLINE;
+        let (mut stream, host) = self.connect(deadline)?;
         self.write_start(
             &mut stream,
-            "PUT",
-            &path,
-            Some("application/octet-stream"),
-            bytes.len(),
-            &extra,
+            &RequestStart {
+                host: &host,
+                method: "PUT",
+                path: &path,
+                content_type: Some("application/octet-stream"),
+                content_length: bytes.len(),
+                extra: &extra,
+            },
+            deadline,
         )?;
-        stream
-            .write_all(bytes)
+        write_all_deadline(&mut stream, bytes, deadline)
             .map_err(|error| io_error("worker blob PUT body failed", error))?;
-        stream
-            .flush()
+        flush_deadline(&mut stream, deadline)
             .map_err(|error| io_error("worker blob PUT flush failed", error))?;
-        self.finish_json(&mut stream, CONTROL_BYTES)
+        finish_json(&mut stream, CONTROL_BYTES, deadline)
     }
 }
 
@@ -522,26 +692,68 @@ fn sha256_reader(mut reader: impl Read) -> Result<String, LabError> {
     let mut sink = Sha256Sink::new();
     let mut buffer = [0u8; 65_536];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| io_error("worker identity read failed", error))?;
-        if read == 0 {
-            break;
-        }
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error("worker identity read failed", error)),
+        };
         sink.write_all(&buffer[..read])
             .map_err(|error| io_error("worker identity digest failed", error))?;
     }
     Ok(Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner())
 }
 
+fn host_worker_os() -> Result<ResearchWorkerOperatingSystem, LabError> {
+    if cfg!(target_os = "linux") {
+        Ok(ResearchWorkerOperatingSystem::Linux)
+    } else if cfg!(target_os = "windows") {
+        Ok(ResearchWorkerOperatingSystem::Windows)
+    } else {
+        Err(worker_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            format!(
+                "distributed research worker requires Linux or Windows (found {})",
+                std::env::consts::OS
+            ),
+        ))
+    }
+}
+
+fn host_worker_architecture() -> Result<ResearchWorkerArchitecture, LabError> {
+    if cfg!(target_arch = "x86_64") {
+        Ok(ResearchWorkerArchitecture::X86_64)
+    } else {
+        Err(worker_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            format!(
+                "distributed research worker requires x86_64 architecture (found {})",
+                std::env::consts::ARCH
+            ),
+        ))
+    }
+}
+
+fn open_running_executable() -> Result<File, LabError> {
+    #[cfg(target_os = "linux")]
+    {
+        File::open("/proc/self/exe")
+            .map_err(|error| io_error("worker /proc/self/exe open failed", error))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let executable = std::env::current_exe()
+            .map_err(|error| io_error("current executable failed", error))?;
+        File::open(executable).map_err(|error| io_error("worker binary open failed", error))
+    }
+}
+
 fn worker_declaration(
     config: &ResearchWorkerLaunchConfig,
 ) -> Result<ResearchWorkerDeclaration, LabError> {
-    let executable =
-        std::env::current_exe().map_err(|error| io_error("current executable failed", error))?;
-    let binary_sha256 = sha256_reader(
-        File::open(executable).map_err(|error| io_error("worker binary open failed", error))?,
-    )?;
+    let operating_system = host_worker_os()?;
+    let architecture = host_worker_architecture()?;
+    let binary_sha256 = sha256_reader(open_running_executable()?)?;
     let cargo_lock_sha256 = sha256_hex_bytes(include_bytes!("../../../Cargo.lock"))?;
     let mut feature = Sha256Sink::new();
     feature
@@ -571,12 +783,8 @@ fn worker_declaration(
             binary_sha256,
         },
         platform: ResearchWorkerPlatform {
-            operating_system: if cfg!(target_os = "windows") {
-                ResearchWorkerOperatingSystem::Windows
-            } else {
-                ResearchWorkerOperatingSystem::Linux
-            },
-            architecture: ResearchWorkerArchitecture::X86_64,
+            operating_system,
+            architecture,
             pointer_width: usize::BITS as u8,
             compute: ResearchWorkerCompute::Cpu,
         },
@@ -595,37 +803,6 @@ fn cache_config(config: &ResearchWorkerLaunchConfig) -> ResearchTransferStoreCon
         buffer_bytes: config.cache_buffer_bytes,
         max_task_allocation_bytes: config.cache_max_task_allocation_bytes,
     }
-}
-
-fn read_cached(
-    cache: &ResearchTransferStore,
-    descriptor: &ResearchTransferBlobDescriptor,
-    maximum: usize,
-) -> Result<Vec<u8>, LabError> {
-    let length = usize::try_from(descriptor.byte_len).map_err(|_| {
-        worker_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "cached owner length exceeds host width",
-        )
-    })?;
-    if length > maximum {
-        return Err(worker_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "cached owner exceeds its task cap",
-        ));
-    }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| {
-        worker_error(
-            DistributedResearchErrorCode::ResourceLimit,
-            "cached owner reservation failed",
-        )
-    })?;
-    cache
-        .open_blob(descriptor)?
-        .read_to_end(&mut bytes)
-        .map_err(|error| io_error("cached owner read failed", error))?;
-    Ok(bytes)
 }
 
 fn required_members(
@@ -679,8 +856,7 @@ fn execute_lease(
     lease: ResearchTaskLease,
 ) -> Result<ExecutedResearchTask, LabError> {
     client.download(&lease, &lease.envelope.data_manifest, &cache)?;
-    let manifest_bytes = read_cached(
-        &cache,
+    let manifest_bytes = cache.read_blob_exact(
         &lease.envelope.data_manifest,
         lease.envelope.limits.max_task_allocation_bytes,
     )?;
@@ -702,10 +878,74 @@ fn execute_lease(
     execute_cached_research_task(&lease, &cache, None)
 }
 
+fn lease_renewal_interval(lease: &ResearchTaskLease) -> Result<StdDuration, LabError> {
+    let ttl_micros = lease.lease_ttl.micros();
+    let renew_after_micros = lease.renew_after.micros();
+    if renew_after_micros == 0 || ttl_micros == 0 || renew_after_micros >= ttl_micros {
+        return Err(worker_error(
+            DistributedResearchErrorCode::Integrity,
+            "leased task timing violates 0 < renew_after < lease_ttl",
+        ));
+    }
+    let interval_micros = renew_after_micros.min(ttl_micros / 2);
+    if interval_micros == 0 {
+        return Err(worker_error(
+            DistributedResearchErrorCode::Integrity,
+            "derived lease renewal interval must be positive",
+        ));
+    }
+    Ok(StdDuration::from_micros(interval_micros))
+}
+
+fn renew_lease_with_retry<F>(
+    mut renew_fn: F,
+    renewed_at: Instant,
+    lease_ttl: StdDuration,
+    retry_backoffs: &[StdDuration],
+) -> Result<ResearchTaskRenewResponse, LabError>
+where
+    F: FnMut() -> Result<ResearchTaskRenewResponse, LabError>,
+{
+    for &backoff in retry_backoffs {
+        match renew_fn() {
+            Ok(response) => return Ok(response),
+            Err(error) if coordinator_temporarily_unavailable(&error) => {
+                let Some(remaining) = lease_ttl.checked_sub(renewed_at.elapsed()) else {
+                    return Err(error);
+                };
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(backoff.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    renew_fn()
+}
+
 struct ActiveTask {
     lease: ResearchTaskLease,
+    renew_interval: StdDuration,
+    lease_ttl: StdDuration,
     renewed_at: Instant,
     handle: JoinHandle<Result<ExecutedResearchTask, LabError>>,
+}
+
+struct ActiveTaskPool(Vec<ActiveTask>);
+
+impl ActiveTaskPool {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl Drop for ActiveTaskPool {
+    fn drop(&mut self) {
+        for task in self.0.drain(..) {
+            let _ = task.handle.join();
+        }
+    }
 }
 
 fn finish_task(client: &ResearchHttpClient, active: ActiveTask) -> Result<(), LabError> {
@@ -754,37 +994,44 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
     let declaration = worker_declaration(&config)?;
     let session: ResearchWorkerSession =
         client.post("/v1/workers/register", &declaration, 65_536)?;
-    let mut active = Vec::<ActiveTask>::new();
+    let mut active = ActiveTaskPool::new();
     let mut draining = false;
     let mut last_poll = Instant::now()
         .checked_sub(IDLE_POLL)
         .unwrap_or_else(Instant::now);
     loop {
         let mut index = 0usize;
-        while index < active.len() {
-            if active[index].handle.is_finished() {
-                let completed = active.swap_remove(index);
+        while index < active.0.len() {
+            if active.0[index].handle.is_finished() {
+                let completed = active.0.swap_remove(index);
                 finish_task(&client, completed)?;
             } else {
                 index += 1;
             }
         }
-        for task in &mut active {
-            if task.renewed_at.elapsed() >= StdDuration::from_secs(95) {
-                let response: ResearchTaskRenewResponse =
-                    client.post("/v1/tasks/renew", &task.lease, CONTROL_BYTES)?;
+        for task in &mut active.0 {
+            if task.renewed_at.elapsed() >= task.renew_interval {
+                let lease_snapshot = task.lease.clone();
+                let response = renew_lease_with_retry(
+                    || client.post("/v1/tasks/renew", &lease_snapshot, CONTROL_BYTES),
+                    task.renewed_at,
+                    task.lease_ttl,
+                    &RENEW_RETRY_BACKOFFS,
+                )?;
+                task.renew_interval = lease_renewal_interval(&response.lease)?;
+                task.lease_ttl = StdDuration::from_micros(response.lease.lease_ttl.micros());
                 task.lease = response.lease;
                 task.renewed_at = Instant::now();
                 draining |= response.directive == ResearchWorkerLeaseDirective::Drain;
             }
         }
         if last_poll.elapsed() >= IDLE_POLL
-            && (draining || active.len() < config.max_concurrent_tasks)
+            && (draining || active.0.len() < config.max_concurrent_tasks)
         {
             let maximum = if draining {
                 1
             } else {
-                config.max_concurrent_tasks - active.len()
+                config.max_concurrent_tasks - active.0.len()
             };
             let response: ResearchWorkerLeaseResponse = match client.post(
                 "/v1/tasks/lease",
@@ -804,19 +1051,23 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
                 Err(error) => return Err(error),
             };
             draining |= response.directive == ResearchWorkerLeaseDirective::Drain;
-            if draining && active.is_empty() && response.drain_receipt.is_some() {
+            if draining && active.0.is_empty() && response.drain_receipt.is_some() {
                 return Ok(());
             }
             if !draining {
                 for lease in response.leases {
+                    let renew_interval = lease_renewal_interval(&lease)?;
+                    let lease_ttl = StdDuration::from_micros(lease.lease_ttl.micros());
                     let task_client = client.clone();
                     let task_cache = cache.clone();
                     let task_lease = lease.clone();
                     let handle = std::thread::spawn(move || {
                         execute_lease(task_client, task_cache, task_lease)
                     });
-                    active.push(ActiveTask {
+                    active.0.push(ActiveTask {
                         lease,
+                        renew_interval,
+                        lease_ttl,
                         renewed_at: Instant::now(),
                         handle,
                     });
@@ -830,7 +1081,53 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use alfars_contracts::domain_ids::distributed::{
+        MiningWaveId, ResearchTaskId, ResearchWorkerSessionId,
+    };
+    use alfars_core::time::Duration;
+    use alfars_data::legacy::research::MiningDataSnapshotId;
+
     use super::*;
+    use crate::types::{DistributedTaskLimits, ResearchTaskEnvelope, ResearchTaskKind};
+
+    fn sample_lease(lease_ttl_micros: u64, renew_after_micros: u64) -> ResearchTaskLease {
+        let desc = ResearchTransferBlobDescriptor {
+            format_version: 1,
+            sha256: "a".repeat(64),
+            byte_len: 16,
+            media_type: ResearchTransferMediaType::MineDiscoveryPayload,
+        };
+        let limits = DistributedTaskLimits::new(
+            16, 1024, 4096, 4, 4, 8, 8, 32, 1024, 1024, 1024, 2048, 2, 2, 4096,
+        )
+        .unwrap();
+        ResearchTaskLease {
+            format_version: 1,
+            envelope: ResearchTaskEnvelope {
+                format_version: 1,
+                task_id: ResearchTaskId::parse("1".repeat(64)).unwrap(),
+                wave_id: MiningWaveId::parse("2".repeat(64)).unwrap(),
+                kind: ResearchTaskKind::DiscoveryFold,
+                ordinal: 0,
+                data_snapshot_id: MiningDataSnapshotId::parse("3".repeat(64)).unwrap(),
+                data_manifest: desc.clone(),
+                permitted_date_images: Vec::new(),
+                input_owners: Vec::new(),
+                payload: desc,
+                required_capability: crate::types::ResearchWorkerCapability::CpuMineDataCacheV1,
+                deterministic_seed: 1,
+                limits,
+                fingerprint: "4".repeat(64),
+            },
+            worker_session_id: ResearchWorkerSessionId::parse("5".repeat(64)).unwrap(),
+            fencing_epoch: 1,
+            coordinator_generation: 1,
+            lease_ttl: Duration::from_micros(lease_ttl_micros),
+            renew_after: Duration::from_micros(renew_after_micros),
+        }
+    }
 
     #[test]
     fn distributed_worker_media_names_are_closed() {
@@ -842,6 +1139,121 @@ mod tests {
             ResearchTransferMediaType::MineDiscoveryResult.as_str(),
             "mine_discovery_result"
         );
+    }
+
+    #[test]
+    fn lease_renewal_interval_uses_min_of_renew_after_and_half_ttl() {
+        let standard = sample_lease(300_000_000, 100_000_000);
+        assert_eq!(
+            lease_renewal_interval(&standard).unwrap(),
+            StdDuration::from_secs(100)
+        );
+        let late_renew = sample_lease(300_000_000, 200_000_000);
+        assert_eq!(
+            lease_renewal_interval(&late_renew).unwrap(),
+            StdDuration::from_secs(150)
+        );
+        assert!(lease_renewal_interval(&sample_lease(300_000_000, 0)).is_err());
+        assert!(lease_renewal_interval(&sample_lease(300_000_000, 300_000_000)).is_err());
+    }
+
+    #[test]
+    fn renew_lease_retries_transient_unavailable_up_to_three_attempts_only() {
+        let lease = sample_lease(300_000_000, 100_000_000);
+        let fast_backoffs = [StdDuration::from_millis(1), StdDuration::from_millis(1)];
+
+        // Succeeds on 3rd attempt after two transient CoordinatorUnavailable errors.
+        let attempts = AtomicUsize::new(0);
+        let resp = renew_lease_with_retry(
+            || {
+                let n = attempts.fetch_add(1, Ordering::AcqRel);
+                if n < 2 {
+                    Err(worker_error(
+                        DistributedResearchErrorCode::CoordinatorUnavailable,
+                        "transient disconnect",
+                    ))
+                } else {
+                    Ok(ResearchTaskRenewResponse {
+                        format_version: 1,
+                        directive: ResearchWorkerLeaseDirective::Continue,
+                        lease: lease.clone(),
+                    })
+                }
+            },
+            Instant::now(),
+            StdDuration::from_secs(10),
+            &fast_backoffs,
+        )
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::Acquire), 3);
+        assert_eq!(resp.directive, ResearchWorkerLeaseDirective::Continue);
+
+        // Non-transient StaleFence fails immediately on attempt 1 without retry.
+        let non_transient_attempts = AtomicUsize::new(0);
+        let err = renew_lease_with_retry(
+            || {
+                non_transient_attempts.fetch_add(1, Ordering::AcqRel);
+                Err(worker_error(
+                    DistributedResearchErrorCode::StaleFence,
+                    "fenced",
+                ))
+            },
+            Instant::now(),
+            StdDuration::from_secs(10),
+            &fast_backoffs,
+        )
+        .unwrap_err();
+        assert_eq!(non_transient_attempts.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            err,
+            LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::StaleFence,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn active_task_pool_drop_joins_spawned_threads_on_error_exit() {
+        let joined_flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&joined_flag);
+        {
+            let mut pool = ActiveTaskPool::new();
+            let lease = sample_lease(300_000_000, 100_000_000);
+            pool.0.push(ActiveTask {
+                lease,
+                renew_interval: StdDuration::from_secs(100),
+                lease_ttl: StdDuration::from_secs(300),
+                renewed_at: Instant::now(),
+                handle: std::thread::spawn(move || {
+                    std::thread::sleep(StdDuration::from_millis(30));
+                    worker_flag.store(true, Ordering::Release);
+                    Err(worker_error(
+                        DistributedResearchErrorCode::InvalidRequest,
+                        "simulated failure",
+                    ))
+                }),
+            });
+            // Drop pool immediately (simulating early Err return from run_research_worker).
+        }
+        assert!(joined_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn worker_response_head_handles_chunked_crlf_and_body_prefix() {
+        let raw = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\nContent-Type: application/json\r\n\r\nnull";
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        for offset in [split + 1, split + 2, split + 3] {
+            let mut reader = Cursor::new(&raw[..offset]).chain(Cursor::new(&raw[offset..]));
+            let (head, prefix) = read_response_head_from(&mut reader).unwrap();
+            assert_eq!(head.status, 200);
+            assert_eq!(head.content_length, 4);
+            assert_eq!(
+                head.headers.get("connection").map(String::as_str),
+                Some("close")
+            );
+            assert_eq!(prefix, b"null");
+        }
     }
 
     #[cfg(unix)]

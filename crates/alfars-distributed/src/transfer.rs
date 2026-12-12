@@ -2,7 +2,7 @@
 //! `alfars_persistence::blob::BlobStore` (Depth-1 module, ADR-021).
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -282,7 +282,47 @@ impl ResearchCoordinatorAuthorityBinding {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn ensure_root(root: &Path) -> Result<(), LabError> {
+    use alfars_persistence::fs::unix::{fstat_fd, is_symlink_loop, open_dir_nofollow};
+
+    let dir_fd = open_dir_nofollow(root).map_err(|error| {
+        if is_symlink_loop(&error) || error.kind() == ErrorKind::NotADirectory {
+            distributed_error(
+                DistributedResearchErrorCode::UnsupportedCapability,
+                "transfer root must be a real directory",
+            )
+        } else {
+            transfer_integrity(format!("transfer root metadata failed: {error}"))
+        }
+    })?;
+    let stat = fstat_fd(&dir_fd)
+        .map_err(|error| transfer_integrity(format!("transfer root fstat failed: {error}")))?;
+    if !stat.is_dir || stat.is_symlink {
+        return Err(distributed_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            "transfer root must be a real directory",
+        ));
+    }
+    if stat.perm_bits() != 0o700 {
+        return Err(distributed_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            "transfer root mode must be 0700",
+        ));
+    }
+    let canonical = root.canonicalize().map_err(|error| {
+        transfer_integrity(format!("transfer root canonicalization failed: {error}"))
+    })?;
+    if canonical != root {
+        return Err(distributed_error(
+            DistributedResearchErrorCode::UnsupportedCapability,
+            "transfer root must already be normalized",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn ensure_root(root: &Path) -> Result<(), LabError> {
     let metadata = std::fs::symlink_metadata(root)
         .map_err(|error| transfer_integrity(format!("transfer root metadata failed: {error}")))?;
@@ -301,17 +341,60 @@ fn ensure_root(root: &Path) -> Result<(), LabError> {
             "transfer root must already be normalized",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.mode() & 0o777 != 0o700 {
-            return Err(distributed_error(
-                DistributedResearchErrorCode::UnsupportedCapability,
-                "transfer root mode must be 0700",
-            ));
+    Ok(())
+}
+
+pub(crate) fn read_exact_bounded<R: Read>(
+    reader: R,
+    expected_len: u64,
+    allocation_cap: usize,
+) -> Result<Vec<u8>, LabError> {
+    let length = usize::try_from(expected_len).map_err(|_| {
+        distributed_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            "transfer blob length exceeds host width",
+        )
+    })?;
+    if length > allocation_cap {
+        return Err(distributed_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            "transfer blob exceeds task allocation cap",
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).map_err(|_| {
+        distributed_error(
+            DistributedResearchErrorCode::ResourceLimit,
+            "transfer blob reservation failed",
+        )
+    })?;
+    let mut limited = reader.take(expected_len.saturating_add(1));
+    let mut chunk = [0u8; 65_536];
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                if bytes.len().saturating_add(read) > length {
+                    return Err(transfer_integrity(
+                        "transfer blob length exceeded its validated descriptor",
+                    ));
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(transfer_integrity(format!(
+                    "transfer blob read failed: {error}"
+                )));
+            }
         }
     }
-    Ok(())
+    if bytes.len() != length {
+        return Err(transfer_integrity(
+            "transfer blob length changed after validation",
+        ));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone)]
@@ -345,6 +428,10 @@ impl ResearchTransferStore {
     #[cfg(target_os = "linux")]
     pub(crate) fn root(&self) -> &Path {
         self.store.root()
+    }
+
+    pub(crate) fn max_blob_bytes(&self) -> u64 {
+        self.max_blob_bytes
     }
 
     pub(crate) fn admit<R: Read>(
@@ -402,6 +489,27 @@ impl ResearchTransferStore {
             ));
         }
         Ok(file)
+    }
+
+    pub(crate) fn read_blob_exact(
+        &self,
+        descriptor: &ResearchTransferBlobDescriptor,
+        allocation_cap: usize,
+    ) -> Result<Vec<u8>, LabError> {
+        let length = usize::try_from(descriptor.byte_len).map_err(|_| {
+            distributed_error(
+                DistributedResearchErrorCode::ResourceLimit,
+                "transfer blob length exceeds host width",
+            )
+        })?;
+        if length > allocation_cap {
+            return Err(distributed_error(
+                DistributedResearchErrorCode::ResourceLimit,
+                "transfer blob exceeds task allocation cap",
+            ));
+        }
+        let file = self.open_blob(descriptor)?;
+        read_exact_bounded(file, descriptor.byte_len, allocation_cap)
     }
 }
 
@@ -645,5 +753,60 @@ mod tests {
         let reopened = ResearchTransferStore::open(&config).unwrap();
         assert!(!stale_path.exists());
         assert_eq!(reopened.store.stats().unwrap().0, 0);
+    }
+
+    #[test]
+    fn read_blob_exact_enforces_exact_length_oversize_undersize_and_cap() {
+        let exact = read_exact_bounded(std::io::Cursor::new(b"hello".as_slice()), 5, 16).unwrap();
+        assert_eq!(exact, b"hello");
+
+        assert!(matches!(
+            read_exact_bounded(std::io::Cursor::new(b"hello-extra".as_slice()), 5, 16),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::Integrity,
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_exact_bounded(std::io::Cursor::new(b"hell".as_slice()), 5, 16),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::Integrity,
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_exact_bounded(std::io::Cursor::new(b"hello".as_slice()), 5, 4),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::ResourceLimit,
+                ..
+            })
+        ));
+
+        let root = root();
+        let config = ResearchTransferStoreConfig {
+            root: admitted_root(&root),
+            max_blob_bytes: 1024,
+            max_total_bytes: 2048,
+            max_blob_count: 2,
+            buffer_bytes: 4096,
+            max_task_allocation_bytes: 8192,
+        };
+        let store = ResearchTransferStore::open(&config).unwrap();
+        let bytes = b"bounded-blob-payload";
+        let descriptor = ResearchTransferBlobDescriptor {
+            format_version: 1,
+            sha256: sha256_hex_bytes(bytes).unwrap(),
+            byte_len: bytes.len() as u64,
+            media_type: ResearchTransferMediaType::MineDiscoveryResult,
+        };
+        store.admit(&descriptor, &mut bytes.as_slice()).unwrap();
+        assert_eq!(store.read_blob_exact(&descriptor, 64).unwrap(), bytes);
+        assert!(matches!(
+            store.read_blob_exact(&descriptor, 4),
+            Err(LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::ResourceLimit,
+                ..
+            })
+        ));
     }
 }
