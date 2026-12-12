@@ -2,13 +2,13 @@
 //! operational gates/deploy/watchdog, dynamic universes, catalog/style hooks,
 //! trial-ledger & declarative-warehouse binding, and pseudo-prod/prod modes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use alfars_audit::{AuditEngine, AuditEventKind};
 use alfars_contracts::domain_ids::audit::ArchiveId;
 use alfars_core::time::{
-    DateRange, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp,
+    DateRange, ProdCtx, PseudoProdCtx, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
 };
 use alfars_data::{DataPool, PanelCalendarLineage};
 use alfars_persistence::{
@@ -23,7 +23,8 @@ use super::runtime::{
     DeploymentRecord, IncidentProtocol, ReleasePlan, TelemetryEvent, TelemetryKind, WatchdogReport,
 };
 use super::state::{
-    DynamicUniverseDef, EPOCH_KEY, LabEpoch, LabPersistence, PP_ACCEPTANCE_KEY, PpAcceptance,
+    DynamicUniverseDef, EPOCH_KEY, LabEpoch, LabPersistence, PP_ACCEPTANCE_KEY, PitUniverseSummary,
+    PpAcceptance,
 };
 use crate::data::data_env::{
     LabDataEnv, bound_calendar_epoch_days, parse_universe_filter, research_panel_query,
@@ -32,9 +33,9 @@ use crate::error::{LabError, ResearchBundleError};
 use crate::factors::library::{LibraryCatalog, LibraryDefinition};
 use crate::factors::postprocess_kernel::check_daily_styles_preconditions;
 use crate::governance::trial_ledger::{
-    FactorLedgerSummary, FactorTrialRecord, StrategyLedgerSummary, StrategyTrialRecord,
-    TestUnsealRecord, TestUnsealSummary, TrialLedger, TrialLedgerConfig, TrialLedgerMode,
-    TrialScopeKey, TrialSplitRole,
+    FactorBatchTrialOutcome, FactorLedgerSummary, FactorTrialRecord, StrategyBatchTrialInput,
+    StrategyLedgerSummary, StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger,
+    TrialLedgerConfig, TrialLedgerMode, TrialScopeKey, TrialSplitRole,
 };
 
 impl AlfarsLab {
@@ -363,6 +364,7 @@ impl AlfarsLab {
 
     pub fn bind_data_env(&mut self, data_env: alfars_data::AssembledDataEnv) {
         self.data_env = Some(LabDataEnv::new(data_env));
+        self.install_tushare_hooks(super::tushare_hooks::default_tushare_hooks());
     }
 
     pub fn bind_profile(&mut self, profile: &str, role: Option<&str>) {
@@ -522,6 +524,67 @@ impl AlfarsLab {
             .map(research_panel_query)
             .transpose()
             .map(|opt| opt.map(|(as_of, _)| as_of))
+    }
+
+    pub fn define_pit_universe(
+        &mut self,
+        name: &str,
+        base_alias: &str,
+        excludes: Vec<String>,
+        liquidity: Option<String>,
+    ) -> Result<PitUniverseSummary, LabError> {
+        self.ensure_open()?;
+        let hooks = self
+            .tushare_hooks()
+            .unwrap_or_else(super::tushare_hooks::default_tushare_hooks);
+        let (summary, inserted) = hooks.define_pit_universe(
+            self.data_env.as_ref(),
+            &self.checkpoint_store(),
+            self.research_ctx(),
+            name,
+            base_alias,
+            excludes,
+            liquidity,
+        )?;
+        if inserted {
+            self.participation_cache = None;
+        }
+        if self.tushare_hooks().is_none() {
+            self.install_tushare_hooks(hooks);
+        }
+        self.append_ritual(
+            &format!("universe_define:{name}:{}", summary.base),
+            &AuditEventKind::ParamChange,
+        )?;
+        Ok(summary)
+    }
+
+    pub fn resolve_outside_participation(
+        &mut self,
+        name: &str,
+        dates: &[TradingDate],
+        symbols: &[String],
+        cutoff: Timestamp,
+    ) -> Result<Vec<bool>, LabError> {
+        self.ensure_open()?;
+        let hooks = self
+            .tushare_hooks()
+            .unwrap_or_else(super::tushare_hooks::default_tushare_hooks);
+        let (out, new_cache) = hooks.resolve_outside_participation(
+            self.data_env.as_ref(),
+            &self.checkpoint_store(),
+            self.research_ctx(),
+            self.participation_cache.as_ref(),
+            self.budget_max_threads,
+            name,
+            dates,
+            symbols,
+            cutoff,
+        )?;
+        if let Some(cache) = new_cache {
+            self.participation_cache = Some(cache);
+        }
+        Ok(out)
     }
 
     pub fn define_field_universe(&mut self, name: &str, mask_expr: &str) -> Result<(), LabError> {
@@ -932,6 +995,163 @@ impl AlfarsLab {
                 entries: Vec::new(),
             }),
         }
+    }
+
+    /// Record a batch of Train factor screening outcomes into the active `TrialLedger`
+    /// (when in `TrialLedgerMode::Record`) and query back cumulative `(bh_q, by_q)`
+    /// per factor name.
+    pub fn record_and_query_factor_batch_trials(
+        &self,
+        scope_window: (String, String),
+        label_spec: &str,
+        outcomes: &[FactorBatchTrialOutcome],
+    ) -> Result<BTreeMap<String, (f64, f64)>, LabError> {
+        self.ensure_open()?;
+        if self.trial_ledger_mode() != TrialLedgerMode::Record || outcomes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let recorded_at = chrono::Utc::now().to_rfc3339();
+        for outcome in outcomes {
+            let rec = FactorTrialRecord {
+                dataset_fingerprint: "default".to_string(),
+                eval_window: scope_window.clone(),
+                label_spec: label_spec.to_string(),
+                canonical_expr_ast_hash: outcome.expr_hash.clone(),
+                factor_name: outcome.factor_name.clone(),
+                mean_ic: outcome.mean_ic,
+                hac_t: outcome.hac_t,
+                p_value: outcome.p_value,
+                recorded_at: recorded_at.clone(),
+            };
+            let _ = self.record_factor_trial(rec)?;
+        }
+        let asset_class = self
+            .trial_ledger()
+            .map_or("default", |l| l.config().asset_class.as_str())
+            .to_string();
+        let scope = TrialScopeKey {
+            asset_class,
+            split_role: TrialSplitRole::Train,
+            window_start: scope_window.0,
+            window_end: scope_window.1,
+        };
+        let summary = self.query_factor_ledger(&scope)?;
+        let mut cum_fdr = BTreeMap::new();
+        for outcome in outcomes {
+            let matched = summary
+                .entries
+                .iter()
+                .find(|e| {
+                    e.record.canonical_expr_ast_hash == outcome.expr_hash
+                        && e.record.label_spec == label_spec
+                })
+                .or_else(|| {
+                    summary
+                        .entries
+                        .iter()
+                        .find(|e| e.record.factor_name == outcome.factor_name)
+                });
+            if let Some(entry) = matched {
+                cum_fdr.insert(outcome.factor_name.clone(), (entry.bh_q, entry.by_q));
+            }
+        }
+        Ok(cum_fdr)
+    }
+
+    /// Record a batch of Val strategy backtests (computing `return_moments`) into the
+    /// active `TrialLedger` (when in `TrialLedgerMode::Record`) and query back
+    /// cumulative `(n_eff, cumulative_dsr)` per strategy name.
+    pub fn record_and_query_strategy_batch_trials(
+        &self,
+        inputs: &[StrategyBatchTrialInput],
+    ) -> Result<BTreeMap<String, (f64, f64)>, LabError> {
+        self.ensure_open()?;
+        if self.trial_ledger_mode() != TrialLedgerMode::Record || inputs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut unique_windows: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut recorded_indices: Vec<usize> = Vec::with_capacity(inputs.len());
+        let recorded_at = chrono::Utc::now().to_rfc3339();
+
+        for (idx, item) in inputs.iter().enumerate() {
+            if item.daily_dates.is_empty() || item.daily_dates.len() != item.daily_returns.len() {
+                continue;
+            }
+            let n_obs = item.daily_returns.iter().filter(|v| v.is_finite()).count();
+            let (skewness, excess_kurtosis) = if n_obs < 4 {
+                (0.0, 0.0)
+            } else {
+                let (sk, kt) = alfars_diag::return_moments(&item.daily_returns);
+                (
+                    if sk.is_finite() { sk } else { 0.0 },
+                    if kt.is_finite() { kt } else { 0.0 },
+                )
+            };
+            let record = StrategyTrialRecord {
+                dataset_fingerprint: "default".to_string(),
+                eval_window: item.eval_window.clone(),
+                pipeline_fingerprint: item.pipeline_fingerprint.clone(),
+                exec_fingerprint: item.exec_fingerprint.clone(),
+                strategy_name: item.strategy_name.clone(),
+                sharpe_ann: item.sharpe_ann,
+                skewness,
+                excess_kurtosis,
+                n_obs,
+                daily_dates: item.daily_dates.clone(),
+                daily_returns: item.daily_returns.clone(),
+                recorded_at: recorded_at.clone(),
+            };
+            let _ = self.record_strategy_trial(record)?;
+            unique_windows.insert(item.eval_window.clone());
+            recorded_indices.push(idx);
+        }
+
+        let mut ledger_dsr = BTreeMap::new();
+        if unique_windows.is_empty() {
+            return Ok(ledger_dsr);
+        }
+        let asset_class = self
+            .trial_ledger()
+            .map_or("default", |l| l.config().asset_class.as_str())
+            .to_string();
+        for win in unique_windows {
+            let scope = TrialScopeKey {
+                asset_class: asset_class.clone(),
+                split_role: TrialSplitRole::Val,
+                window_start: win.0.clone(),
+                window_end: win.1.clone(),
+            };
+            let summary = self.query_strategy_ledger(&scope)?;
+            if summary.n_strategies == 0 {
+                continue;
+            }
+            for &idx in &recorded_indices {
+                let item = &inputs[idx];
+                if item.eval_window != win {
+                    continue;
+                }
+                let matched = summary
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.record.pipeline_fingerprint == item.pipeline_fingerprint
+                            && e.record.exec_fingerprint == item.exec_fingerprint
+                    })
+                    .or_else(|| {
+                        summary
+                            .entries
+                            .iter()
+                            .find(|e| e.record.strategy_name == item.strategy_name)
+                    });
+                if let Some(entry) = matched {
+                    ledger_dsr.insert(
+                        item.strategy_name.clone(),
+                        (summary.n_eff, entry.cumulative_dsr),
+                    );
+                }
+            }
+        }
+        Ok(ledger_dsr)
     }
 
     pub fn set_declarative_factor_warehouse(

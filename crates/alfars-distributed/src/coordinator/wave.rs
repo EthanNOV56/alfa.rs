@@ -31,9 +31,10 @@ use crate::error::{
 use crate::task_exec::{committed_mine_payload, mine_semantic_task_fingerprint};
 use crate::transfer::{ResearchTransferBlobDescriptor, ResearchTransferMediaType};
 use crate::types::{
-    MiningWave, MiningWaveAdmissionRecord, MiningWaveAdmissionState, MiningWaveSpec,
-    MiningWaveState, ResearchTaskEnvelope, ResearchTaskInputKind, ResearchTaskInputOwner,
-    ResearchTaskKind, ResearchTaskState, ResearchTaskStatus, ResearchWorkerCapability,
+    MiningWave, MiningWaveAdmissionRecord, MiningWaveAdmissionState, MiningWaveAdmissionSummary,
+    MiningWaveSpec, MiningWaveState, ResearchTaskEnvelope, ResearchTaskInputKind,
+    ResearchTaskInputOwner, ResearchTaskKind, ResearchTaskState, ResearchTaskStatus,
+    ResearchWorkerCapability,
 };
 
 impl DistributedResearchCoordinator {
@@ -969,5 +970,37 @@ impl DistributedResearchCoordinator {
             }],
         )?;
         Ok(report)
+    }
+
+    /// Admit a closed discovery wave through factor-batch evaluation and warehouse
+    /// governance, projecting the outcome into a clean core [`MiningWaveAdmissionSummary`].
+    pub fn admit_mining_wave_summary(
+        &mut self,
+        lab: &mut AlfarsLab,
+        id: &MiningWaveId,
+    ) -> Result<MiningWaveAdmissionSummary, LabError> {
+        let report = self.admit_mining_wave(lab, id)?;
+        let trigger = match report.trigger {
+            alfars_warehouse::MultipleTestingTrigger::Cohort(_) => "cohort",
+            alfars_warehouse::MultipleTestingTrigger::PolicyRevision(_) => "policy_revision",
+        }
+        .to_string();
+        Ok(MiningWaveAdmissionSummary {
+            family_id: report.family_id.as_str().to_string(),
+            policy_id: report.policy_id.as_str().to_string(),
+            trigger,
+            cohort_id: report.cohort_id.map(|cid| cid.as_str().to_string()),
+            warehouse_batch_id: report.warehouse_batch_id.as_str().to_string(),
+            entry_count: report.entries.len(),
+            lifecycle_update_count: report.lifecycle_updates.len(),
+            multiple_testing_fingerprint: report.multiple_testing_fingerprint,
+            similarity_fingerprint: report.similarity_fingerprint,
+            decision_event_ids: report
+                .decision_event_ids
+                .into_iter()
+                .map(|ev| ev.as_str().to_string())
+                .collect(),
+            source_batch_digest: report.source_batch_digest,
+        })
     }
 }

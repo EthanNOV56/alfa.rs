@@ -18,7 +18,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyList, PyString};
 
-use alfars_audit::{AuditEngine, AuditError, AuditWalConfig, SignerHandle};
+use alfars_audit::{AuditEngine, AuditError, SignerHandle};
 use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_contracts::domain_ids::warehouse::WarehouseBatchId;
 use alfars_contracts::governance::artifact_closure::{
@@ -28,16 +28,11 @@ use alfars_contracts::governance::artifact_closure::{
 use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_persistence::blob::{BlobStore, BlobStoreConfig};
-use alfars_persistence::wal::WalOpenMode;
 use alfars_persistence::{CheckpointStore, PersistenceError, PersistenceStore};
-#[cfg(target_os = "linux")]
-use alfars_persistence::{
-    PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
-};
 use alfars_warehouse::{
     ARTIFACT_CHUNK_BYTES, BlobRetentionPolicy, FactorWarehouseConfig, FactorWarehouseStore,
     ResearchBlobPin, WAREHOUSE_FORMAT_VERSION, admit_promoted_closure, closure_persistence_key,
-    promote_closure,
+    open_durable_checkpoint_store, open_promotion_audit_engine, promote_closure,
 };
 
 use super::AlfarsError;
@@ -71,13 +66,8 @@ fn normalize_abs_path(obj: &Bound<'_, PyAny>, field: &str) -> PyResult<PathBuf> 
     if raw.as_os_str().is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
         return Err(PyValueError::new_err(format!("{field} must be non-empty")));
     }
-    let abs = if raw.is_absolute() {
-        raw
-    } else {
-        std::env::current_dir()
-            .map_err(|err| AlfarsError::new_err(format!("failed to resolve cwd: {err}")))?
-            .join(raw)
-    };
+    let abs = std::path::absolute(&raw)
+        .map_err(|err| AlfarsError::new_err(format!("failed to normalize {field}: {err}")))?;
     let mut normalized = PathBuf::new();
     for component in abs.components() {
         match component {
@@ -511,124 +501,6 @@ fn map_audit_py_err(err: AuditError) -> PyErr {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn open_durable_checkpoint_store(
-    checkpoint_root: &Path,
-    max_admit_bytes: usize,
-) -> PyResult<CheckpointStore> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    match std::fs::symlink_metadata(checkpoint_root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(PyValueError::new_err(format!(
-                    "checkpoint_root must not be a symlink: {}",
-                    checkpoint_root.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(PyValueError::new_err(format!(
-                    "checkpoint_root is not a directory: {}",
-                    checkpoint_root.display()
-                )));
-            }
-            let is_empty = std::fs::read_dir(checkpoint_root)
-                .map_err(|err| {
-                    AlfarsError::new_err(format!("failed to inspect checkpoint_root: {err}"))
-                })?
-                .next()
-                .is_none();
-            if is_empty && (meta.permissions().mode() & 0o7777) != 0o700 {
-                std::fs::set_permissions(checkpoint_root, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|err| {
-                    AlfarsError::new_err(format!(
-                        "failed to enforce 0700 mode on fresh checkpoint_root: {err}"
-                    ))
-                })?;
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = checkpoint_root.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    AlfarsError::new_err(format!("failed to create checkpoint_root parent: {e}"))
-                })?;
-            }
-            let mut builder = std::fs::DirBuilder::new();
-            builder.mode(0o700);
-            builder.create(checkpoint_root).map_err(|e| {
-                AlfarsError::new_err(format!("failed to create checkpoint_root: {e}"))
-            })?;
-            std::fs::set_permissions(checkpoint_root, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| {
-                    AlfarsError::new_err(format!("failed to set checkpoint_root mode 0700: {e}"))
-                })?;
-        }
-        Err(err) => {
-            return Err(AlfarsError::new_err(format!(
-                "failed to stat checkpoint_root: {err}"
-            )));
-        }
-    }
-
-    let record_cap = u64::try_from(max_admit_bytes)
-        .unwrap_or(u64::MAX)
-        .max(16 * 1024 * 1024);
-    let state_cap = record_cap.saturating_mul(4).max(64 * 1024 * 1024);
-    let task_cap = max_admit_bytes.saturating_mul(4).max(64 * 1024 * 1024);
-    let cfg = ResearchLocalPersistenceConfig {
-        root: checkpoint_root.to_path_buf(),
-        limits: PersistenceLimits {
-            max_key_bytes: 512,
-            max_record_bytes: record_cap,
-            max_records: 4096,
-            max_state_bytes: state_cap,
-            max_stale_tmp_entries: 64,
-            max_task_allocation_bytes: task_cap,
-        },
-    };
-    let local =
-        ResearchLocalPersistenceStore::open(&cfg, "alfars.warehouse.promotion.v1".to_string())
-            .map_err(map_persistence_py_err)?;
-    Ok(CheckpointStore::from_research_local(&local))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_durable_checkpoint_store(
-    _checkpoint_root: &Path,
-    _max_admit_bytes: usize,
-) -> PyResult<CheckpointStore> {
-    let mem = PersistenceStore::new(
-        StorageHandle(1),
-        "alfars.warehouse.promotion.v1".to_string(),
-    );
-    Ok(CheckpointStore::new(&mem))
-}
-
-fn count_dir_entries(path: &Path) -> PyResult<usize> {
-    match std::fs::read_dir(path) {
-        Ok(iter) => {
-            let mut count = 0usize;
-            for entry in iter {
-                entry.map_err(|err| {
-                    AlfarsError::new_err(format!(
-                        "failed reading directory entry under {}: {err}",
-                        path.display()
-                    ))
-                })?;
-                count = count.saturating_add(1);
-            }
-            Ok(count)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(err) => Err(AlfarsError::new_err(format!(
-            "failed reading directory {}: {err}",
-            path.display()
-        ))),
-    }
-}
-
 /// Seal (when unsealed) and verify canonical ``ArtifactClosure`` integrity.
 ///
 /// Accepts a strict JSON ``str``/``bytes`` or Python ``Mapping`` representing either a
@@ -783,24 +655,11 @@ pub fn promote_warehouse_closure<'py>(
         .verify_integrity()
         .map_err(map_closure_py_err)?;
 
-    let mut audit = match wal_path {
-        Some(path) => {
-            if let Some(parent) = path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(|err| {
-                    AlfarsError::new_err(format!("failed creating audit_wal_path parent: {err}"))
-                })?;
-            }
-            let wal_cfg = AuditWalConfig::for_path(path, WalOpenMode::ReadWriteStrict);
-            let (engine, _report) =
-                AuditEngine::with_wal(&clock, signer, wal_cfg).map_err(map_audit_py_err)?;
-            engine
-        }
-        None => AuditEngine::new(&clock, signer, StorageHandle(1)),
-    };
+    let mut audit = open_promotion_audit_engine(&clock, signer, wal_path.as_deref())
+        .map_err(map_audit_py_err)?;
 
-    let checkpoints = open_durable_checkpoint_store(&checkpoint_path, max_admit_usize)?;
+    let checkpoints = open_durable_checkpoint_store(&checkpoint_path, max_admit_usize)
+        .map_err(map_persistence_py_err)?;
 
     let receipt = promote_closure(
         &source_store,
@@ -1046,7 +905,9 @@ pub fn sweep_warehouse_blobs<'py>(
     let outcome = policy
         .sweep_for_warehouse(&warehouse, &blob_store)
         .map_err(map_persistence_py_err)?;
-    let skipped_staging = count_dir_entries(&blob_path.join("staging"))?;
+    let skipped_staging = blob_store
+        .staging_entry_count()
+        .map_err(map_persistence_py_err)?;
 
     let out = PyDict::new(py);
     out.set_item("reachable_count", outcome.reachable_count)?;

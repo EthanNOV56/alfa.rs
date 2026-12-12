@@ -39,6 +39,17 @@ pub(crate) struct PpAcceptance {
     pub(crate) eval_end_days: u32,
 }
 
+/// Summary metadata for a persisted PIT universe definition returned by
+/// [`AlfarsLab::define_pit_universe`](super::AlfarsLab::define_pit_universe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PitUniverseSummary {
+    pub name: String,
+    pub base_alias: String,
+    pub base: String,
+    pub excludes: Vec<String>,
+    pub axis_fingerprint: String,
+}
+
 /// Declarative dynamic per-(date, symbol) PIT universe definition (`AF-034`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicUniverseDef {
@@ -433,6 +444,21 @@ pub(crate) trait TushareLegacyHooks: Send + Sync {
         max_task_allocation_bytes: usize,
     ) -> Result<PureStylePortfolioReport, LabError>;
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PIT universe definition hook passes session context and validation args"
+    )]
+    fn define_pit_universe(
+        &self,
+        env: Option<&LabDataEnv>,
+        checkpoint_store: &CheckpointStore,
+        ctx: Option<ResearchCtx>,
+        name: &str,
+        base_alias: &str,
+        excludes: Vec<String>,
+        liquidity: Option<String>,
+    ) -> Result<(PitUniverseSummary, bool), LabError>;
+
     fn universe_members(
         &self,
         env: Option<&LabDataEnv>,
@@ -441,6 +467,23 @@ pub(crate) trait TushareLegacyHooks: Send + Sync {
         name: &str,
         day: Date,
     ) -> Result<Vec<String>, LabError>;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Outside-participation hook passes session context, axes, cutoff, and cache handle"
+    )]
+    fn resolve_outside_participation(
+        &self,
+        env: Option<&LabDataEnv>,
+        checkpoint_store: &CheckpointStore,
+        ctx: Option<ResearchCtx>,
+        cached: Option<&CachedParticipationMask>,
+        max_threads: Option<usize>,
+        name: &str,
+        dates: &[TradingDate],
+        symbols: &[String],
+        cutoff: Timestamp,
+    ) -> Result<(Vec<bool>, Option<CachedParticipationMask>), LabError>;
 
     #[allow(
         clippy::too_many_arguments,

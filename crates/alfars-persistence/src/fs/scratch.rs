@@ -36,6 +36,23 @@ fn validate_prefix(prefix: &str) -> Result<(), PersistenceError> {
 
 impl ScratchDirectory {
     /// Creates an exclusive process-local child directory (`<prefix><uuid>`)
+    /// under the OS temporary directory (`std::env::temp_dir()`).
+    ///
+    /// On Unix, canonicalizes `std::env::temp_dir()` first so OS symlink aliases
+    /// (such as macOS `/var` -> `/private/var`) satisfy strict `O_NOFOLLOW`
+    /// ancestor validation inside [`Self::new`].
+    pub fn new_in_system_temp(prefix: &str) -> Result<Self, PersistenceError> {
+        let temp_dir = std::env::temp_dir();
+        #[cfg(unix)]
+        let root = std::fs::canonicalize(&temp_dir).map_err(|error| {
+            PersistenceError::Io(format!("canonicalize system temp_dir failed: {error}"))
+        })?;
+        #[cfg(not(unix))]
+        let root = temp_dir;
+        Self::new(&root, prefix)
+    }
+
+    /// Creates an exclusive process-local child directory (`<prefix><uuid>`)
     /// under `root`, rejecting any path containing a `target` component.
     pub fn new(root: &Path, prefix: &str) -> Result<Self, PersistenceError> {
         validate_prefix(prefix)?;
@@ -240,6 +257,68 @@ impl ScratchDirectory {
     }
 }
 
+#[cfg(unix)]
+fn remove_dir_contents_nofollow(dir_fd: &File, depth: usize) {
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    use crate::fs::unix::{
+        UnixOpenFlags, for_each_dir_entry_fd, openat_fd, statat_nofollow_cstr, unlinkat_fd,
+    };
+
+    if depth > 16 {
+        return;
+    }
+    let mut entries: Vec<(CString, bool)> = Vec::new();
+    let _ = for_each_dir_entry_fd(
+        dir_fd,
+        |_| (),
+        |name| {
+            let is_dir = statat_nofollow_cstr(dir_fd, name)
+                .map(|st| st.is_dir && !st.is_symlink)
+                .unwrap_or(false);
+            entries.push((name.to_owned(), is_dir));
+            Ok(())
+        },
+    );
+    for (name, is_dir) in entries {
+        let os_name = OsStr::from_bytes(name.as_bytes());
+        if is_dir {
+            if let Ok(child_fd) = openat_fd(dir_fd, os_name, UnixOpenFlags::DIR_NOFOLLOW, 0) {
+                let child_file = File::from(child_fd);
+                remove_dir_contents_nofollow(&child_file, depth + 1);
+            }
+            let _ = unlinkat_fd(dir_fd, os_name, true);
+        } else {
+            let _ = unlinkat_fd(dir_fd, os_name, false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_dir_contents_nofollow(dir: &Path, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(iter) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in iter.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&path);
+        } else if meta.is_dir() {
+            remove_windows_dir_contents_nofollow(&path, depth + 1);
+            let _ = std::fs::remove_dir(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 impl Drop for ScratchDirectory {
     fn drop(&mut self) {
         if self.validate().is_err() {
@@ -247,12 +326,18 @@ impl Drop for ScratchDirectory {
         }
         #[cfg(windows)]
         {
+            remove_windows_dir_contents_nofollow(&self.path, 0);
+            if self.validate().is_err() {
+                return;
+            }
             drop(self.child.take());
-            // Only an empty generated child can be removed; never traverse it.
             let _ = std::fs::remove_dir(&self.path);
         }
         #[cfg(unix)]
         {
+            if let Some(child_fd) = self.chain.last() {
+                remove_dir_contents_nofollow(child_fd, 0);
+            }
             if let (Some(parent), Some(name)) = (
                 self.chain
                     .len()
@@ -323,5 +408,20 @@ mod tests {
         drop(scratch);
         // Drop must NOT remove the decoy directory after hijack detection!
         assert!(original_path.is_dir());
+    }
+
+    #[test]
+    fn scratch_directory_in_system_temp_cleans_nested_files_on_drop() {
+        let scratch_path;
+        {
+            let scratch = ScratchDirectory::new_in_system_temp("alfars-sys-tmp-").unwrap();
+            scratch_path = scratch.path().to_path_buf();
+            assert!(scratch_path.is_dir());
+            let nested = scratch_path.join("bundle");
+            std::fs::create_dir(&nested).unwrap();
+            std::fs::write(nested.join("manifest.json"), b"{}").unwrap();
+            std::fs::write(scratch_path.join("private_key.json"), b"secret").unwrap();
+        }
+        assert!(!scratch_path.exists());
     }
 }

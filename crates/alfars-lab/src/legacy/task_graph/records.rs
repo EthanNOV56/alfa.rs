@@ -245,25 +245,13 @@ pub enum FactorBacktestEngine {
     CpuSerialT2,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FactorDateRange {
-    pub start: TradingDate,
-    pub end: TradingDate,
-}
+pub use crate::governance::research_profile::{ChronologicalFold, FactorDateRange};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EconomicResultRange {
     pub start: TradingDate,
     pub end: TradingDate,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChronologicalFold {
-    pub train: FactorDateRange,
-    pub validation: FactorDateRange,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

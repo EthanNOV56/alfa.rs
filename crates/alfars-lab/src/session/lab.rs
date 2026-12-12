@@ -1040,10 +1040,6 @@ impl AlfarsLab {
         self.last_deployed = deployed;
     }
 
-    pub(crate) fn participation_cache(&self) -> Option<&CachedParticipationMask> {
-        self.participation_cache.as_ref()
-    }
-
     pub(crate) fn set_participation_cache(&mut self, cache: Option<CachedParticipationMask>) {
         self.participation_cache = cache;
     }

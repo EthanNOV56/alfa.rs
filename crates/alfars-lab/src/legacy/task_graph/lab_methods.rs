@@ -2,7 +2,7 @@
 //! `LegacySessionSlots`), `Report`/`DiagReport`, and `LegacyLabTaskGraphExt`
 //! extending core `AlfarsLab` with zero inherent core impls.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use alfars_audit::AuditEventKind;
@@ -38,7 +38,7 @@ use crate::legacy::task_graph::tushare_hooks::{
 };
 use crate::session::gates::{GateKind, GateRequest, GateVerdict, PreflightReport};
 use crate::session::runtime::TelemetryKind;
-use crate::session::{AlfarsLab, CachedParticipationMask, LegacySessionSlots};
+use crate::session::{AlfarsLab, LegacySessionSlots};
 
 /// Type-erased legacy task-graph & factor-registry state stored in `LegacySessionSlots`.
 pub(crate) struct LegacyTaskGraphState {
@@ -1394,165 +1394,7 @@ impl LegacyLabTaskGraphExt for AlfarsLab {
         symbols: &[String],
         cutoff: Timestamp,
     ) -> Result<Vec<bool>, LabError> {
-        self.ensure_open()?;
-        let defs = self.load_universes()?;
-        let def = defs.get(name).ok_or_else(|| LabError::Universe {
-            detail: format!(
-                "universe {name:?} not defined (known: {:?})",
-                defs.keys().collect::<Vec<_>>()
-            ),
-        })?;
-        let n_dates = dates.len();
-        let n_assets = symbols.len();
-        if n_dates == 0 || n_assets == 0 {
-            return Ok(Vec::new());
-        }
-        let cutoff_end_day =
-            Date::from_days((cutoff.micros().saturating_sub(1) / 86_400_000_000) as u32);
-        for d in dates {
-            if *d > TradingDate::from(cutoff_end_day) {
-                let d_str = Date::try_from(*d)
-                    .ok()
-                    .and_then(|c| chrono::NaiveDate::try_from(c).ok())
-                    .map(|nd| nd.format("%Y-%m-%d").to_string())
-                    .unwrap_or_else(|| format!("day-{}", d.days()));
-                return Err(LabError::Lookahead {
-                    detail: format!(
-                        "backtest date {d_str} is beyond research cutoff (fail-closed, no clamp)",
-                    ),
-                });
-            }
-        }
-        let lake = configured_universe_lake(self)?;
-        let selection = lake.resolve_selection(def).map_err(universe_err)?;
-        let decision_days: Vec<Date> = dates[..n_dates - 1]
-            .iter()
-            .map(|d| {
-                Date::try_from(*d)
-                    .map_err(|e| LabError::Internal(format!("invalid backtest decision date: {e}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let decision_strs: Vec<String> = decision_days
-            .iter()
-            .map(|d| {
-                chrono::NaiveDate::try_from(*d)
-                    .map(|nd| nd.format("%Y-%m-%d").to_string())
-                    .map_err(|e| LabError::Internal(format!("invalid backtest decision date: {e}")))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if let Some(cached) = self.participation_cache().filter(|c| {
-            c.universe_name == name
-                && c.resolved_base == selection.resolved_base()
-                && c.sorted_excludes == selection.sorted_excludes()
-                && c.cutoff == Some(cutoff)
-        }) && let (Some(c_days), Some(c_members)) = (
-            cached.mask.get("days").and_then(|v| v.as_array()),
-            cached.mask.get("members").and_then(|v| v.as_array()),
-        ) && c_days.len() == c_members.len()
-        {
-            let day_to_row: HashMap<&str, usize> = c_days
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, v)| v.as_str().map(|s| (s, idx)))
-                .collect();
-            if decision_strs
-                .iter()
-                .all(|ds| day_to_row.contains_key(ds.as_str()))
-            {
-                let sym_to_axis: HashMap<&str, usize> = cached
-                    .axis
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, s)| (s.as_str(), idx))
-                    .collect();
-                let col_map: Vec<Option<usize>> = symbols
-                    .iter()
-                    .map(|s| sym_to_axis.get(s.as_str()).copied())
-                    .collect();
-                let mut out = vec![true; n_dates * n_assets];
-                for (t_dec, ds) in decision_strs.iter().enumerate() {
-                    let c_row = day_to_row[ds.as_str()];
-                    let bits = c_members[c_row].as_str().unwrap_or("").as_bytes();
-                    let out_off = (t_dec + 1) * n_assets;
-                    for (i, &axis_idx) in col_map.iter().enumerate() {
-                        if let Some(a_idx) = axis_idx
-                            && bits.get(a_idx).copied() == Some(b'1')
-                        {
-                            out[out_off + i] = false;
-                        }
-                    }
-                }
-                return Ok(out);
-            }
-        }
-
-        let mask_rows = lake
-            .participation_bounded(
-                selection.resolved_base(),
-                selection.sorted_excludes(),
-                &decision_days,
-                self.budget_max_threads(),
-            )
-            .map_err(universe_err)?;
-        let mut out = vec![true; n_dates * n_assets];
-        for (t_dec, (_, members)) in mask_rows.iter().enumerate() {
-            let out_off = (t_dec + 1) * n_assets;
-            for (i, sym) in symbols.iter().enumerate() {
-                if members.contains(sym) {
-                    out[out_off + i] = false;
-                }
-            }
-        }
-
-        if let Some(&last_decision_day) = decision_days.last() {
-            let mut union = BTreeSet::new();
-            for (_, members) in &mask_rows {
-                union.extend(members.iter().cloned());
-            }
-            let axis: Vec<String> = union.into_iter().collect();
-            let member_bits: Vec<String> = mask_rows
-                .iter()
-                .map(|(_, members)| {
-                    axis.iter()
-                        .map(|s| if members.contains(s) { '1' } else { '0' })
-                        .collect()
-                })
-                .collect();
-            let fingerprint = UniverseLake::participation_fingerprint(
-                selection.resolved_base(),
-                selection.sorted_excludes(),
-                &mask_rows,
-            );
-            let est_bytes = (axis.iter().map(|s| s.len() + 24).sum::<usize>()
-                + member_bits.iter().map(|s| s.len() + 24).sum::<usize>()
-                + decision_strs.iter().map(|s| s.len() + 24).sum::<usize>()
-                + fingerprint.len()) as u64;
-            let mask = serde_json::json!({
-                "fingerprint": fingerprint,
-                "days": decision_strs,
-                "axis": axis,
-                "members": member_bits,
-            });
-            let selection_json = serde_json::json!({
-                "resolved_base": selection.resolved_base(),
-                "sorted_excludes": selection.sorted_excludes(),
-                "semantics": "published-membership-minus-named-excludes",
-            });
-            self.set_participation_cache(Some(CachedParticipationMask {
-                universe_name: name.to_string(),
-                resolved_base: selection.resolved_base().to_string(),
-                sorted_excludes: selection.sorted_excludes().to_vec(),
-                window_start: decision_days[0],
-                window_end: last_decision_day,
-                cutoff: Some(cutoff),
-                mask,
-                selection: selection_json,
-                axis,
-                bytes: est_bytes,
-            }));
-        }
-        Ok(out)
+        AlfarsLab::resolve_outside_participation(self, name, dates, symbols, cutoff)
     }
 
     fn reserve_factor_candidate(

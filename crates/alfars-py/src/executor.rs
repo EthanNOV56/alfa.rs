@@ -1,49 +1,20 @@
 //! Stateless pure-compute Python entrypoints for L2 `alfars-executor` (ADR-015 Stage 3).
 
-use ndarray::Array2;
 use numpy::IntoPyArray;
+use numpy::ndarray::Array2;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 
 use alfars_executor::{
     LotRoundingPolicy, MatrixCostDecl, NavAccountConfig, NavMode, NavSlippageModel,
-    RebalanceSchedule, T1CostDecl, TradableState, run_nav_account_weights, t1_nav_flat_core,
+    RebalanceSchedule, T1CostDecl, TradableState, compute_t1_executed_turnover,
+    run_nav_account_weights, t1_nav_flat_core,
 };
 
 use super::conversions::{
     exec_err_to_py, extract_1d_bool, extract_1d_f64, extract_2d_bool, extract_2d_f64,
 };
-
-/// Compute daily two-sided executed weight turnover matching `t1_nav_flat_core`'s freeze rules.
-fn compute_t1_executed_turnover(
-    weights: &[f64],
-    exec_prices: &[f64],
-    n_dates: usize,
-    n_assets: usize,
-) -> Vec<f64> {
-    let mut effective = vec![0.0_f64; n_assets];
-    let mut turnover = vec![0.0_f64; n_dates];
-    for (t, turn_out) in turnover.iter_mut().enumerate().take(n_dates) {
-        let row_off = t * n_assets;
-        let mut to = 0.0_f64;
-        for (i, holding_slot) in effective.iter_mut().enumerate().take(n_assets) {
-            let idx = row_off + i;
-            let target = weights[idx];
-            let holding = *holding_slot;
-            let dw = target - holding;
-            let exec = exec_prices[idx];
-            let exec_ok = exec.is_finite() && exec > 0.0;
-            if dw != 0.0 && !exec_ok {
-                continue;
-            }
-            to += dw.abs();
-            *holding_slot = target;
-        }
-        *turn_out = to;
-    }
-    turnover
-}
 
 /// Evaluate stateless T+1 two-leg matrix NAV with suspension-freeze carry and sided costs.
 ///
@@ -132,7 +103,8 @@ pub fn evaluate_t1_nav<'py>(
         &w_flat, &c_flat, &x_flat, n_dates, n_assets, &cost, capital, mode, None, None,
     )
     .map_err(exec_err_to_py)?;
-    let turnover = compute_t1_executed_turnover(&w_flat, &x_flat, n_dates, n_assets);
+    let turnover = compute_t1_executed_turnover(&w_flat, &x_flat, n_dates, n_assets)
+        .map_err(exec_err_to_py)?;
 
     let py_freezes = PyList::empty(py);
     for ev in &res.freeze_events {

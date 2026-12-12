@@ -403,6 +403,47 @@ impl BlobStore {
         Ok((state.blob_count, state.total_bytes))
     }
 
+    /// Returns the number of entries currently present inside `<root>/staging/`
+    /// using descriptor-anchored no-follow traversal on Unix.
+    pub fn staging_entry_count(&self) -> Result<usize, PersistenceError> {
+        #[cfg(unix)]
+        {
+            let dir = match crate::fs::unix::UnixStableDirectory::open(&self.inner.staging_dir) {
+                Ok(dir) => dir,
+                Err(PersistenceError::NotFound) => return Ok(0),
+                Err(other) => return Err(other),
+            };
+            dir.entry_count()
+        }
+        #[cfg(windows)]
+        {
+            match std::fs::read_dir(&self.inner.staging_dir) {
+                Ok(iter) => {
+                    let mut count = 0usize;
+                    for entry in iter {
+                        entry.map_err(|error| {
+                            PersistenceError::Io(format!(
+                                "read staging directory entry failed: {error}"
+                            ))
+                        })?;
+                        count = count.saturating_add(1);
+                    }
+                    Ok(count)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                Err(error) => Err(PersistenceError::Io(format!(
+                    "read staging directory failed: {error}"
+                ))),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(PersistenceError::UnsupportedFilesystem(
+                "BlobStore is unsupported on this platform".into(),
+            ))
+        }
+    }
+
     /// Returns `true` if a valid regular blob file exists for `sha256`.
     pub fn contains(&self, sha256: &str) -> Result<bool, PersistenceError> {
         validate_digest_str(sha256)?;
@@ -1198,6 +1239,7 @@ mod tests {
         // Stage an active in-flight blob in staging/ while sweep runs.
         let mut live_reader = Cursor::new(b"in-flight-staged-blob");
         let in_flight = store.stage(None, &mut live_reader).unwrap();
+        assert_eq!(store.staging_entry_count().unwrap(), 1);
         assert_eq!(
             std::fs::read_dir(tmp.path().join("staging"))
                 .unwrap()
@@ -1229,6 +1271,7 @@ mod tests {
         let published = in_flight.publish().unwrap();
         assert!(matches!(published, BlobPublishOutcome::Published(_)));
         assert_eq!(store.stats().unwrap().0, 2);
+        assert_eq!(store.staging_entry_count().unwrap(), 0);
     }
 
     #[cfg(unix)]

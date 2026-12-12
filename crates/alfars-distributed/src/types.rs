@@ -10,8 +10,8 @@ use alfars_contracts::domain_ids::distributed::{
 use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
 use alfars_core::time::{Duration, Timestamp};
 use alfars_data::legacy::research::{MiningDataSnapshotId, MiningDateImage};
+use alfars_lab::FactorResearchProfile;
 use alfars_lab::LabError;
-use alfars_lab::legacy::factor_warehouse::FactorResearchProfile;
 use alfars_lab::legacy::task_graph::TaskId;
 use alfars_mine::MineRunRequest;
 use alfars_warehouse::WarehouseBatchId;
@@ -147,6 +147,23 @@ impl DistributedTaskLimits {
         }
         Ok(())
     }
+}
+
+/// Clean core summary DTO returned by [`DistributedResearchCoordinator::admit_mining_wave_summary`],
+/// projecting wave admission outcomes without exposing legacy `FactorBatchReport` types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiningWaveAdmissionSummary {
+    pub family_id: String,
+    pub policy_id: String,
+    pub trigger: String,
+    pub cohort_id: Option<String>,
+    pub warehouse_batch_id: String,
+    pub entry_count: usize,
+    pub lifecycle_update_count: usize,
+    pub multiple_testing_fingerprint: String,
+    pub similarity_fingerprint: Option<String>,
+    pub decision_event_ids: Vec<String>,
+    pub source_batch_digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

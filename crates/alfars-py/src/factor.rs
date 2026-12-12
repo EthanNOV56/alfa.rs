@@ -1,4 +1,4 @@
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -1222,18 +1222,7 @@ impl PyFactor {
 impl PyFactor {
     /// Deterministic lexicographical symbol column permutation (`AF-057`), or `None` if already sorted / detached.
     pub(crate) fn canonical_col_order(&self) -> Option<Vec<usize>> {
-        let syms = self.symbols.as_ref()?;
-        let n = syms.len();
-        if n <= 1 {
-            return None;
-        }
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| syms.get(a).cmp(&syms.get(b)));
-        if order.iter().enumerate().all(|(i, &p)| i == p) {
-            None
-        } else {
-            Some(order)
-        }
+        self.symbols.as_deref().and_then(canonical_symbol_perm)
     }
 
     fn aligned_matrix(

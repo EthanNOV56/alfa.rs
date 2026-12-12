@@ -1,6 +1,7 @@
+use std::io::Write;
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use sha2::Digest;
 
 use alfars_core::time::{Date, DateRange, Duration, TradingDate};
 use alfars_lab::legacy::factor_warehouse::{
@@ -9,10 +10,28 @@ use alfars_lab::legacy::factor_warehouse::{
     FactorWarehouseRecord,
 };
 use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy, records};
+use alfars_warehouse::declarative::{DeclarativeCandidateInput, DeclarativeReservation};
 
 use super::tasks::{PyRetryPolicy, PyTaskSpec};
 
 use super::conversions::*;
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut sink = alfars_core::codec::canonical_json::Sha256Sink::new();
+    let _ = sink.write_all(bytes);
+    alfars_core::ids::Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner()
+}
+
+fn default_legacy_gate_evidence() -> alfars_expr::legacy::registry::GateEvidence {
+    alfars_expr::legacy::registry::GateEvidence {
+        definition_doc: "declarative".to_string(),
+        inspection_report: "declarative".to_string(),
+        code_id: "declarative".to_string(),
+        dependency_data: vec![alfars_core::ids::DatasetHandle(0)],
+        version: "1".to_string(),
+        author: "researcher".to_string(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Phase Two: GateEvidence / FactorCandidate / FactorReserveConfig / FactorReservation
@@ -117,10 +136,82 @@ fn normalize_opt_metadata(raw: Option<String>) -> Option<String> {
 #[pyclass(name = "FactorCandidate", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorCandidate {
-    pub(crate) inner: FactorCandidateSpec,
-    pub(crate) role: alfars_lab::FactorRole,
-    pub(crate) pillar: Option<String>,
-    pub(crate) hypothesis: Option<String>,
+    pub(crate) inner: DeclarativeCandidateInput,
+    /// Temporary Stage-2a bridge retained strictly until Stage 2b retires legacy
+    /// `GateEvidence` and W2 warehouse classes.
+    pub(crate) legacy_evidence: Option<alfars_expr::legacy::registry::GateEvidence>,
+}
+
+impl PyFactorCandidate {
+    pub(crate) fn from_legacy_spec(spec: FactorCandidateSpec) -> Self {
+        let direction = match spec.direction {
+            alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
+            alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
+        };
+        let trimmed_u = spec.universe.trim();
+        let universe = if trimmed_u.is_empty() || trimmed_u == "default" {
+            None
+        } else {
+            Some(trimmed_u.to_string())
+        };
+        Self {
+            inner: DeclarativeCandidateInput {
+                name: spec.name,
+                expression: spec.expression,
+                universe,
+                direction: direction.to_string(),
+                role: alfars_lab::FactorRole::Alpha,
+                tags: spec.tags,
+                market: spec.market,
+                supersedes: spec.supersedes.map(|id| id.as_str().to_string()),
+                revision_reason: spec.revision_reason,
+                truncation_max_diff: None,
+                paper_vs_live_gap: None,
+                max_peer_corr: None,
+                pillar: None,
+                hypothesis: None,
+            },
+            legacy_evidence: Some(spec.evidence),
+        }
+    }
+
+    pub(crate) fn to_legacy_spec(&self) -> PyResult<FactorCandidateSpec> {
+        let direction = match self.inner.direction.as_str() {
+            "long" => alfars_contracts::domain_ids::expr::FactorDirection::Long,
+            "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "direction must be \"long\"|\"reverse\"",
+                ));
+            }
+        };
+        let supersedes = self
+            .inner
+            .supersedes
+            .clone()
+            .map(alfars_contracts::domain_ids::expr::FactorReleaseId::parse)
+            .transpose()
+            .map_err(|error| PyValueError::new_err(format!("invalid supersedes id: {error:?}")))?;
+        Ok(FactorCandidateSpec {
+            name: self.inner.name.clone(),
+            tags: self.inner.tags.clone(),
+            expression: self.inner.expression.clone(),
+            evidence: self
+                .legacy_evidence
+                .clone()
+                .unwrap_or_else(default_legacy_gate_evidence),
+            market: self.inner.market.clone(),
+            universe: self
+                .inner
+                .universe
+                .as_deref()
+                .unwrap_or("default")
+                .to_string(),
+            direction,
+            supersedes,
+            revision_reason: self.inner.revision_reason.clone(),
+        })
+    }
 }
 
 #[pymethods]
@@ -171,15 +262,11 @@ impl PyFactorCandidate {
         }
         let parsed_role = alfars_lab::FactorRole::parse(role)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        let direction = match direction {
-            "long" => alfars_contracts::domain_ids::expr::FactorDirection::Long,
-            "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "direction must be \"long\"|\"reverse\"",
-                ));
-            }
-        };
+        if !matches!(direction, "long" | "reverse") {
+            return Err(PyValueError::new_err(
+                "direction must be \"long\"|\"reverse\"",
+            ));
+        }
         if supersedes.is_some() != revision_reason.is_some()
             || revision_reason
                 .as_deref()
@@ -189,42 +276,41 @@ impl PyFactorCandidate {
                 "supersedes and a non-empty revision_reason must be supplied together",
             ));
         }
-        let supersedes = supersedes
+        let validated_supersedes = supersedes
             .map(alfars_contracts::domain_ids::expr::FactorReleaseId::parse)
             .transpose()
-            .map_err(|error| PyValueError::new_err(format!("invalid supersedes id: {error:?}")))?;
+            .map_err(|error| PyValueError::new_err(format!("invalid supersedes id: {error:?}")))?
+            .map(|id| id.as_str().to_string());
         let mut tags = tags.unwrap_or_default();
         if tags.iter().any(|tag| tag.trim().is_empty()) {
             return Err(PyValueError::new_err("tags must be non-empty strings"));
         }
         tags.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
         tags.dedup();
-        let eff_evidence = match evidence {
-            Some(ev) => ev.inner,
-            None => alfars_expr::legacy::registry::GateEvidence {
-                definition_doc: "declarative".to_string(),
-                inspection_report: "declarative".to_string(),
-                code_id: "declarative".to_string(),
-                dependency_data: vec![alfars_core::ids::DatasetHandle(0)],
-                version: "1".to_string(),
-                author: "researcher".to_string(),
-            },
+        let trimmed_u = universe.trim();
+        let stored_universe = if trimmed_u == "default" {
+            None
+        } else {
+            Some(trimmed_u.to_string())
         };
         Ok(Self {
-            inner: FactorCandidateSpec {
+            inner: DeclarativeCandidateInput {
                 name,
-                tags,
                 expression,
-                evidence: eff_evidence,
+                universe: stored_universe,
+                direction: direction.to_string(),
+                role: parsed_role,
+                tags,
                 market: market.to_string(),
-                universe: universe.to_string(),
-                direction,
-                supersedes,
+                supersedes: validated_supersedes,
                 revision_reason,
+                truncation_max_diff: None,
+                paper_vs_live_gap: None,
+                max_peer_corr: None,
+                pillar: normalize_opt_metadata(pillar),
+                hypothesis: normalize_opt_metadata(hypothesis),
             },
-            role: parsed_role,
-            pillar: normalize_opt_metadata(pillar),
-            hypothesis: normalize_opt_metadata(hypothesis),
+            legacy_evidence: evidence.map(|ev| ev.inner),
         })
     }
 
@@ -239,19 +325,23 @@ impl PyFactorCandidate {
     #[getter]
     fn evidence(&self) -> PyGateEvidence {
         PyGateEvidence {
-            inner: self.inner.evidence.clone(),
+            inner: self
+                .legacy_evidence
+                .clone()
+                .unwrap_or_else(default_legacy_gate_evidence),
         }
     }
     #[getter]
     fn universe(&self) -> String {
-        self.inner.universe.clone()
+        self.inner
+            .universe
+            .as_deref()
+            .unwrap_or("default")
+            .to_string()
     }
     #[getter]
-    fn direction(&self) -> &'static str {
-        match self.inner.direction {
-            alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
-            alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
-        }
+    fn direction(&self) -> &str {
+        self.inner.direction.as_str()
     }
     #[getter]
     fn tags(&self) -> Vec<String> {
@@ -263,10 +353,7 @@ impl PyFactorCandidate {
     }
     #[getter]
     fn supersedes(&self) -> Option<String> {
-        self.inner
-            .supersedes
-            .as_ref()
-            .map(|id| id.as_str().to_string())
+        self.inner.supersedes.clone()
     }
     #[getter]
     fn revision_reason(&self) -> Option<String> {
@@ -274,26 +361,26 @@ impl PyFactorCandidate {
     }
     #[getter]
     fn role(&self) -> &'static str {
-        self.role.as_str()
+        self.inner.role.as_str()
     }
     /// Optional economic research pillar / category tag (`AF-112`).
     #[getter]
     fn pillar(&self) -> Option<&str> {
-        self.pillar.as_deref()
+        self.inner.pillar.as_deref()
     }
     /// Optional economic hypothesis description (`AF-112`).
     #[getter]
     fn hypothesis(&self) -> Option<&str> {
-        self.hypothesis.as_deref()
+        self.inner.hypothesis.as_deref()
     }
 
     fn __repr__(&self) -> String {
         format!(
             "FactorCandidate(name={:?}, universe={:?}, direction={:?}, role={:?}, market={:?})",
             self.inner.name,
-            self.inner.universe,
+            self.universe(),
             self.direction(),
-            self.role.as_str(),
+            self.inner.role.as_str(),
             self.inner.market,
         )
     }
@@ -319,9 +406,10 @@ impl PyFactorReserveConfig {
     }
 
     pub(super) fn to_spec(&self) -> PyResult<PyTaskSpec> {
-        let candidate = serde_json::to_string(&self.candidate.inner)
+        let legacy_spec = self.candidate.to_legacy_spec()?;
+        let candidate = serde_json::to_string(&legacy_spec)
             .map_err(|error| PyValueError::new_err(format!("candidate encode failed: {error}")))?;
-        let digest = format!("{:x}", sha2::Sha256::digest(candidate.as_bytes()));
+        let digest = sha256_hex_bytes(candidate.as_bytes());
         PyTaskSpec::new(
             format!("factor-reserve-{}", &digest[..16]),
             "FactorReserve".to_string(),
@@ -341,7 +429,8 @@ impl PyFactorReserveConfig {
     fn __repr__(&self) -> String {
         format!(
             "FactorReserveConfig(candidate={:?}, universe={:?})",
-            self.candidate.inner.name, self.candidate.inner.universe,
+            self.candidate.inner.name,
+            self.candidate.universe(),
         )
     }
 }
@@ -350,26 +439,42 @@ impl PyFactorReserveConfig {
 #[pyclass(name = "FactorReservation", from_py_object)]
 #[derive(Clone)]
 pub struct PyFactorReservation {
-    pub(crate) inner: alfars_expr::legacy::registry::FactorReservation,
+    pub(crate) inner: DeclarativeReservation,
+}
+
+impl PyFactorReservation {
+    pub(crate) fn from_legacy(res: alfars_expr::legacy::registry::FactorReservation) -> Self {
+        Self {
+            inner: DeclarativeReservation {
+                candidate_id: res.candidate_id.as_str().to_string(),
+                definition_id: res.definition_id.as_str().to_string(),
+                release_id: res.release_id.as_str().to_string(),
+                factor_id: res.local_factor_id.as_u64(),
+                existing_definition_alias: res.existing_definition_alias,
+                role: alfars_lab::FactorRole::Alpha,
+                canonical_ast_hash: String::new(),
+            },
+        }
+    }
 }
 
 #[pymethods]
 impl PyFactorReservation {
     #[getter]
     fn candidate_id(&self) -> String {
-        self.inner.candidate_id.as_str().to_string()
+        self.inner.candidate_id.clone()
     }
     #[getter]
     fn definition_id(&self) -> String {
-        self.inner.definition_id.as_str().to_string()
+        self.inner.definition_id.clone()
     }
     #[getter]
     fn release_id(&self) -> String {
-        self.inner.release_id.as_str().to_string()
+        self.inner.release_id.clone()
     }
     #[getter]
     fn factor_id(&self) -> u64 {
-        self.inner.local_factor_id.as_u64()
+        self.inner.factor_id
     }
     #[getter]
     fn existing_definition_alias(&self) -> bool {
@@ -379,9 +484,7 @@ impl PyFactorReservation {
     fn __repr__(&self) -> String {
         format!(
             "FactorReservation(factor_id={}, release_id={:?}, existing_definition_alias={})",
-            self.inner.local_factor_id.as_u64(),
-            self.inner.release_id.as_str(),
-            self.inner.existing_definition_alias,
+            self.inner.factor_id, self.inner.release_id, self.inner.existing_definition_alias,
         )
     }
 }
@@ -421,7 +524,7 @@ pub(super) fn format_factor_research_range(value: DateRange) -> (String, String)
 pub(super) fn factor_batch_task_spec(request: &FactorBatchTaskRequest) -> PyResult<PyTaskSpec> {
     let input = serde_json::to_string(request)
         .map_err(|error| PyValueError::new_err(format!("batch config encode failed: {error}")))?;
-    let digest = format!("{:x}", sha2::Sha256::digest(input.as_bytes()));
+    let digest = sha256_hex_bytes(input.as_bytes());
     PyTaskSpec::new(
         format!("factor-batch-{}", &digest[..16]),
         "FactorBatchRun".to_string(),
@@ -513,7 +616,10 @@ impl PyFactorBatchTestConfig {
             .collect::<PyResult<Vec<_>>>()?;
         let inner = FactorBatchTestRequest {
             share_exchange: None,
-            candidates: candidates.into_iter().map(|value| value.inner).collect(),
+            candidates: candidates
+                .into_iter()
+                .map(|value| value.to_legacy_spec())
+                .collect::<PyResult<Vec<_>>>()?,
             family,
             fdr_method,
             fdr_alpha,
@@ -548,12 +654,7 @@ impl PyFactorBatchTestConfig {
             .candidates
             .iter()
             .cloned()
-            .map(|inner| PyFactorCandidate {
-                inner,
-                role: alfars_lab::FactorRole::Alpha,
-                pillar: None,
-                hypothesis: None,
-            })
+            .map(PyFactorCandidate::from_legacy_spec)
             .collect()
     }
     #[getter]

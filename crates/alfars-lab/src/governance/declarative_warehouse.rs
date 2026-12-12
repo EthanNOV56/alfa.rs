@@ -6,7 +6,9 @@
 //! live in core `alfars_warehouse::declarative` (ADR-018 Stage 2).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use chrono::{NaiveDate, Utc};
 
 use crate::Sha256Hasher;
@@ -141,14 +143,46 @@ pub fn export_declarative_catalog(
         }
     }
     if format == "html" {
-        Ok(render_catalog_html(&render_cfg, &page, include_graveyard))
+        Ok(render_catalog_html(
+            &render_cfg,
+            &page,
+            include_graveyard,
+            None,
+        ))
     } else {
         Ok(render_catalog_markdown(
             &render_cfg,
             &page,
             include_graveyard,
+            None,
         ))
     }
+}
+
+/// Export a strictly Train-only catalog report and optionally write it atomically
+/// to `path` via L1 `write_bytes_atomic` (`0o600`, `create_parents`, `sync_parent`).
+pub fn export_declarative_catalog_to_path(
+    wh: &DeclarativeFactorWarehouse,
+    format: &str,
+    role: Option<FactorRole>,
+    include_graveyard: bool,
+    path: Option<&Path>,
+) -> Result<String, LabError> {
+    let rendered = export_declarative_catalog(wh, format, role, include_graveyard)?;
+    if let Some(dest) = path {
+        let opts = AtomicWriteOptions {
+            create_parents: true,
+            unix_mode: Some(0o600),
+            sync_parent: true,
+        };
+        write_bytes_atomic(dest, rendered.as_bytes(), &opts).map_err(|e| {
+            LabError::Internal(format!(
+                "failed to write catalog to {}: {e}",
+                dest.display()
+            ))
+        })?;
+    }
+    Ok(rendered)
 }
 
 /// Optional per-call overrides for `lab.factor.test_batch(...)` on declarative warehouse.

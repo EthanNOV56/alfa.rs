@@ -883,11 +883,16 @@ impl PyMlNS {
         key_path: Option<PathBuf>,
     ) -> PyResult<PyFactor> {
         let _bundle_guard = if bundle_dir.is_none() {
-            Some(tempfile::tempdir().map_err(|e| {
-                PyRuntimeError::new_err(format!(
-                    "ml.run_remote: failed to create temporary bundle_dir: {e}"
-                ))
-            })?)
+            Some(
+                alfars_persistence::fs::scratch::ScratchDirectory::new_in_system_temp(
+                    "alfars-ml-bundle-",
+                )
+                .map_err(|e| {
+                    PyRuntimeError::new_err(format!(
+                        "ml.run_remote: failed to create temporary bundle_dir: {e}"
+                    ))
+                })?,
+            )
         } else {
             None
         };
@@ -903,11 +908,16 @@ impl PyMlNS {
         };
 
         let _key_guard = if key_path.is_none() {
-            Some(tempfile::tempdir().map_err(|e| {
-                PyRuntimeError::new_err(format!(
-                    "ml.run_remote: failed to create temporary key_path dir: {e}"
-                ))
-            })?)
+            Some(
+                alfars_persistence::fs::scratch::ScratchDirectory::new_in_system_temp(
+                    "alfars-ml-key-",
+                )
+                .map_err(|e| {
+                    PyRuntimeError::new_err(format!(
+                        "ml.run_remote: failed to create temporary key_path dir: {e}"
+                    ))
+                })?,
+            )
         } else {
             None
         };

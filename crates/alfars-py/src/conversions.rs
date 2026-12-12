@@ -336,7 +336,9 @@ pub(super) fn exec_err_to_py(error: alfars_executor::ExecError) -> PyErr {
 
 pub(super) fn report_to_py<'py>(py: Python<'py>, report: Report) -> PyResult<Bound<'py, PyAny>> {
     match report {
-        Report::Reservation(inner) => Ok(Bound::new(py, PyFactorReservation { inner })?.into_any()),
+        Report::Reservation(inner) => {
+            Ok(Bound::new(py, PyFactorReservation::from_legacy(inner))?.into_any())
+        }
         Report::Diag(r) => Ok(Bound::new(py, PyFactorTestReport { inner: r })?.into_any()),
         Report::Strat(s) => Ok(Bound::new(py, PyStrat { inner: s })?.into_any()),
         Report::Opt(inner) => Ok(Bound::new(py, PyOptRun { inner })?.into_any()),
@@ -1668,9 +1670,9 @@ pub(super) fn extract_initial_weights(
     // panel['codes']) expose symbols in canonical lexicographical order. Remap
     // positional weight vectors from canonical sorted order into `symbols`'s internal
     // order so `initial_weights=opt.values[-2]` matches `initial_weights=opt.weights_at(...)`.
-    if raw.len() == symbols.len() && symbols.windows(2).any(|w| matches!(w, [a, b] if a > b)) {
-        let mut order: Vec<usize> = (0..symbols.len()).collect();
-        order.sort_by(|&a, &b| symbols.get(a).cmp(&symbols.get(b)));
+    if raw.len() == symbols.len()
+        && let Some(order) = canonical_symbol_perm(symbols)
+    {
         let mut remapped = vec![0.0_f64; symbols.len()];
         for (&internal_idx, &w) in order.iter().zip(raw.iter()) {
             if let Some(slot) = remapped.get_mut(internal_idx) {
@@ -1680,6 +1682,44 @@ pub(super) fn extract_initial_weights(
         return Ok(remapped);
     }
     Ok(raw)
+}
+
+/// Returns the lexicographical column permutation `perm[new_col] = old_col`
+/// for `symbols`, or `None` when `symbols` is already sorted (including `len <= 1`).
+pub(crate) fn canonical_symbol_perm(symbols: &[String]) -> Option<Vec<usize>> {
+    let n = symbols.len();
+    if n <= 1 || !symbols.windows(2).any(|w| matches!(w, [a, b] if a > b)) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| symbols.get(a).cmp(&symbols.get(b)));
+    Some(order)
+}
+
+/// Permutes columns of a row-major `n_rows × n_cols` matrix according to
+/// `perm[new_col] = old_col`, returning `values` unchanged when `perm` is `None`.
+pub(crate) fn permute_matrix_cols(
+    values: Vec<f64>,
+    n_rows: usize,
+    n_cols: usize,
+    perm: Option<&[usize]>,
+) -> Vec<f64> {
+    let Some(order) = perm else {
+        return values;
+    };
+    if n_rows == 0 || n_cols == 0 {
+        return values;
+    }
+    let mut out = vec![f64::NAN; n_rows * n_cols];
+    for r in 0..n_rows {
+        let off = r * n_cols;
+        for (new_c, &old_c) in order.iter().enumerate() {
+            if let (Some(dst), Some(&val)) = (out.get_mut(off + new_c), values.get(off + old_c)) {
+                *dst = val;
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn parse_py_date_like(obj: &Bound<'_, PyAny>, arg: &str) -> PyResult<Date> {

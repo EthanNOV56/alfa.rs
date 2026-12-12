@@ -28,7 +28,7 @@ use alfars_lab::governance::declarative_warehouse::{
     corr_matrix_report, render_catalog_html, render_catalog_markdown,
 };
 use alfars_lab::governance::factor_board::{FactorBoardConfig, FactorBoardServer};
-use alfars_lab::legacy::factor_warehouse::{FactorCandidateSpec, FactorWarehouseRecord};
+use alfars_lab::legacy::factor_warehouse::FactorWarehouseRecord;
 use alfars_warehouse::declarative::{
     DeclarativeAliasRecord, DeclarativeCandidateInput, DeclarativeDisposition,
     DeclarativeFactorBatchReport, DeclarativeFactorHistory, DeclarativeFactorPage,
@@ -98,35 +98,30 @@ fn normalize_opt_text(raw: Option<String>) -> Option<String> {
 }
 
 pub(crate) fn alias_record_to_py_candidate(a: DeclarativeAliasRecord) -> PyFactorCandidate {
-    let direction = match a.direction.as_str() {
-        "reverse" => alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
-        _ => alfars_contracts::domain_ids::expr::FactorDirection::Long,
+    let trimmed_u = a.universe.trim();
+    let universe = if trimmed_u.is_empty() || trimmed_u == "default" {
+        None
+    } else {
+        Some(trimmed_u.to_string())
     };
-    let supersedes = a
-        .supersedes
-        .and_then(|s| alfars_contracts::domain_ids::expr::FactorReleaseId::parse(s).ok());
     PyFactorCandidate {
-        inner: FactorCandidateSpec {
+        inner: DeclarativeCandidateInput {
             name: a.name,
-            tags: a.tags,
             expression: a.expression,
-            evidence: alfars_expr::legacy::registry::GateEvidence {
-                definition_doc: "declarative".to_string(),
-                inspection_report: "declarative".to_string(),
-                code_id: "declarative".to_string(),
-                dependency_data: vec![alfars_core::ids::DatasetHandle(0)],
-                version: "1".to_string(),
-                author: "researcher".to_string(),
-            },
+            universe,
+            direction: a.direction,
+            role: a.role,
+            tags: a.tags,
             market: a.market,
-            universe: a.universe,
-            direction,
-            supersedes,
+            supersedes: a.supersedes,
             revision_reason: a.revision_reason,
+            truncation_max_diff: None,
+            paper_vs_live_gap: None,
+            max_peer_corr: None,
+            pillar: a.pillar,
+            hypothesis: a.hypothesis,
         },
-        role: a.role,
-        pillar: a.pillar,
-        hypothesis: a.hypothesis,
+        legacy_evidence: None,
     }
 }
 
@@ -356,36 +351,14 @@ pub(crate) fn extract_declarative_candidate(
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<DeclarativeCandidateInput> {
     if let Ok(cand) = obj.extract::<PyRef<'_, PyFactorCandidate>>() {
-        let direction = match cand.inner.direction {
-            alfars_contracts::domain_ids::expr::FactorDirection::Long => "long",
-            alfars_contracts::domain_ids::expr::FactorDirection::Reverse => "reverse",
-        };
-        let trimmed_u = cand.inner.universe.trim();
-        let universe = if trimmed_u.is_empty() || trimmed_u == "default" {
-            None
-        } else {
-            Some(trimmed_u.to_string())
-        };
-        return Ok(DeclarativeCandidateInput {
-            name: cand.inner.name.clone(),
-            expression: cand.inner.expression.clone(),
-            universe,
-            direction: direction.to_string(),
-            role: cand.role,
-            tags: cand.inner.tags.clone(),
-            market: cand.inner.market.clone(),
-            supersedes: cand
-                .inner
-                .supersedes
-                .as_ref()
-                .map(|id| id.as_str().to_string()),
-            revision_reason: cand.inner.revision_reason.clone(),
-            truncation_max_diff: None,
-            paper_vs_live_gap: None,
-            max_peer_corr: None,
-            pillar: cand.pillar.clone(),
-            hypothesis: cand.hypothesis.clone(),
-        });
+        let mut out = cand.inner.clone();
+        out.universe = out
+            .universe
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty() && *u != "default")
+            .map(ToOwned::to_owned);
+        return Ok(out);
     }
     if let Ok(d) = obj.cast::<PyDict>() {
         let name: String = d
@@ -1218,13 +1191,13 @@ impl PyDeclarativeFactorPage {
     /// Render a read-only Train-only Markdown catalog from this page.
     #[pyo3(signature = (*, include_graveyard=true))]
     fn to_markdown(&self, include_graveyard: bool) -> String {
-        render_catalog_markdown(&self.config, &self.inner, include_graveyard)
+        render_catalog_markdown(&self.config, &self.inner, include_graveyard, None)
     }
 
     /// Render a read-only Train-only static HTML catalog from this page.
     #[pyo3(signature = (*, include_graveyard=true))]
     fn to_html(&self, include_graveyard: bool) -> String {
-        render_catalog_html(&self.config, &self.inner, include_graveyard)
+        render_catalog_html(&self.config, &self.inner, include_graveyard, None)
     }
 
     fn __len__(&self) -> usize {
@@ -1483,7 +1456,7 @@ impl PyDeclarativeFactorBatchReport {
             m_cum: self.inner.m_cum,
             asset_class: self.config.asset_class.clone(),
         };
-        render_catalog_markdown(&self.config, &page, include_graveyard)
+        render_catalog_markdown(&self.config, &page, include_graveyard, None)
     }
 
     /// Render a read-only Train-only static HTML summary of this batch.
@@ -1500,7 +1473,7 @@ impl PyDeclarativeFactorBatchReport {
             m_cum: self.inner.m_cum,
             asset_class: self.config.asset_class.clone(),
         };
-        render_catalog_html(&self.config, &page, include_graveyard)
+        render_catalog_html(&self.config, &page, include_graveyard, None)
     }
 
     fn __repr__(&self) -> String {
@@ -1573,45 +1546,6 @@ pub(crate) fn parse_opt_role(raw: Option<&str>) -> PyResult<Option<FactorRole>> 
         Some(r) => FactorRole::parse(r)
             .map(Some)
             .map_err(|e| PyValueError::new_err(e.to_string())),
-    }
-}
-
-fn html_escape_basic(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn replace_tag_contents(doc: &str, open_tag: &str, close_tag: &str, replacement: &str) -> String {
-    if let Some((before, after_open)) = doc.split_once(open_tag)
-        && let Some((_inner, after_close)) = after_open.split_once(close_tag)
-    {
-        return format!("{before}{open_tag}{replacement}{close_tag}{after_close}");
-    }
-    doc.to_string()
-}
-
-fn apply_custom_catalog_title(rendered: String, format: &str, title: Option<&str>) -> String {
-    let Some(custom) = title.map(str::trim).filter(|s| !s.is_empty()) else {
-        return rendered;
-    };
-    if format == "html" {
-        let escaped = html_escape_basic(custom);
-        let with_title = replace_tag_contents(&rendered, "<title>", "</title>", &escaped);
-        replace_tag_contents(&with_title, "<h1>", "</h1>", &escaped)
-    } else if let Some((_first_line, rest)) = rendered.split_once('\n') {
-        format!("# {custom}\n{rest}")
-    } else {
-        format!("# {custom}")
     }
 }
 
@@ -2102,16 +2036,21 @@ impl PyFactorWarehouse {
             }
         }
         let include_graveyard = matches!(status.trim(), "any" | "rejected");
-        let rendered = if format == "html" {
-            render_catalog_html(&render_cfg, &page, include_graveyard)
+        if format == "html" {
+            Ok(render_catalog_html(
+                &render_cfg,
+                &page,
+                include_graveyard,
+                title.as_deref(),
+            ))
         } else {
-            render_catalog_markdown(&render_cfg, &page, include_graveyard)
-        };
-        Ok(apply_custom_catalog_title(
-            rendered,
-            format,
-            title.as_deref(),
-        ))
+            Ok(render_catalog_markdown(
+                &render_cfg,
+                &page,
+                include_graveyard,
+                title.as_deref(),
+            ))
+        }
     }
 
     /// Check the underlying persisted state file and reload from disk if modified.

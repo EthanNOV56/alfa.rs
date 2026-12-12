@@ -59,10 +59,12 @@ pub use governance::declarative_warehouse::{
     YearlyIcStats, run_declarative_revise_policy, run_declarative_test_batch,
 };
 pub use governance::factor_board::{FactorBoardConfig, FactorBoardServer};
+pub use governance::research_profile::{ChronologicalFold, FactorDateRange, FactorResearchProfile};
 pub use governance::trial_ledger::{
-    FactorLedgerEntryWithFdr, FactorLedgerSummary, FactorTrialRecord, StrategyLedgerEntryWithDsr,
-    StrategyLedgerSummary, StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger,
-    TrialLedgerConfig, TrialLedgerMode, TrialScopeKey, TrialSplitRole,
+    FactorBatchTrialOutcome, FactorLedgerEntryWithFdr, FactorLedgerSummary, FactorTrialRecord,
+    StrategyBatchTrialInput, StrategyLedgerEntryWithDsr, StrategyLedgerSummary,
+    StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger, TrialLedgerConfig,
+    TrialLedgerMode, TrialScopeKey, TrialSplitRole, canonical_expr_hash,
 };
 pub use modeling::ml_bundle::{
     BundleTransform, DesensitizedExportRequest, DesensitizedExportResult, DesensitizedImportResult,
@@ -70,6 +72,7 @@ pub use modeling::ml_bundle::{
     import_desensitized_predictions_npy, import_desensitized_predictions_npy_bytes,
     verify_desensitized_bundle_dir,
 };
+pub use modeling::research_opt::OptTradeRow;
 pub use modeling::{
     LabelMissingKind, LabelPanelEvidence, LabelPanelWire, OnlineExpertResearchOptions,
     OnlineExpertResearchResult, ResearchLgbmOptions, ResearchLinearOptions, StratLgbmResearch,
@@ -84,8 +87,8 @@ pub use session::runtime::{
 };
 pub use session::{
     AlfarsLab, CachedPostprocessContext, DirectLabBuildResult, DynamicUniverseDef,
-    InMemoryLabState, IndustrySpec, SessionCachedMarket, SessionCachedPostprocess,
-    SessionSourceDigestCache,
+    InMemoryLabState, IndustrySpec, PitUniverseSummary, SessionCachedMarket,
+    SessionCachedPostprocess, SessionSourceDigestCache,
 };
 
 /// Crate-internal streaming SHA-256 wrapper delegating strictly to L0a `Sha256Sink`

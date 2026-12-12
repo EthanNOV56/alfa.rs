@@ -15,9 +15,9 @@ use alfars_core::ids::StorageHandle;
 #[cfg(target_os = "linux")]
 use alfars_core::time::{Clock, SystemClock, Timestamp};
 #[cfg(target_os = "linux")]
-use alfars_lab::legacy::factor_warehouse::{
-    FactorResearchProfile, LegacyLabWarehouseExt, load_factor_warehouse_config,
-};
+use alfars_lab::FactorResearchProfile;
+#[cfg(target_os = "linux")]
+use alfars_lab::legacy::factor_warehouse::{LegacyLabWarehouseExt, load_factor_warehouse_config};
 #[cfg(target_os = "linux")]
 use alfars_lab::legacy::task_graph::LegacyLabDataExt;
 use alfars_lab::{AlfarsLab, LabError};

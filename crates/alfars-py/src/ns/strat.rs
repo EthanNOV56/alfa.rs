@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use ndarray::{Array1, Array2};
+use numpy::ndarray::{Array1, Array2};
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -14,9 +14,9 @@ use alfars_lab::legacy::strat_legacy::LegacyLabStratExt;
 use alfars_lab::{FactorValueRecord, LabError};
 
 use crate::conversions::{
-    OptArg, extract_mask_arg, extract_strat_factor_records, lab_err, naive_date_to_temporal,
-    parse_monotone_constraints_arg, parse_string_params_dict, parse_window_pair, serde_to_py_dict,
-    unwrap_eval_many_envelope,
+    OptArg, canonical_symbol_perm, extract_mask_arg, extract_strat_factor_records, lab_err,
+    naive_date_to_temporal, parse_monotone_constraints_arg, parse_string_params_dict,
+    parse_window_pair, permute_matrix_cols, serde_to_py_dict, unwrap_eval_many_envelope,
 };
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
@@ -175,42 +175,6 @@ fn resolve_features<'py>(
     Ok((items, names))
 }
 
-fn canonical_symbol_perm(symbols: &Option<Vec<String>>) -> Option<Vec<usize>> {
-    let syms = symbols.as_ref()?;
-    let n = syms.len();
-    if n <= 1 {
-        return None;
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| syms.get(a).cmp(&syms.get(b)));
-    if order.iter().enumerate().all(|(i, &p)| i == p) {
-        None
-    } else {
-        Some(order)
-    }
-}
-
-fn permute_matrix_cols(
-    values: Vec<f64>,
-    n_rows: usize,
-    n_cols: usize,
-    perm: Option<&[usize]>,
-) -> Vec<f64> {
-    let Some(order) = perm else {
-        return values;
-    };
-    let mut out = vec![f64::NAN; n_rows * n_cols];
-    for r in 0..n_rows {
-        let off = r * n_cols;
-        for (new_c, &old_c) in order.iter().enumerate() {
-            if let (Some(dst), Some(&val)) = (out.get_mut(off + new_c), values.get(off + old_c)) {
-                *dst = val;
-            }
-        }
-    }
-    out
-}
-
 /// Strictly causal PIT Online Expert Stacking result returned by `lab.strat.research_online` (`AF-132`).
 #[pyclass(name = "OnlineExpertResult", frozen)]
 pub struct PyOnlineExpertResult {
@@ -242,7 +206,7 @@ impl PyOnlineExpertResult {
     #[getter]
     fn codes(&self) -> Vec<String> {
         match &self.symbols {
-            Some(syms) => match canonical_symbol_perm(&self.symbols) {
+            Some(syms) => match self.symbols.as_deref().and_then(canonical_symbol_perm) {
                 None => syms.clone(),
                 Some(order) => order
                     .into_iter()
@@ -272,7 +236,7 @@ impl PyOnlineExpertResult {
     fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let n_rows = self.inner.dates().len();
         let n_cols = self.inner.instruments().len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         let vals = permute_matrix_cols(
             self.inner.values().to_vec(),
             n_rows,

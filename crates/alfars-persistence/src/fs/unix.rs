@@ -869,6 +869,20 @@ impl UnixStableDirectory {
         Ok(entries)
     }
 
+    /// Counts directory entries directly on the held descriptor without UTF-8 decoding.
+    pub(crate) fn entry_count(&self) -> Result<usize, PersistenceError> {
+        let mut count = 0usize;
+        for_each_dir_entry_fd(
+            &self.fd,
+            |error| PersistenceError::Io(format!("directory entry read failed: {error}")),
+            |_raw| {
+                count = count.saturating_add(1);
+                Ok(())
+            },
+        )?;
+        Ok(count)
+    }
+
     /// Flushes directory metadata to durable storage (`fsync`).
     pub(crate) fn sync_all(&self) -> Result<(), PersistenceError> {
         fsync_fd(&self.fd)

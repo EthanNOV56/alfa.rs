@@ -1,4 +1,4 @@
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1303,106 +1303,59 @@ impl PyOptResult {
             .dates
             .get(row_idx)
             .ok_or_else(|| PyRuntimeError::new_err("OptResult row_idx out of bounds"))?;
-        let date_str = fmt_trading_day(&target_date);
-        let n_assets = self.inner.symbols.len();
-        let off = row_idx * n_assets;
 
-        let mut prev_map: std::collections::BTreeMap<String, f64> =
-            std::collections::BTreeMap::new();
-        if let Ok(prev_opt) = prev_weights.extract::<PyRef<'_, PyOptResult>>() {
-            if prev_opt.inner.dates.is_empty() {
-                return Err(PyValueError::new_err("prev_weights OptResult has no dates"));
-            }
-            let prev_row = match prev_opt.inner.dates.iter().position(|&d| d == target_date) {
-                Some(idx) if idx > 0 => idx - 1,
-                _ => prev_opt.inner.dates.len() - 1,
+        let prev_map: std::collections::BTreeMap<String, f64> =
+            if let Ok(prev_opt) = prev_weights.extract::<PyRef<'_, PyOptResult>>() {
+                prev_opt
+                    .inner
+                    .prev_weights_map_at(target_date)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+            } else if let Ok(dict) = prev_weights.cast::<PyDict>() {
+                let mut map = std::collections::BTreeMap::new();
+                for (k, v) in dict.iter() {
+                    let ks: String = k.extract()?;
+                    let val: f64 = v.extract()?;
+                    if !val.is_finite() {
+                        return Err(PyValueError::new_err(format!(
+                            "prev_weights[{ks:?}] must be finite (got {val})"
+                        )));
+                    }
+                    map.insert(ks, val);
+                }
+                map
+            } else if prev_weights.hasattr("items")? {
+                let mut map = std::collections::BTreeMap::new();
+                let items = prev_weights.call_method0("items")?;
+                for pair_res in items.try_iter()? {
+                    let pair = pair_res?;
+                    let (ks, val): (String, f64) = pair.extract()?;
+                    if !val.is_finite() {
+                        return Err(PyValueError::new_err(format!(
+                            "prev_weights[{ks:?}] must be finite (got {val})"
+                        )));
+                    }
+                    map.insert(ks, val);
+                }
+                map
+            } else {
+                return Err(PyTypeError::new_err(
+                    "prev_weights must be a Mapping[str, float], pandas.Series, or OptResult",
+                ));
             };
-            let p_n = prev_opt.inner.symbols.len();
-            let p_off = prev_row * p_n;
-            for (a, sym) in prev_opt.inner.symbols.iter().enumerate() {
-                let w = prev_opt.inner.values.get(p_off + a).copied().unwrap_or(0.0);
-                if w.abs() > 1e-12 {
-                    prev_map.insert(sym.clone(), w);
-                }
-            }
-        } else if let Ok(dict) = prev_weights.cast::<PyDict>() {
-            for (k, v) in dict.iter() {
-                let ks: String = k.extract()?;
-                let val: f64 = v.extract()?;
-                if !val.is_finite() {
-                    return Err(PyValueError::new_err(format!(
-                        "prev_weights[{ks:?}] must be finite (got {val})"
-                    )));
-                }
-                prev_map.insert(ks, val);
-            }
-        } else if prev_weights.hasattr("items")? {
-            let items = prev_weights.call_method0("items")?;
-            for pair_res in items.try_iter()? {
-                let pair = pair_res?;
-                let (ks, val): (String, f64) = pair.extract()?;
-                if !val.is_finite() {
-                    return Err(PyValueError::new_err(format!(
-                        "prev_weights[{ks:?}] must be finite (got {val})"
-                    )));
-                }
-                prev_map.insert(ks, val);
-            }
-        } else {
-            return Err(PyTypeError::new_err(
-                "prev_weights must be a Mapping[str, float], pandas.Series, or OptResult",
-            ));
-        }
 
-        let mut target_map: std::collections::BTreeMap<String, f64> =
-            std::collections::BTreeMap::new();
-        for (a, sym) in self.inner.symbols.iter().enumerate() {
-            let w = self.inner.values.get(off + a).copied().unwrap_or(0.0);
-            target_map.insert(sym.clone(), w);
-        }
-        let mut all_syms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        all_syms.extend(prev_map.keys().cloned());
-        all_syms.extend(target_map.keys().cloned());
-
-        struct TradeRow {
-            sym: String,
-            prev_w: f64,
-            target_w: f64,
-            delta_w: f64,
-            side: &'static str,
-            to_1way: f64,
-        }
-        let mut rows: Vec<TradeRow> = Vec::new();
-        for sym in all_syms {
-            let pw = prev_map.get(&sym).copied().unwrap_or(0.0);
-            let tw = target_map.get(&sym).copied().unwrap_or(0.0);
-            let dw = tw - pw;
-            if dw.abs() < min_delta {
-                continue;
-            }
-            rows.push(TradeRow {
-                sym,
-                prev_w: pw,
-                target_w: tw,
-                delta_w: dw,
-                side: if dw > 0.0 { "BUY" } else { "SELL" },
-                to_1way: 0.5 * dw.abs(),
-            });
-        }
-        rows.sort_by(|a, b| {
-            b.delta_w
-                .abs()
-                .total_cmp(&a.delta_w.abs())
-                .then_with(|| a.sym.cmp(&b.sym))
-        });
+        let (resolved_date, rows): (TradingDate, Vec<alfars_lab::OptTradeRow>) = self
+            .inner
+            .trades_from_map(row_idx, &prev_map, min_delta)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let date_str = fmt_trading_day(&resolved_date);
 
         let col_dates: Vec<&str> = vec![date_str.as_str(); rows.len()];
-        let col_syms: Vec<&str> = rows.iter().map(|r| r.sym.as_str()).collect();
-        let col_prev: Vec<f64> = rows.iter().map(|r| r.prev_w).collect();
-        let col_target: Vec<f64> = rows.iter().map(|r| r.target_w).collect();
-        let col_delta: Vec<f64> = rows.iter().map(|r| r.delta_w).collect();
+        let col_syms: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
+        let col_prev: Vec<f64> = rows.iter().map(|r| r.prev_weight).collect();
+        let col_target: Vec<f64> = rows.iter().map(|r| r.target_weight).collect();
+        let col_delta: Vec<f64> = rows.iter().map(|r| r.delta_weight).collect();
         let col_side: Vec<&str> = rows.iter().map(|r| r.side).collect();
-        let col_to: Vec<f64> = rows.iter().map(|r| r.to_1way).collect();
+        let col_to: Vec<f64> = rows.iter().map(|r| r.turnover_1way).collect();
 
         let dict = PyDict::new(py);
         dict.set_item("date", col_dates)?;
@@ -1436,30 +1389,7 @@ impl PyOptResult {
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let t = self.inner.dates.len();
         let n = self.inner.instruments.len();
-        let mut out = vec![0.0_f64; t * n];
-        if t == 0 || n == 0 {
-            return Ok(Array2::from_shape_vec((t, n), out)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                .into_pyarray(py));
-        }
-        let row0_is_zero = self
-            .inner
-            .values
-            .get(..n)
-            .is_none_or(|row0| row0.iter().all(|v| !v.is_finite() || v.abs() <= 1e-12));
-        let do_shift = shift.unwrap_or(!row0_is_zero);
-        if do_shift {
-            for r in 1..t {
-                if let (Some(dst), Some(src)) = (
-                    out.get_mut(r * n..(r + 1) * n),
-                    self.inner.values.get((r - 1) * n..r * n),
-                ) {
-                    dst.copy_from_slice(src);
-                }
-            }
-        } else if let (Some(dst), Some(src)) = (out.get_mut(n..), self.inner.values.get(n..)) {
-            dst.copy_from_slice(src);
-        }
+        let out = self.inner.to_execution_weights(shift);
         Ok(Array2::from_shape_vec((t, n), out)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
             .into_pyarray(py))

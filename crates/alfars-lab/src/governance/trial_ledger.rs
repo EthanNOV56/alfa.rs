@@ -100,6 +100,54 @@ pub enum TrialSplitRole {
     Test,
 }
 
+/// Compute canonical expression hash for a factor signal, normalizing through
+/// L2 `alfars_expr::parse_checked_program` when an expression is available and
+/// falling back to L0a SHA-256 hex digest otherwise.
+pub fn canonical_expr_hash(
+    expression: Option<&str>,
+    deterministic_fingerprint: Option<&str>,
+    fallback_key: &str,
+) -> String {
+    if let Some(expr) = expression.map(str::trim).filter(|s| !s.is_empty()) {
+        let operators = alfars_expr::OperatorRegistry::platform();
+        if let Ok(checked) = alfars_expr::parse_checked_program(expr, &operators) {
+            return checked.normalized().key().0.clone();
+        }
+        return crate::Sha256Hasher::digest_hex(expr.as_bytes());
+    }
+    if let Some(fp) = deterministic_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return crate::Sha256Hasher::digest_hex(fp.as_bytes());
+    }
+    crate::Sha256Hasher::digest_hex(fallback_key.as_bytes())
+}
+
+/// Per-factor summary outcome recorded into the Train factor trial ledger during
+/// batch quantile screening (`backtest_quantiles_many`).
+#[derive(Debug, Clone)]
+pub struct FactorBatchTrialOutcome {
+    pub factor_name: String,
+    pub expr_hash: String,
+    pub mean_ic: f64,
+    pub hac_t: f64,
+    pub p_value: f64,
+}
+
+/// Per-strategy evaluation input recorded into the Val strategy trial ledger
+/// during batch strategy comparison (`backtest_many`).
+#[derive(Debug, Clone)]
+pub struct StrategyBatchTrialInput {
+    pub strategy_name: String,
+    pub pipeline_fingerprint: String,
+    pub exec_fingerprint: String,
+    pub eval_window: (String, String),
+    pub sharpe_ann: f64,
+    pub daily_dates: Vec<String>,
+    pub daily_returns: Vec<f64>,
+}
+
 /// Scope key identifying an asset-class ledger slice for querying.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TrialScopeKey {

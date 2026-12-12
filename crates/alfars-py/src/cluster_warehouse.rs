@@ -4,12 +4,12 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDateTime, PyTuple};
 
-use alfars_lab::AlfarsLab;
 use alfars_lab::legacy::factor_warehouse::{
-    FactorBatchTaskRequest, FactorPolicyRevisionRequest, FactorResearchProfile,
-    LegacyLabWarehouseExt, OnboardingEvaluation,
+    FactorBatchTaskRequest, FactorPolicyRevisionRequest, LegacyLabWarehouseExt,
+    OnboardingEvaluation,
 };
 use alfars_lab::legacy::task_graph::{LegacyLabTaskGraphExt, Report, TaskGraph};
+use alfars_lab::{AlfarsLab, FactorResearchProfile};
 
 use super::factor_warehouse::{
     PyFactorBatchReport, PyFactorCandidate, PyFactorHistory, PyFactorReservation,
@@ -620,12 +620,7 @@ impl PyFactorResearch {
         let inner = checked_lab(&self.lab)?
             .factor_library_candidate(id, universe, direction)
             .map_err(lab_err)?;
-        Ok(PyFactorCandidate {
-            inner,
-            role: alfars_lab::FactorRole::Alpha,
-            pillar: None,
-            hypothesis: None,
-        })
+        Ok(PyFactorCandidate::from_legacy_spec(inner))
     }
 
     /// Plan a chunked factor library onboarding run with explicit allocation and evaluation policy.
@@ -735,7 +730,7 @@ impl PyFactorResearch {
         let mut lab = checked_lab(&self.lab)?;
         let task_id = lab.submit(&graph).map_err(lab_err)?;
         match lab.result(&task_id).map_err(lab_err)? {
-            Report::Reservation(inner) => Ok(PyFactorReservation { inner }),
+            Report::Reservation(inner) => Ok(PyFactorReservation::from_legacy(inner)),
             _ => Err(PyRuntimeError::new_err(
                 "FactorReserve returned a non-reservation report",
             )),
@@ -755,8 +750,8 @@ impl PyFactorResearch {
             .default_factor_batch_request(
                 candidates
                     .into_iter()
-                    .map(|candidate| candidate.inner)
-                    .collect(),
+                    .map(|candidate| candidate.to_legacy_spec())
+                    .collect::<PyResult<Vec<_>>>()?,
                 fdr_alpha,
                 reason,
             )
@@ -894,12 +889,7 @@ impl PyFactorResearch {
             .factor_aliases(&release_id, after_candidate_id.as_ref(), limit)
             .map_err(lab_err)?
             .into_iter()
-            .map(|inner| PyFactorCandidate {
-                inner,
-                role: alfars_lab::FactorRole::Alpha,
-                pillar: None,
-                hypothesis: None,
-            })
+            .map(PyFactorCandidate::from_legacy_spec)
             .collect())
     }
 

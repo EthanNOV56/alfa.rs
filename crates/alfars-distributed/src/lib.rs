@@ -40,10 +40,10 @@ pub use coordinator::DistributedResearchCoordinator;
 pub use http::CoordinatorServerHandle;
 pub use runtime::{open_distributed_coordinator_from_toml, run_research_coordinator_until};
 pub use types::{
-    DistributedTaskLimits, MiningWave, MiningWaveSpec, MiningWaveState, ResearchWorkerArchitecture,
-    ResearchWorkerBuild, ResearchWorkerCapability, ResearchWorkerCompute,
-    ResearchWorkerDrainReceipt, ResearchWorkerOperatingSystem, ResearchWorkerPlatform,
-    ResearchWorkerSession, ResearchWorkerState,
+    DistributedTaskLimits, MiningWave, MiningWaveAdmissionSummary, MiningWaveSpec, MiningWaveState,
+    ResearchWorkerArchitecture, ResearchWorkerBuild, ResearchWorkerCapability,
+    ResearchWorkerCompute, ResearchWorkerDrainReceipt, ResearchWorkerOperatingSystem,
+    ResearchWorkerPlatform, ResearchWorkerSession, ResearchWorkerState,
 };
 #[doc(hidden)]
 pub use worker::run_research_worker;

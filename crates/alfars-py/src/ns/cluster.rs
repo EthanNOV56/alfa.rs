@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 
 use alfars_distributed::{
     CoordinatorServerHandle, DistributedResearchCoordinator, DistributedResearchErrorCode,
-    MiningWaveId, ResearchWorkerId,
+    MiningWaveAdmissionSummary, MiningWaveId, ResearchWorkerId,
 };
 use alfars_lab::{AlfarsLab, LabError};
 
@@ -16,8 +16,7 @@ use crate::cluster_warehouse::{
     PyDistributedTaskLimits, PyFactorResearchProfile, PyMiningWave, PyMiningWaveSpec,
     PyResearchWorkerDrainReceipt, PyResearchWorkerSession,
 };
-use crate::conversions::{lab_err, positive_usize_arg};
-use crate::factor_warehouse::PyFactorBatchReport;
+use crate::conversions::{lab_err, positive_usize_arg, serde_to_py_dict};
 use crate::lab::PyLab;
 
 enum ClusterOpError {
@@ -121,6 +120,24 @@ impl PyClusterNS {
 
 #[pymethods]
 impl PyClusterNS {
+    /// Return the frozen ``FactorResearchProfile`` bound to the distributed research coordinator.
+    fn profile(&self, py: Python<'_>) -> PyResult<PyFactorResearchProfile> {
+        let (inner, distributed) = {
+            let lab_ref = self.lab.borrow(py);
+            (Arc::clone(&lab_ref.inner), Arc::clone(&lab_ref.distributed))
+        };
+        let profile = py
+            .detach(move || {
+                let lab = checked_lab_detached(&inner)?;
+                let distributed = lock_distributed(&distributed)?;
+                require_coordinator(&distributed)?
+                    .research_profile(&lab)
+                    .map_err(ClusterOpError::Lab)
+            })
+            .map_err(ClusterOpError::into_py_err)?;
+        Ok(PyFactorResearchProfile { inner: profile })
+    }
+
     /// Materialize a content-addressed PIT mining snapshot for a dataset and research profile.
     fn snapshot(
         &self,
@@ -288,12 +305,13 @@ impl PyClusterNS {
     }
 
     /// Admit a closed discovery wave through factor-batch evaluation and warehouse governance.
-    fn admit(&self, py: Python<'_>, wave_id: String) -> PyResult<PyFactorBatchReport> {
+    fn admit(&self, py: Python<'_>, wave_id: String) -> PyResult<Py<PyAny>> {
         let id = MiningWaveId::parse(wave_id).map_err(lab_err)?;
-        self.with_coordinator_mut(py, move |lab, coordinator| {
-            coordinator.admit_mining_wave(lab, &id)
-        })
-        .map(|inner| PyFactorBatchReport { inner })
+        let summary: MiningWaveAdmissionSummary = self
+            .with_coordinator_mut(py, move |lab, coordinator| {
+                coordinator.admit_mining_wave_summary(lab, &id)
+            })?;
+        serde_to_py_dict(py, &summary)
     }
 
     fn __repr__(&self) -> &'static str {

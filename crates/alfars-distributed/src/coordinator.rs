@@ -81,12 +81,12 @@ mod tests {
     use alfars_data::legacy::research::{
         LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage,
     };
-    use alfars_lab::legacy::factor_warehouse::FactorResearchProfile;
     use alfars_lab::legacy::local_mine_legacy::{
         expand_directed_definitions, insert_directed_definition,
     };
-    use alfars_lab::legacy::task_graph::records::{ChronologicalFold, FactorDateRange};
-    use alfars_lab::{AlfarsLab, LabError};
+    use alfars_lab::{
+        AlfarsLab, ChronologicalFold, FactorDateRange, FactorResearchProfile, LabError,
+    };
     use alfars_mine::{MineRunRequest, MineRunSourceDecl};
     use alfars_persistence::{PersistenceError, PersistenceStore};
     use alfars_warehouse::{FactorWarehouseConfig, FalseDiscoveryRateMethod};

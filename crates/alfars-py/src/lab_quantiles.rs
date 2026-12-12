@@ -6,10 +6,9 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
-use sha2::{Digest, Sha256};
 
-use alfars_lab::LabError;
-use alfars_lab::governance::trial_ledger::{TrialLedgerMode, TrialSplitRole};
+use alfars_lab::governance::trial_ledger::TrialLedgerMode;
+use alfars_lab::{FactorBatchTrialOutcome, LabError, canonical_expr_hash};
 
 use crate::conversions::{
     expand_tilde, extract_signal_matrix, lab_err, naive_date_to_temporal, normalize_naive_date,
@@ -23,9 +22,7 @@ use crate::reports::{
     PyQuantileReport, PyQuantileReportCollection, new_quantile_collection_from_map,
     new_quantile_report_from_dict,
 };
-use crate::trial_ledger::{
-    build_factor_trial_record, build_scope_key, extract_scope_window, map_ledger_err,
-};
+use crate::trial_ledger::{extract_scope_window, map_ledger_err};
 
 pub(crate) fn parse_min_obs_policy(
     raw: &str,
@@ -39,31 +36,16 @@ pub(crate) fn parse_min_obs_policy(
     }
 }
 
-fn sha256_hex(input: &str) -> String {
-    let digest = Sha256::digest(input.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 fn canonical_expr_hash_for_signal(name: &str, sig: &Bound<'_, PyAny>) -> String {
+    let fallback = format!("signal:{name}");
     if let Ok(factor) = sig.extract::<PyRef<'_, PyFactor>>() {
-        let expr = factor.inner.expression().trim();
-        if !expr.is_empty() {
-            let operators = alfars_expr::OperatorRegistry::platform();
-            if let Ok(checked) = alfars_expr::parse_checked_program(expr, &operators) {
-                return checked.normalized().key().0.clone();
-            }
-            return sha256_hex(expr);
-        }
-        let fp = factor.inner.deterministic_fingerprint();
-        if !fp.is_empty() {
-            return sha256_hex(fp);
-        }
+        return canonical_expr_hash(
+            Some(factor.inner.expression()),
+            Some(factor.inner.deterministic_fingerprint()),
+            &fallback,
+        );
     }
-    sha256_hex(&format!("signal:{name}"))
+    canonical_expr_hash(None, None, &fallback)
 }
 
 /// Native Rust quantile (`Q1..Q{groups}`) backtest returning `QuantileReport`.
@@ -481,6 +463,8 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
         };
         let label_spec = format!("rank_ic_{exec_str}_h{target_h}");
 
+        let mut outcomes: Vec<FactorBatchTrialOutcome> =
+            Vec::with_capacity(reports.len() + failures_map.len());
         for (name, rep) in &reports {
             let ic_summary = if let Some(decay_entry) =
                 rep.ic_decay.as_ref().and_then(|m| m.get(&target_h))
@@ -504,60 +488,36 @@ pub(crate) fn backtest_quantiles_many_impl<'py>(
             let expr_hash = expr_hashes
                 .get(name)
                 .cloned()
-                .unwrap_or_else(|| sha256_hex(&format!("signal:{name}")));
-            let rec = build_factor_trial_record(
-                scope_window.clone(),
-                label_spec.clone(),
+                .unwrap_or_else(|| canonical_expr_hash(None, None, &format!("signal:{name}")));
+            outcomes.push(FactorBatchTrialOutcome {
+                factor_name: name.clone(),
                 expr_hash,
-                name.clone(),
-                ic_summary.mean_rank_ic,
-                ic_summary.t_stat_hac,
-                ic_summary.p_value,
-                None,
-            );
-            let _ = lab.record_factor_trial(rec).map_err(map_ledger_err)?;
+                mean_ic: ic_summary.mean_rank_ic,
+                hac_t: ic_summary.t_stat_hac,
+                p_value: ic_summary.p_value,
+            });
         }
 
         for name in failures_map.keys() {
             let expr_hash = expr_hashes
                 .get(name)
                 .cloned()
-                .unwrap_or_else(|| sha256_hex(&format!("failed:{name}")));
-            let rec = build_factor_trial_record(
-                scope_window.clone(),
-                label_spec.clone(),
+                .unwrap_or_else(|| canonical_expr_hash(None, None, &format!("failed:{name}")));
+            outcomes.push(FactorBatchTrialOutcome {
+                factor_name: name.clone(),
                 expr_hash,
-                name.clone(),
-                0.0,
-                0.0,
-                1.0,
-                None,
-            );
-            let _ = lab.record_factor_trial(rec).map_err(map_ledger_err)?;
+                mean_ic: 0.0,
+                hac_t: 0.0,
+                p_value: 1.0,
+            });
         }
 
-        let asset_class = lab
-            .trial_ledger()
-            .map_or("default", |l| l.config().asset_class.as_str())
-            .to_string();
-        let scope = build_scope_key(&asset_class, TrialSplitRole::Train, scope_window);
-        let summary = lab.query_factor_ledger(&scope).map_err(map_ledger_err)?;
+        let mut all_fdr = lab
+            .record_and_query_factor_batch_trials(scope_window, &label_spec, &outcomes)
+            .map_err(map_ledger_err)?;
         for (name, _) in &reports {
-            let want_hash = expr_hashes.get(name).map(String::as_str);
-            let matched = want_hash
-                .and_then(|h| {
-                    summary.entries.iter().find(|e| {
-                        e.record.canonical_expr_ast_hash == h && e.record.label_spec == label_spec
-                    })
-                })
-                .or_else(|| {
-                    summary
-                        .entries
-                        .iter()
-                        .find(|e| e.record.factor_name == *name)
-                });
-            if let Some(entry) = matched {
-                cum_fdr.insert(name.clone(), (entry.bh_q, entry.by_q));
+            if let Some(pair) = all_fdr.remove(name) {
+                cum_fdr.insert(name.clone(), pair);
             }
         }
     }

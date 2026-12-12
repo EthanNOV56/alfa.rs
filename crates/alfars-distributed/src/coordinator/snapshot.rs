@@ -8,10 +8,10 @@ use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 use alfars_contracts::domain_ids::expr::FactorResearchScopeId;
 use alfars_data::legacy::research::{LegacyResearchEnvExt, MiningDataSnapshotId, MiningDateImage};
 use alfars_lab::legacy::factor_warehouse::{
-    FactorResearchProfile, LegacyLabWarehouseExt, derive_cn_daily_research_scope_id,
+    LegacyLabWarehouseExt, derive_cn_daily_research_scope_id,
 };
 use alfars_lab::legacy::task_graph::{LegacyLabTaskGraphExt, scheduler};
-use alfars_lab::{AlfarsLab, LabError};
+use alfars_lab::{AlfarsLab, FactorResearchProfile, LabError};
 
 use crate::coordinator::DistributedResearchCoordinator;
 use crate::error::{FORMAT_VERSION, distributed_error, hash_canonical, sha256_hex_bytes};

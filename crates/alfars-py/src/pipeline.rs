@@ -13,7 +13,7 @@ use arrow::array::{ArrayRef, Float64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::{Datelike, NaiveDate};
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError, PyValueError};
@@ -50,8 +50,9 @@ use alfars_strat::{
 use super::LookaheadError;
 use super::arrow_bridge::{record_batch_to_pandas, record_batch_to_polars};
 use super::conversions::{
-    OptArg, explicit_report_to_py_dict, lab_err, normalize_naive_date,
-    parse_monotone_constraints_arg, parse_window_pair, unwrap_eval_many_envelope,
+    OptArg, canonical_symbol_perm, explicit_report_to_py_dict, lab_err, normalize_naive_date,
+    parse_monotone_constraints_arg, parse_window_pair, permute_matrix_cols,
+    unwrap_eval_many_envelope,
 };
 use super::dataspec::PyUniverseSpec;
 use super::factor::PyFactor;
@@ -2914,24 +2915,16 @@ fn extract_matrix_with_axes(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<
         };
         let n_rows = dates.len();
         let n_cols = raw_syms.len();
-        let mut order: Vec<usize> = (0..n_cols).collect();
-        order.sort_by(|&a, &b| raw_syms.get(a).cmp(&raw_syms.get(b)));
-        let symbols: Vec<String> = order
-            .iter()
-            .filter_map(|&c| raw_syms.get(c).cloned())
-            .collect();
-        let src_vals = oe.inner.values();
-        let mut values = vec![f64::NAN; n_rows * n_cols];
-        for r in 0..n_rows {
-            let off = r * n_cols;
-            for (dst_c, &src_c) in order.iter().enumerate() {
-                if let (Some(dst), Some(&v)) =
-                    (values.get_mut(off + dst_c), src_vals.get(off + src_c))
-                {
-                    *dst = v;
-                }
-            }
-        }
+        let perm = canonical_symbol_perm(&raw_syms);
+        let symbols: Vec<String> = match &perm {
+            None => raw_syms,
+            Some(order) => order
+                .iter()
+                .filter_map(|&c| raw_syms.get(c).cloned())
+                .collect(),
+        };
+        let values =
+            permute_matrix_cols(oe.inner.values().to_vec(), n_rows, n_cols, perm.as_deref());
         return Ok(RawMatrix {
             dates,
             symbols,

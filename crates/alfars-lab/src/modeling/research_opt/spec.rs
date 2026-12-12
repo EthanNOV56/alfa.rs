@@ -1,7 +1,7 @@
 //! Declarative research portfolio optimization specification, solver/covariance
 //! enums, signal/extras inputs, and result/diagnostic carriers (`AF-021..025`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use alfars_book::prep::{AlphaTransform, DisqualifiedPolicy, PortfolioMode};
 use alfars_core::ids::InstrumentId;
@@ -740,6 +740,17 @@ pub struct OptSummary {
     pub n_instruments: usize,
 }
 
+/// Single asset rebalance trade row produced by [`ResearchOptResult::trades_from_map`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptTradeRow {
+    pub symbol: String,
+    pub prev_weight: f64,
+    pub target_weight: f64,
+    pub delta_weight: f64,
+    pub side: &'static str,
+    pub turnover_1way: f64,
+}
+
 /// Standalone decoupled optimization output backing `alfars.OptResult`.
 #[derive(Debug, Clone)]
 pub struct ResearchOptResult {
@@ -753,6 +764,115 @@ pub struct ResearchOptResult {
     pub fingerprint: String,
     pub diagnostics: OptDiagnostics,
     pub summary: OptSummary,
+}
+
+impl ResearchOptResult {
+    /// Extract a non-zero `symbol -> weight` map from the session immediately
+    /// preceding `target_date` (or the final session if `target_date` is absent
+    /// or index 0).
+    pub fn prev_weights_map_at(
+        &self,
+        target_date: TradingDate,
+    ) -> Result<BTreeMap<String, f64>, LabError> {
+        if self.dates.is_empty() {
+            return Err(LabError::Internal(
+                "prev_weights OptResult has no dates".into(),
+            ));
+        }
+        let prev_row = match self.dates.iter().position(|&d| d == target_date) {
+            Some(idx) if idx > 0 => idx - 1,
+            _ => self.dates.len() - 1,
+        };
+        let p_n = self.symbols.len();
+        let p_off = prev_row * p_n;
+        let mut prev_map = BTreeMap::new();
+        for (a, sym) in self.symbols.iter().enumerate() {
+            let w = self.values.get(p_off + a).copied().unwrap_or(0.0);
+            if w.abs() > 1e-12 {
+                prev_map.insert(sym.clone(), w);
+            }
+        }
+        Ok(prev_map)
+    }
+
+    /// Compute sorted rebalance trade rows (`|delta_weight| >= min_delta`) at
+    /// `row_idx` relative to `prev_weights`, sorted descending by `|delta_weight|`
+    /// with deterministic symbol tie-breaking.
+    pub fn trades_from_map(
+        &self,
+        row_idx: usize,
+        prev_weights: &BTreeMap<String, f64>,
+        min_delta: f64,
+    ) -> Result<(TradingDate, Vec<OptTradeRow>), LabError> {
+        let target_date = *self
+            .dates
+            .get(row_idx)
+            .ok_or_else(|| LabError::Internal("OptResult row_idx out of bounds".into()))?;
+        let n_assets = self.symbols.len();
+        let off = row_idx * n_assets;
+        let mut target_map = BTreeMap::new();
+        for (a, sym) in self.symbols.iter().enumerate() {
+            let w = self.values.get(off + a).copied().unwrap_or(0.0);
+            target_map.insert(sym.clone(), w);
+        }
+        let mut all_syms = BTreeSet::new();
+        all_syms.extend(prev_weights.keys().cloned());
+        all_syms.extend(target_map.keys().cloned());
+
+        let mut rows = Vec::new();
+        for symbol in all_syms {
+            let prev_weight = prev_weights.get(&symbol).copied().unwrap_or(0.0);
+            let target_weight = target_map.get(&symbol).copied().unwrap_or(0.0);
+            let delta_weight = target_weight - prev_weight;
+            if delta_weight.abs() < min_delta {
+                continue;
+            }
+            rows.push(OptTradeRow {
+                symbol,
+                prev_weight,
+                target_weight,
+                delta_weight,
+                side: if delta_weight > 0.0 { "BUY" } else { "SELL" },
+                turnover_1way: 0.5 * delta_weight.abs(),
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.delta_weight
+                .abs()
+                .total_cmp(&a.delta_weight.abs())
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+        Ok((target_date, rows))
+    }
+
+    /// Return a flat row-major `(T, N)` execution weight matrix guaranteed to have
+    /// exact-zero row 0 (1-session execution lag, `AF-045`).
+    pub fn to_execution_weights(&self, shift: Option<bool>) -> Vec<f64> {
+        let t = self.dates.len();
+        let n = self.instruments.len();
+        let mut out = vec![0.0_f64; t * n];
+        if t == 0 || n == 0 {
+            return out;
+        }
+        let row0_is_zero = self
+            .values
+            .get(..n)
+            .is_none_or(|row0| row0.iter().all(|v| !v.is_finite() || v.abs() <= 1e-12));
+        let do_shift = shift.unwrap_or(!row0_is_zero);
+        if do_shift {
+            for r in 1..t {
+                if let (Some(dst), Some(src)) = (
+                    out.get_mut(r * n..(r + 1) * n),
+                    self.values.get((r - 1) * n..r * n),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        } else if let (Some(dst), Some(src)) = (out.get_mut(n..), self.values.get(n..)) {
+            dst.copy_from_slice(src);
+        }
+        out
+    }
 }
 
 /// Closed-loop drifted-weight account backtest output.

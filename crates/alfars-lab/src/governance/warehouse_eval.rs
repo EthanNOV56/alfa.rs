@@ -583,12 +583,14 @@ pub fn render_catalog_markdown(
     config: &DeclarativeWarehouseConfig,
     page: &DeclarativeFactorPage,
     include_graveyard: bool,
+    title: Option<&str>,
 ) -> String {
     let mut md = String::new();
-    push_line(
-        &mut md,
-        &format!("# FactorWarehouse Catalog (`{}`)", config.asset_class),
-    );
+    let heading = match title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => format!("# {custom}"),
+        None => format!("# FactorWarehouse Catalog (`{}`)", config.asset_class),
+    };
+    push_line(&mut md, &heading);
     md.push('\n');
     push_line(
         &mut md,
@@ -716,31 +718,35 @@ pub fn render_catalog_html(
     config: &DeclarativeWarehouseConfig,
     page: &DeclarativeFactorPage,
     include_graveyard: bool,
+    title: Option<&str>,
 ) -> String {
+    let custom = title.map(str::trim).filter(|s| !s.is_empty());
+    let title_text = match custom {
+        Some(t) => html_escape(t),
+        None => format!(
+            "FactorWarehouse Catalog — {}",
+            html_escape(&config.asset_class)
+        ),
+    };
+    let h1_text = match custom {
+        Some(t) => html_escape(t),
+        None => format!(
+            "FactorWarehouse Catalog ({})",
+            html_escape(&config.asset_class)
+        ),
+    };
     let mut html = String::new();
     push_line(
         &mut html,
         "<!doctype html><html><head><meta charset=\"utf-8\">",
     );
-    push_line(
-        &mut html,
-        &format!(
-            "<title>FactorWarehouse Catalog — {}</title>",
-            html_escape(&config.asset_class)
-        ),
-    );
+    push_line(&mut html, &format!("<title>{title_text}</title>"));
     push_line(
         &mut html,
         "<style>body{font-family:system-ui,sans-serif;margin:24px}table{border-collapse:collapse;width:100%;margin-bottom:24px}th,td{border:1px solid #ddd;padding:6px 10px;text-align:left}th{background:#f4f6f8}</style>",
     );
     push_line(&mut html, "</head><body>");
-    push_line(
-        &mut html,
-        &format!(
-            "<h1>FactorWarehouse Catalog ({})</h1>",
-            html_escape(&config.asset_class)
-        ),
-    );
+    push_line(&mut html, &format!("<h1>{h1_text}</h1>"));
     push_line(
         &mut html,
         &format!(

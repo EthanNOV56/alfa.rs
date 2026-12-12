@@ -3,7 +3,7 @@ use std::sync::Arc;
 use alfars_core::time::MarketTz;
 use alfars_lab::legacy::opt_portfolio_legacy::OptRunRecord;
 use alfars_lab::legacy::task_graph::{ErrorClass, RetryPolicy, TaskId, TaskKind, TaskSpec};
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;

@@ -11,7 +11,8 @@ use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, ResearchTaskId, ResearchWorkerId, ResearchWorkerSessionId,
 };
 use alfars_core::time::Timestamp;
-use alfars_lab::{AlfarsLab, LabError};
+use alfars_lab::legacy::factor_warehouse::LegacyLabWarehouseExt;
+use alfars_lab::{AlfarsLab, FactorResearchProfile, LabError};
 use alfars_persistence::{Checkpoint, CheckpointStore, ResearchLocalPersistenceStore};
 
 use crate::authority::{
@@ -193,6 +194,15 @@ impl DistributedResearchCoordinator {
             session_capacities: BTreeMap::new(),
             authority,
         })
+    }
+
+    /// Return the validated clean core [`FactorResearchProfile`] bound to this
+    /// coordinator's research authority session.
+    pub fn research_profile(&self, lab: &AlfarsLab) -> Result<FactorResearchProfile, LabError> {
+        self.authority.binding().validate()?;
+        let profile = lab.factor_research_profile()?;
+        profile.validate()?;
+        Ok(profile)
     }
 
     pub(crate) fn persist_journal(

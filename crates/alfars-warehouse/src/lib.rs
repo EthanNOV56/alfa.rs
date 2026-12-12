@@ -63,7 +63,10 @@ pub use declarative::{
     has_overlapping_tested_window, transition_lifecycle,
 };
 pub use parquet_io::WarehouseArtifactReader;
-pub use promotion::{admit_promoted_closure, closure_persistence_key, promote_closure};
+pub use promotion::{
+    admit_promoted_closure, closure_persistence_key, open_durable_checkpoint_store,
+    open_promotion_audit_engine, promote_closure,
+};
 pub use retention::{BlobRetentionPolicy, ResearchBlobPin, WarehouseBlobSweepOutcome};
 pub use store::{
     FactorWarehouseStore, FactorWarehouseView, PreparedArtifact, PreparedWarehouseBatch,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow::array::{Float64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -635,25 +635,16 @@ impl PyFactorNS {
             .map(crate::conversions::fmt_trading_day)
             .collect();
         // AF-057: canonicalize column order to deterministic lexicographical symbol order
-        let mut order: Vec<usize> = (0..n_codes).collect();
-        order.sort_by(|&a, &b| raw.codes.get(a).cmp(&raw.codes.get(b)));
-        let sorted_codes: Vec<String> = order
-            .iter()
-            .filter_map(|&i| raw.codes.get(i).cloned())
-            .collect();
-        let mut sorted_vals = vec![f64::NAN; n_dates * n_codes];
-        if n_codes > 0 {
-            for (dst_row, src_row) in sorted_vals
-                .chunks_mut(n_codes)
-                .zip(raw.values.chunks(n_codes))
-            {
-                for (dst, &old_c) in dst_row.iter_mut().zip(order.iter()) {
-                    if let Some(&v) = src_row.get(old_c) {
-                        *dst = v;
-                    }
-                }
-            }
-        }
+        let perm = crate::conversions::canonical_symbol_perm(&raw.codes);
+        let sorted_codes: Vec<String> = match &perm {
+            None => raw.codes,
+            Some(order) => order
+                .iter()
+                .filter_map(|&i| raw.codes.get(i).cloned())
+                .collect(),
+        };
+        let sorted_vals =
+            crate::conversions::permute_matrix_cols(raw.values, n_dates, n_codes, perm.as_deref());
         let matrix = Array2::from_shape_vec((n_dates, n_codes), sorted_vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         let dict = PyDict::new(py);
@@ -793,26 +784,19 @@ impl PyFactorNS {
             .map(crate::conversions::fmt_trading_day)
             .collect();
         // AF-057: canonicalize column order to deterministic lexicographical symbol order
-        let mut order: Vec<usize> = (0..n_codes).collect();
-        order.sort_by(|&a, &b| raw.codes.get(a).cmp(&raw.codes.get(b)));
-        let sorted_codes: Vec<String> = order
-            .iter()
-            .filter_map(|&i| raw.codes.get(i).cloned())
-            .collect();
+        let perm = crate::conversions::canonical_symbol_perm(&raw.codes);
+        let sorted_codes: Vec<String> = match &perm {
+            None => raw.codes,
+            Some(order) => order
+                .iter()
+                .filter_map(|&i| raw.codes.get(i).cloned())
+                .collect(),
+        };
         let values_dict = PyDict::new(py);
         let succeeded = raw.values.len();
         for (key, vals) in raw.values {
-            let mut sorted_vals = vec![f64::NAN; n_dates * n_codes];
-            if n_codes > 0 {
-                for (dst_row, src_row) in sorted_vals.chunks_mut(n_codes).zip(vals.chunks(n_codes))
-                {
-                    for (dst, &old_c) in dst_row.iter_mut().zip(order.iter()) {
-                        if let Some(&v) = src_row.get(old_c) {
-                            *dst = v;
-                        }
-                    }
-                }
-            }
+            let sorted_vals =
+                crate::conversions::permute_matrix_cols(vals, n_dates, n_codes, perm.as_deref());
             let matrix = Array2::from_shape_vec((n_dates, n_codes), sorted_vals)
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             values_dict.set_item(key, matrix.into_pyarray(py))?;
@@ -1502,23 +1486,7 @@ impl PyFactorNS {
         let res = wh
             .reserve(&input)
             .map_err(crate::declarative_warehouse::map_warehouse_err)?;
-        let candidate_id =
-            alfars_contracts::domain_ids::expr::FactorCandidateId::parse(res.candidate_id)
-                .map_err(|e| PyRuntimeError::new_err(format!("candidate_id error: {e:?}")))?;
-        let definition_id =
-            alfars_contracts::domain_ids::expr::FactorDefinitionId::parse(res.definition_id)
-                .map_err(|e| PyRuntimeError::new_err(format!("definition_id error: {e:?}")))?;
-        let release_id = alfars_contracts::domain_ids::expr::FactorReleaseId::parse(res.release_id)
-            .map_err(|e| PyRuntimeError::new_err(format!("release_id error: {e:?}")))?;
-        Ok(PyFactorReservation {
-            inner: alfars_expr::legacy::registry::FactorReservation {
-                candidate_id,
-                definition_id,
-                release_id,
-                local_factor_id: alfars_contracts::domain_ids::expr::FactorId::new(res.factor_id),
-                existing_definition_alias: res.existing_definition_alias,
-            },
-        })
+        Ok(PyFactorReservation { inner: res })
     }
 
     /// Evaluate and admit a batch of factor candidates under Train-only PIT & FDR governance.
@@ -2030,30 +1998,15 @@ impl PyFactorNS {
         let wh = lab.declarative_factor_warehouse().ok_or_else(|| {
             PyRuntimeError::new_err(crate::declarative_warehouse::UNBOUND_WAREHOUSE_MSG)
         })?;
-        let rendered = alfars_lab::governance::declarative_warehouse::export_declarative_catalog(
+        let expanded = path.map(expand_tilde);
+        alfars_lab::governance::declarative_warehouse::export_declarative_catalog_to_path(
             wh,
             format,
             parsed_role,
             include_graveyard,
+            expanded.as_deref(),
         )
-        .map_err(crate::declarative_warehouse::map_warehouse_err)?;
-        if let Some(p) = path {
-            let expanded = expand_tilde(p);
-            if let Some(parent) = expanded.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    PyRuntimeError::new_err(format!("failed to create catalog dir: {e}"))
-                })?;
-            }
-            std::fs::write(&expanded, &rendered).map_err(|e| {
-                PyRuntimeError::new_err(format!(
-                    "failed to write catalog to {}: {e}",
-                    expanded.display()
-                ))
-            })?;
-        }
-        Ok(rendered)
+        .map_err(crate::declarative_warehouse::map_warehouse_err)
     }
 
     fn __repr__(&self) -> &'static str {

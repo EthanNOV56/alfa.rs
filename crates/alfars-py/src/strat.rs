@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -787,46 +787,12 @@ pub(crate) fn with_benchmark_fitted_projections<R>(
     })
 }
 
-fn canonical_symbol_perm(symbols: &Option<Vec<String>>) -> Option<Vec<usize>> {
-    let syms = symbols.as_ref()?;
-    let n = syms.len();
-    if n <= 1 {
-        return None;
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| syms[a].cmp(&syms[b]));
-    if order.iter().enumerate().all(|(i, &p)| i == p) {
-        None
-    } else {
-        Some(order)
-    }
-}
-
-fn permute_matrix_cols(
-    values: Vec<f64>,
-    n_rows: usize,
-    n_cols: usize,
-    perm: Option<&[usize]>,
-) -> Vec<f64> {
-    let Some(order) = perm else {
-        return values;
-    };
-    let mut out = vec![f64::NAN; n_rows * n_cols];
-    for r in 0..n_rows {
-        let off = r * n_cols;
-        for (new_c, &old_c) in order.iter().enumerate() {
-            out[off + new_c] = values[off + old_c];
-        }
-    }
-    out
-}
-
 impl PyStratLgbmResearch {
     fn array<'py>(&self, py: Python<'py>, values: Vec<f64>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let signal = &self.inner.baseline().signal;
         let n_rows = signal.rows.len();
         let n_cols = signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref());
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -853,7 +819,7 @@ impl PyStratLgbmResearch {
     fn fitted_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let n_rows = self.inner.fitted_dates().len();
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         let vals = permute_matrix_cols(
             self.inner.fitted_values().to_vec(),
             n_rows,
@@ -867,7 +833,7 @@ impl PyStratLgbmResearch {
     #[getter]
     fn fitted_missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .fitted_missing()
             .chunks(n_cols)
@@ -915,7 +881,7 @@ impl PyStratLgbmResearch {
     #[getter]
     fn instruments(&self) -> Vec<u64> {
         let insts = &self.inner.baseline().signal.instruments;
-        match canonical_symbol_perm(&self.symbols) {
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
             None => insts
                 .iter()
                 .copied()
@@ -956,7 +922,7 @@ impl PyStratLgbmResearch {
     #[getter]
     fn missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .missing()
             .chunks(n_cols)
@@ -975,7 +941,7 @@ impl PyStratLgbmResearch {
     #[getter]
     fn label_missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .label()
             .panel
@@ -1056,7 +1022,7 @@ impl PyStratLgbmResearch {
                 "StratLgbmResearch.symbols unavailable; call lab.resolve_symbols(res.instruments)",
             )
         })?;
-        match canonical_symbol_perm(&self.symbols) {
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
             None => Ok(syms.clone()),
             Some(order) => Ok(order.into_iter().map(|i| syms[i].clone()).collect()),
         }
@@ -1116,7 +1082,7 @@ impl PyStratLinearResearch {
         let signal = &self.inner.baseline().signal;
         let n_rows = signal.rows.len();
         let n_cols = signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref());
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -1139,7 +1105,7 @@ impl PyStratLinearResearch {
     fn fitted_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let n_rows = self.inner.fitted_dates().len();
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         let vals = permute_matrix_cols(
             self.inner.fitted_values().to_vec(),
             n_rows,
@@ -1153,7 +1119,7 @@ impl PyStratLinearResearch {
     #[getter]
     fn fitted_missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .fitted_missing()
             .chunks(n_cols)
@@ -1197,7 +1163,7 @@ impl PyStratLinearResearch {
     #[getter]
     fn instruments(&self) -> Vec<u64> {
         let insts = &self.inner.baseline().signal.instruments;
-        match canonical_symbol_perm(&self.symbols) {
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
             None => insts
                 .iter()
                 .copied()
@@ -1213,7 +1179,7 @@ impl PyStratLinearResearch {
                 "StratLinearResearch.symbols unavailable; call lab.resolve_symbols(res.instruments)",
             )
         })?;
-        match canonical_symbol_perm(&self.symbols) {
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
             None => Ok(syms.clone()),
             Some(order) => Ok(order.into_iter().map(|i| syms[i].clone()).collect()),
         }
@@ -1250,7 +1216,7 @@ impl PyStratLinearResearch {
     #[getter]
     fn missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .missing()
             .chunks(n_cols)
@@ -1269,7 +1235,7 @@ impl PyStratLinearResearch {
     #[getter]
     fn label_missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.baseline().signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .label()
             .panel
@@ -1402,7 +1368,7 @@ impl PyStratPreview {
     #[getter]
     fn instruments(&self) -> Vec<u64> {
         let insts = &self.inner.signal.instruments;
-        match canonical_symbol_perm(&self.symbols) {
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
             None => insts
                 .iter()
                 .copied()
@@ -1417,7 +1383,7 @@ impl PyStratPreview {
         let signal = &self.inner.signal;
         let n_rows = signal.rows.len();
         let n_cols = signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         let vals = permute_matrix_cols(signal.values.clone(), n_rows, n_cols, perm.as_deref());
         let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -1427,7 +1393,7 @@ impl PyStratPreview {
     #[getter]
     fn missing(&self) -> Vec<Vec<Option<String>>> {
         let n_cols = self.inner.signal.instruments.len();
-        let perm = canonical_symbol_perm(&self.symbols);
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
         self.inner
             .signal
             .missing
@@ -1467,7 +1433,7 @@ impl PyStratPreview {
                 "StratPreview.symbols unavailable; call lab.resolve_symbols(preview.instruments)",
             )
         })?;
-        match canonical_symbol_perm(&self.symbols) {
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
             None => Ok(syms.clone()),
             Some(order) => Ok(order.into_iter().map(|i| syms[i].clone()).collect()),
         }

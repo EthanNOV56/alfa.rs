@@ -2,20 +2,19 @@
 //! implementations backing `PyLab` (`backtest`, `benchmark`, `backtest_many`,
 //! `backtest_quantiles`, `backtest_quantiles_many`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ndarray::Array2;
+use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyReadonlyArray2};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyModule, PyTuple};
 
 use alfars_core::time::{DateRange, Timestamp};
-use alfars_lab::LabError;
 use alfars_lab::execution::reports::ExecutionSpec;
-use alfars_lab::governance::trial_ledger::{StrategyTrialRecord, TrialLedgerMode, TrialSplitRole};
-use alfars_lab::legacy::task_graph::LegacyLabTaskGraphExt;
+use alfars_lab::governance::trial_ledger::TrialLedgerMode;
+use alfars_lab::{LabError, StrategyBatchTrialInput};
 
 use crate::conversions::{
     OptArg, expand_tilde, explicit_report_to_py_dict, extract_signal_matrix, lab_err,
@@ -34,7 +33,7 @@ use crate::reports::{
     new_backtest_result_from_mapping,
 };
 use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
-use crate::trial_ledger::{build_scope_key, map_ledger_err, now_rfc3339};
+use crate::trial_ledger::map_ledger_err;
 
 pub(crate) fn default_fee_for_schedule(fee_schedule: Option<&str>) -> f64 {
     match fee_schedule {
@@ -1470,22 +1469,13 @@ pub(crate) fn backtest_many_impl<'py>(
 
     // AF-099: Auto-record strategy trials and enrich comparison with cumulative (n_eff, dsr_cum)
     // when TrialLedgerMode::Record is active on `lab`.
-    let mut ledger_dsr: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let is_record_mode = {
         let lab_ref = lab_bound.borrow();
         let guard = checked_lab(&lab_ref.inner)?;
         guard.trial_ledger_mode() == TrialLedgerMode::Record
     };
-    if is_record_mode {
-        struct RecordedStrategyMeta {
-            name: String,
-            pipe_fp: String,
-            exec_fp: String,
-            eval_window: (String, String),
-        }
-        let mut recorded_meta: Vec<RecordedStrategyMeta> = Vec::new();
-        let mut unique_windows: BTreeSet<(String, String)> = BTreeSet::new();
-
+    let ledger_dsr: BTreeMap<String, (f64, f64)> = if is_record_mode {
+        let mut trial_inputs: Vec<StrategyBatchTrialInput> = Vec::with_capacity(results.len());
         for ((name, res), exec_fp) in results.iter().zip(exec_fps.iter()) {
             let res_ref = res.borrow();
             let dict = res_ref.as_dict(py);
@@ -1516,86 +1506,24 @@ pub(crate) fn backtest_many_impl<'py>(
                 let last = dates.last().cloned().unwrap_or_default();
                 (first, last)
             });
-            let n_obs = returns.iter().filter(|v| v.is_finite()).count();
-            let (skewness, excess_kurtosis) = if n_obs < 4 {
-                (0.0, 0.0)
-            } else {
-                let (sk, kt) = alfars_diag::return_moments(&returns);
-                (
-                    if sk.is_finite() { sk } else { 0.0 },
-                    if kt.is_finite() { kt } else { 0.0 },
-                )
-            };
-            let pipe_fp = format!("backtest_many:{name}");
-            let record = StrategyTrialRecord {
-                dataset_fingerprint: "default".to_string(),
-                eval_window: eval_window.clone(),
-                pipeline_fingerprint: pipe_fp.clone(),
-                exec_fingerprint: exec_fp.clone(),
+            trial_inputs.push(StrategyBatchTrialInput {
                 strategy_name: name.clone(),
+                pipeline_fingerprint: format!("backtest_many:{name}"),
+                exec_fingerprint: exec_fp.clone(),
+                eval_window,
                 sharpe_ann,
-                skewness,
-                excess_kurtosis,
-                n_obs,
                 daily_dates: dates,
                 daily_returns: returns,
-                recorded_at: now_rfc3339(),
-            };
-            {
-                let lab_ref = lab_bound.borrow();
-                let guard = checked_lab(&lab_ref.inner)?;
-                let _ = guard
-                    .record_strategy_trial(record)
-                    .map_err(map_ledger_err)?;
-            }
-            unique_windows.insert(eval_window.clone());
-            recorded_meta.push(RecordedStrategyMeta {
-                name: name.clone(),
-                pipe_fp,
-                exec_fp: exec_fp.clone(),
-                eval_window,
             });
         }
-
-        if !unique_windows.is_empty() {
-            let lab_ref = lab_bound.borrow();
-            let guard = checked_lab(&lab_ref.inner)?;
-            let asset_class = guard
-                .trial_ledger()
-                .map_or("default", |l| l.config().asset_class.as_str())
-                .to_string();
-            for win in unique_windows {
-                let scope = build_scope_key(&asset_class, TrialSplitRole::Val, win.clone());
-                let summary = guard
-                    .query_strategy_ledger(&scope)
-                    .map_err(map_ledger_err)?;
-                if summary.n_strategies == 0 {
-                    continue;
-                }
-                for meta in &recorded_meta {
-                    if meta.eval_window != win {
-                        continue;
-                    }
-                    let matched = summary
-                        .entries
-                        .iter()
-                        .find(|e| {
-                            e.record.pipeline_fingerprint == meta.pipe_fp
-                                && e.record.exec_fingerprint == meta.exec_fp
-                        })
-                        .or_else(|| {
-                            summary
-                                .entries
-                                .iter()
-                                .find(|e| e.record.strategy_name == meta.name)
-                        });
-                    if let Some(entry) = matched {
-                        ledger_dsr.insert(meta.name.clone(), (summary.n_eff, entry.cumulative_dsr));
-                    }
-                }
-            }
-        }
-    }
+        let lab_ref = lab_bound.borrow();
+        let guard = checked_lab(&lab_ref.inner)?;
+        guard
+            .record_and_query_strategy_batch_trials(&trial_inputs)
+            .map_err(map_ledger_err)?
+    } else {
+        BTreeMap::new()
+    };
 
     new_backtest_comparison(py, results, bm_opt, bm_name, ledger_dsr)
 }

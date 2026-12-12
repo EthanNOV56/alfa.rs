@@ -7,7 +7,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyTuple};
 
 use alfars_data::panel::dataspec::UniverseSpec;
-use alfars_lab::legacy::task_graph::LegacyLabTaskGraphExt;
+use alfars_lab::PitUniverseSummary;
 
 use crate::conversions::{
     lab_err, naive_date_to_temporal, normalize_naive_date, parse_window_pair,
@@ -20,7 +20,7 @@ use crate::lab::{PyLab, checked_lab};
 #[pyclass(name = "_UniverseHandle")]
 pub struct PyUniverseHandle {
     pub(crate) lab: Py<PyLab>,
-    pub(crate) def: alfars_data::legacy::research::universe::UniverseDefinition,
+    pub(crate) def: PitUniverseSummary,
 }
 
 #[pymethods]
@@ -82,7 +82,7 @@ impl PyUniverseNS {
         let def = {
             let lab_ref = self.lab.borrow(py);
             let mut lab = checked_lab(&lab_ref.inner)?;
-            lab.universe_define(&name, &base, exclude.unwrap_or_default(), liquidity)
+            lab.define_pit_universe(&name, &base, exclude.unwrap_or_default(), liquidity)
                 .map_err(lab_err)?
         };
         Ok(PyUniverseHandle {

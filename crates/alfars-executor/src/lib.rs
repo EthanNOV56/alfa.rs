@@ -60,7 +60,9 @@ pub use nav_account::{
     settle_lot_rebalance_step_with_fees, settle_signed_continuous_rebalance,
     settle_signed_lot_rebalance_step,
 };
-pub use t1::{NavMode, T1FreezeEvent, T1Nav, t1_nav, t1_nav_flat_core};
+pub use t1::{
+    NavMode, T1FreezeEvent, T1Nav, compute_t1_executed_turnover, t1_nav, t1_nav_flat_core,
+};
 pub use tradability::{
     LimitRule, PanelExecutionPriceKind, PanelTradabilityInput, TradableState,
     bar_availability_states, decode_tradable_state_u8, evaluate_panel_tradability,

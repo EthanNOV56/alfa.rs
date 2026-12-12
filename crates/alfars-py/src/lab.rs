@@ -18,10 +18,7 @@ use alfars_core::ids::StorageHandle;
 use alfars_core::time::{Clock, DateRange, SystemClock, Timestamp};
 use alfars_data::panel::dataspec::UniverseSpec;
 use alfars_lab::legacy::execution_legacy::LegacyLabExecutionExt;
-use alfars_lab::legacy::factor_warehouse::{LegacyLabWarehouseExt, load_factor_warehouse_config};
-use alfars_lab::legacy::task_graph::{
-    LegacyLabDataExt, LegacyLabTaskGraphExt, TaskId, TaskKind, scheduler,
-};
+use alfars_lab::legacy::task_graph::{LegacyLabTaskGraphExt, TaskId, TaskKind, scheduler};
 use alfars_lab::{AlfarsLab, LabError};
 use alfars_persistence::PersistenceStore;
 
@@ -536,7 +533,6 @@ impl PyLab {
         }
         let env = alfars_data::from_config(&expanded)
             .map_err(|e| PyValueError::new_err(format!("config startup failed: {e:?}")))?;
-        let factor_warehouse = load_factor_warehouse_config(&expanded).map_err(lab_err)?;
         let mut lab = from_env_inner();
         let route_1d = env
             .routes
@@ -553,11 +549,7 @@ impl PyLab {
         };
         lab.bind_data_pool(alfars_data::DataPool::new(version));
         lab.bind_profile(&env.scope, None);
-        lab.bind_tushare_data_env(env);
-        if let Some((config, profile)) = factor_warehouse {
-            lab.bind_factor_warehouse(config, profile)
-                .map_err(lab_err)?;
-        }
+        lab.bind_data_env(env);
         // AF-099: Auto-configure workspace-level [trial_ledger] section from config TOML if present.
         if let Some(mut tl_cfg) =
             alfars_lab::governance::trial_ledger::load_trial_ledger_config_from_toml(&expanded)

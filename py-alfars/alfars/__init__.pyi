@@ -433,6 +433,8 @@ class BundleNS:
 
 class ClusterNS:
     """Single-authority distributed discovery control surface (``lab.cluster`` / ``lab.mine.cluster``)."""
+    def profile(self) -> FactorResearchProfile:
+        """Return the frozen ``FactorResearchProfile`` bound to the distributed research coordinator."""
     def snapshot(
         self,
         dataset: str,
@@ -456,7 +458,7 @@ class ClusterNS:
         """Gracefully drain a registered worker and release its active leases."""
     def close_discovery(self, wave_id: str) -> MiningWave:
         """Close worker discovery for ``wave_id`` and freeze completed candidate records."""
-    def admit(self, wave_id: str) -> FactorBatchReport:
+    def admit(self, wave_id: str) -> dict[str, Any]:
         """Admit a closed discovery wave through factor-batch evaluation and warehouse governance."""
 
 class MineNS:

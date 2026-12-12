@@ -2,13 +2,24 @@
 //! bridging physically isolated Research (`ResearchRw`) and Production
 //! (`ProductionRo`) `FactorWarehouseStore` deployments (ADR-006 Wave 3b).
 
-use alfars_audit::{AuditEngine, AuditError};
+use std::path::Path;
+
+use alfars_audit::{AuditEngine, AuditError, AuditWalConfig, SignerHandle};
 use alfars_contracts::domain_ids::audit::ApprovalId;
 use alfars_contracts::governance::artifact_closure::{
     ArtifactClosure, ArtifactClosureId, ClosureError, PromotionBinding, PromotionReceipt,
     WarehouseMode,
 };
+use alfars_core::ids::StorageHandle;
+use alfars_core::time::Clock;
+#[cfg(not(target_os = "linux"))]
+use alfars_persistence::PersistenceStore;
+use alfars_persistence::wal::WalOpenMode;
 use alfars_persistence::{Checkpoint, CheckpointStore, PersistenceError};
+#[cfg(target_os = "linux")]
+use alfars_persistence::{
+    PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::store::FactorWarehouseStore;
@@ -189,4 +200,192 @@ pub fn admit_promoted_closure(
     }
     audit.verify_artifact_promotion(receipt, &bundle.closure)?;
     Ok(bundle.closure)
+}
+
+/// Opens a durable, bounded promotion [`CheckpointStore`] rooted at `checkpoint_root`.
+///
+/// On Linux, rejects symlinks and non-directory roots fail-closed, enforces private
+/// `0o700` permissions on newly created or empty roots using no-follow descriptor
+/// inspection, and opens a bounded [`ResearchLocalPersistenceStore`]. On non-Linux
+/// targets, returns an in-memory checkpoint store using the same promotion schema.
+#[cfg(target_os = "linux")]
+pub fn open_durable_checkpoint_store(
+    checkpoint_root: &Path,
+    max_admit_bytes: usize,
+) -> Result<CheckpointStore, PersistenceError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use alfars_persistence::fs::unix::{for_each_dir_entry_fd, is_symlink_loop, open_dir_nofollow};
+
+    match std::fs::symlink_metadata(checkpoint_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PersistenceError::InvalidConfig(format!(
+                    "checkpoint_root must not be a symlink: {}",
+                    checkpoint_root.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(PersistenceError::InvalidConfig(format!(
+                    "checkpoint_root is not a directory: {}",
+                    checkpoint_root.display()
+                )));
+            }
+            let dir_fd = open_dir_nofollow(checkpoint_root).map_err(|err| {
+                if is_symlink_loop(&err) {
+                    PersistenceError::InvalidConfig(format!(
+                        "checkpoint_root must not traverse symlinks: {}",
+                        checkpoint_root.display()
+                    ))
+                } else {
+                    PersistenceError::Io(format!("failed to open checkpoint_root: {err}"))
+                }
+            })?;
+            let mut has_entries = false;
+            for_each_dir_entry_fd(
+                &dir_fd,
+                |err| PersistenceError::Io(format!("failed to inspect checkpoint_root: {err}")),
+                |_name| {
+                    has_entries = true;
+                    Ok(())
+                },
+            )?;
+            if !has_entries && (meta.permissions().mode() & 0o7777) != 0o700 {
+                std::fs::set_permissions(checkpoint_root, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|err| {
+                    PersistenceError::Io(format!(
+                        "failed to enforce 0700 mode on fresh checkpoint_root: {err}"
+                    ))
+                })?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = checkpoint_root.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    PersistenceError::Io(format!("failed to create checkpoint_root parent: {e}"))
+                })?;
+            }
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(checkpoint_root).map_err(|e| {
+                PersistenceError::Io(format!("failed to create checkpoint_root: {e}"))
+            })?;
+            std::fs::set_permissions(checkpoint_root, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| {
+                    PersistenceError::Io(format!("failed to set checkpoint_root mode 0700: {e}"))
+                })?;
+        }
+        Err(err) => {
+            return Err(PersistenceError::Io(format!(
+                "failed to stat checkpoint_root: {err}"
+            )));
+        }
+    }
+
+    let record_cap = u64::try_from(max_admit_bytes)
+        .unwrap_or(u64::MAX)
+        .max(16 * 1024 * 1024);
+    let state_cap = record_cap.saturating_mul(4).max(64 * 1024 * 1024);
+    let task_cap = max_admit_bytes.saturating_mul(4).max(64 * 1024 * 1024);
+    let cfg = ResearchLocalPersistenceConfig {
+        root: checkpoint_root.to_path_buf(),
+        limits: PersistenceLimits {
+            max_key_bytes: 512,
+            max_record_bytes: record_cap,
+            max_records: 4096,
+            max_state_bytes: state_cap,
+            max_stale_tmp_entries: 64,
+            max_task_allocation_bytes: task_cap,
+        },
+    };
+    let local =
+        ResearchLocalPersistenceStore::open(&cfg, "alfars.warehouse.promotion.v1".to_string())?;
+    Ok(CheckpointStore::from_research_local(&local))
+}
+
+/// Opens a promotion [`CheckpointStore`] (in-memory fallback on non-Linux targets).
+#[cfg(not(target_os = "linux"))]
+pub fn open_durable_checkpoint_store(
+    _checkpoint_root: &Path,
+    _max_admit_bytes: usize,
+) -> Result<CheckpointStore, PersistenceError> {
+    let mem = PersistenceStore::new(
+        StorageHandle(1),
+        "alfars.warehouse.promotion.v1".to_string(),
+    );
+    Ok(CheckpointStore::new(&mem))
+}
+
+/// Opens a promotion [`AuditEngine`] backed by a strict read-write WAL at `wal_path`
+/// (creating missing parent directories safely) or an in-memory engine when `wal_path` is `None`.
+pub fn open_promotion_audit_engine(
+    clock: &dyn Clock,
+    signer: SignerHandle,
+    wal_path: Option<&Path>,
+) -> Result<AuditEngine, AuditError> {
+    match wal_path {
+        Some(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    AuditError::StorageUnavailable(format!(
+                        "failed creating audit_wal_path parent: {err}"
+                    ))
+                })?;
+            }
+            let wal_cfg =
+                AuditWalConfig::for_path(path.to_path_buf(), WalOpenMode::ReadWriteStrict);
+            let (engine, _report) = AuditEngine::with_wal(clock, signer, wal_cfg)?;
+            Ok(engine)
+        }
+        None => Ok(AuditEngine::new(clock, signer, StorageHandle(1))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alfars_core::time::{FrozenClock, Timestamp};
+
+    use super::*;
+
+    #[test]
+    fn open_promotion_audit_engine_handles_memory_and_nested_wal() {
+        let clock = FrozenClock::new(Timestamp(1_000));
+        let mem = open_promotion_audit_engine(&clock, SignerHandle::new(), None).unwrap();
+        assert!(mem.verify_wal_chain().unwrap().is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let wal_path = tmp.path().join("nested").join("promo.wal");
+        let durable =
+            open_promotion_audit_engine(&clock, SignerHandle::new(), Some(&wal_path)).unwrap();
+        assert!(durable.verify_wal_chain().unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_durable_checkpoint_store_creates_0700_and_rejects_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ckpt_root = tmp.path().join("checkpoints");
+        let store = open_durable_checkpoint_store(&ckpt_root, 1024).unwrap();
+        let mode = std::fs::symlink_metadata(&ckpt_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o700);
+        store.save(&Checkpoint::new("k"), b"v").unwrap();
+        assert_eq!(store.load(&Checkpoint::new("k")).unwrap(), b"v");
+
+        let link = tmp.path().join("ckpt_link");
+        symlink(&ckpt_root, &link).unwrap();
+        assert!(matches!(
+            open_durable_checkpoint_store(&link, 1024),
+            Err(PersistenceError::InvalidConfig(_))
+        ));
+    }
 }

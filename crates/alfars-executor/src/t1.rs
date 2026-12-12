@@ -266,3 +266,75 @@ pub fn t1_nav_flat_core(
         freeze_events,
     })
 }
+
+/// Compute daily two-sided executed weight turnover matching [`t1_nav_flat_core`]'s
+/// suspension-freeze carry rules, with checked panel dimensions and finite-weight validation.
+pub fn compute_t1_executed_turnover(
+    weights: &[f64],
+    exec_prices: &[f64],
+    n_dates: usize,
+    n_assets: usize,
+) -> Result<Vec<f64>, ExecError> {
+    let cells = n_dates.checked_mul(n_assets).ok_or_else(|| {
+        ExecError::ResourceLimit("t1 turnover: n_dates * n_assets overflow".into())
+    })?;
+    if weights.len() != cells || exec_prices.len() != cells {
+        return Err(ExecError::Internal(format!(
+            "t1 turnover: panel slice lengths ({}, {}) must equal n_dates * n_assets ({cells})",
+            weights.len(),
+            exec_prices.len()
+        )));
+    }
+    if weights.iter().any(|v| !v.is_finite()) {
+        return Err(ExecError::InvalidTarget);
+    }
+    let mut effective = vec![0.0_f64; n_assets];
+    let mut turnover = vec![0.0_f64; n_dates];
+    for (t, turn_out) in turnover.iter_mut().enumerate().take(n_dates) {
+        let row_off = t * n_assets;
+        let mut to = 0.0_f64;
+        for (i, holding_slot) in effective.iter_mut().enumerate().take(n_assets) {
+            let idx = row_off + i;
+            let target = weights[idx];
+            let holding = *holding_slot;
+            let dw = target - holding;
+            let exec = exec_prices[idx];
+            let exec_ok = exec.is_finite() && exec > 0.0;
+            if dw != 0.0 && !exec_ok {
+                continue;
+            }
+            to += dw.abs();
+            *holding_slot = target;
+        }
+        *turn_out = to;
+    }
+    Ok(turnover)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_t1_executed_turnover_respects_freeze_carry_and_validates_shapes() {
+        // 3 days x 2 assets; asset 0 freezes on day 1 (NaN exec) then executes on day 2.
+        let weights = vec![0.5, 0.5, 0.0, 1.0, 0.0, 1.0];
+        let exec_prices = vec![10.0, 20.0, f64::NAN, 21.0, 11.0, 22.0];
+        let turnover = compute_t1_executed_turnover(&weights, &exec_prices, 3, 2).unwrap();
+        assert_eq!(turnover.len(), 3);
+        assert!((turnover[0] - 1.0).abs() < 1e-12);
+        // Day 1: asset 0 frozen (0), asset 1 buys +0.5 -> 0.5
+        assert!((turnover[1] - 0.5).abs() < 1e-12);
+        // Day 2: asset 0 unfreezes and sells -0.5, asset 1 holds -> 0.5
+        assert!((turnover[2] - 0.5).abs() < 1e-12);
+
+        assert!(matches!(
+            compute_t1_executed_turnover(&weights[..5], &exec_prices, 3, 2),
+            Err(ExecError::Internal(_))
+        ));
+        assert!(matches!(
+            compute_t1_executed_turnover(&[f64::NAN, 0.0], &[10.0, 10.0], 1, 2),
+            Err(ExecError::InvalidTarget)
+        ));
+    }
+}
