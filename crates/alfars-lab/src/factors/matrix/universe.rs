@@ -888,7 +888,7 @@ pub fn eval_universe_masks_matrix(
     max_task_allocation_bytes: u64,
     max_threads: Option<usize>,
 ) -> Result<RawFactorMatrixManyOutput, LabError> {
-    if lab.data_env().is_none_or(|env| env.has_onboarding_inputs()) {
+    if lab.data_env().is_none() {
         return Err(LabError::Internal(
             "universe evaluation requires a configured data environment".into(),
         ));

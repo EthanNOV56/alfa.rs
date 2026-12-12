@@ -1215,17 +1215,6 @@ impl AlfarsLab {
         }
     }
 
-    pub(crate) fn restore_epoch_and_persist(
-        &mut self,
-        cutoff: Timestamp,
-        generation: u32,
-    ) -> Result<(), LabError> {
-        self.cutoff = Some(cutoff);
-        self.generation = generation;
-        self.clear_session_caches();
-        self.persist_epoch()
-    }
-
     pub(crate) fn set_data_range_raw_internal(&mut self, data_range: Option<DateRange>) {
         if self.data_range != data_range {
             self.data_range = data_range;

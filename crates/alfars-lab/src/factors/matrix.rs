@@ -14,8 +14,6 @@ pub use raw::{
     eval_raw_factor_matrix, eval_raw_factor_matrix_many, plan_field_chunks,
     universe_members_dynamic,
 };
-#[cfg(test)]
-pub(crate) use types::direction_of;
 pub use types::{
     FactorMatrixCandidate, FactorMatrixFailure, FactorMatrixOutcome, FactorMatrixPanelMeta,
     FactorMatrixRequest, FactorMatrixResource, FactorMatrixTimings, FactorMatrixValue,

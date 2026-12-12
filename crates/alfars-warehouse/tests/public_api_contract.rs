@@ -3,7 +3,7 @@
 //! Exercises:
 //! 1. `FactorWarehouseStore` `ResearchRw` / `ProductionRo` isolation & staging hygiene.
 //! 2. `WarehouseAuthorityLease` single-coordinator exclusion & fail-closed `Drop` (Defect #5).
-//! 3. `WarehouseCheckpoint` + `LegacyExecutionStorageExt` `ProductionRo` rejection & read-only
+//! 3. `WarehouseCheckpoint` `ProductionRo` rejection & read-only
 //!    lock verification (Defects #1 & #2).
 //! 4. `promote_closure` / `admit_promoted_closure` signed closure promotion.
 //! 5. `BlobRetentionPolicy` L3 Mark → L1 Sweep retention lifecycle.
@@ -21,7 +21,6 @@ use alfars_core::ids::StorageHandle;
 use alfars_core::time::{FrozenClock, Timestamp};
 use alfars_persistence::blob::{BlobPublishOutcome, BlobStore, BlobStoreConfig};
 use alfars_persistence::{CheckpointStore, PersistenceError, PersistenceStore};
-use alfars_warehouse::legacy::execution_storage::LegacyExecutionStorageExt;
 use alfars_warehouse::{
     ARTIFACT_CHUNK_BYTES, AlphaAttemptRecord, ArtifactClosure, ArtifactClosureId,
     ArtifactClosureInput, ArtifactKind, ArtifactWriteContext, BlobRetentionPolicy,
@@ -309,7 +308,7 @@ fn public_api_authority_lease_single_coordinator_and_fail_closed_drop() {
 }
 
 #[test]
-fn public_api_checkpoint_and_execution_checkpoint_production_ro_rejection() {
+fn public_api_checkpoint_production_ro_rejection() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("ckpt-warehouse");
     let cfg = warehouse_config(&root, "checkpoint-contract");
@@ -347,22 +346,6 @@ fn public_api_checkpoint_and_execution_checkpoint_production_ro_rejection() {
         Err(PersistenceError::ReadOnlyViolation(_))
     ));
 
-    // Legacy execution checkpoint writes also fail closed on ProductionRo (Defect #1).
-    let ctx = write_ctx(2);
-    let source_fp = hex('f');
-    assert!(matches!(
-        ro.plan_execution_artifact(&ctx, &source_fp, 1024 * 1024),
-        Err(PersistenceError::ReadOnlyViolation(_))
-    ));
-    assert!(matches!(
-        ro.execution_checkpoint_lease(&key, 1024 * 1024),
-        Err(PersistenceError::ReadOnlyViolation(_))
-    ));
-    assert!(matches!(
-        ro.save_execution_checkpoint(&key, None, &state, &[], 1024 * 1024),
-        Err(PersistenceError::ReadOnlyViolation(_))
-    ));
-
     // Read-only checkpoint and artifact open succeed with zero writes.
     let loaded = ro
         .checkpoint(&key)
@@ -379,7 +362,7 @@ fn public_api_checkpoint_and_execution_checkpoint_production_ro_rejection() {
     let after = snapshot_tree(&root);
     assert_eq!(before, after);
 
-    // On Linux, also verify read-only execution_checkpoint works when lock files are 0o444 (Defect #2).
+    // On Linux, also verify read-only checkpoint works when lock files are 0o444 (Defect #2).
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -400,12 +383,12 @@ fn public_api_checkpoint_and_execution_checkpoint_production_ro_rejection() {
         for p in &lock_paths {
             fs::set_permissions(p, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
         }
-        let ro_exec_ckpt = ro
-            .execution_checkpoint(&key, 1024 * 1024)
-            .expect("ro execution_checkpoint on 0o444 locks")
+        let ro_ckpt = ro
+            .checkpoint(&key)
+            .expect("ro checkpoint on 0o444 locks")
             .expect("checkpoint present");
         assert_eq!(
-            ro_exec_ckpt.deterministic_fingerprint,
+            ro_ckpt.deterministic_fingerprint,
             saved.deterministic_fingerprint
         );
     }

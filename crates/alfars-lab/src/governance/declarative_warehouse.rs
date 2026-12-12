@@ -1539,8 +1539,7 @@ fn collect_operator_closure(
 }
 
 /// Derive the canonical format-3 `(FactorDefinitionId, canonical_expression)`
-/// pair directly from clean core `alfars_expr` AST/operator contracts (zero
-/// `alfars_expr::legacy` dependencies).
+/// pair directly from clean core `alfars_expr` AST/operator contracts.
 pub fn derive_canonical_factor_definition_id(
     expression: &str,
     market: &str,

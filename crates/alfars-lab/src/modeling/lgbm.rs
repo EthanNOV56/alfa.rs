@@ -1,18 +1,16 @@
 //! Declarative parallel walk-forward LightGBM modeling engine (`AF-015`..`AF-133`)
 //! and pure initial-fit score carrier (`FittedScores`), zero-legacy core.
 
-use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{Date, DateRange, TradingDate};
 use alfars_strat::{
-    FeatureTransformKind, FitMode, ImputePolicy, LgbmTrainingDecl, LiveRefitMode, PreviewMethod,
-    ResearchLgbmParams, StratError, WalkForwardBounds, WalkForwardWindow,
-    build_walkforward_schedule, fit_predict_research, post_zscore_plane, prepare_feature_matrix,
+    FeatureTransformKind, FitMode, ImputePolicy, LiveRefitMode, PreviewMethod, ResearchLgbmParams,
+    StratError, WalkForwardBounds, WalkForwardWindow, build_walkforward_schedule,
+    fit_predict_research, post_zscore_plane, prepare_feature_matrix,
     resolve_lgbm_monotone_constraints, resolve_live_refit_train_window,
     resolve_walkforward_windows, transform_and_impute_cs_row,
 };
@@ -25,7 +23,7 @@ use crate::modeling::preview::{StratPreview, preview_strat_ext_allow_single};
 use crate::parallel::Workers;
 use crate::session::AlfarsLab;
 
-pub(crate) const PREDICTION_ROWS: usize = 1024;
+const PREDICTION_ROWS: usize = 1024;
 const CELL_BYTES: usize = 256;
 const DATE_BYTES: usize = 128;
 
@@ -57,16 +55,6 @@ pub(crate) struct FittedScores {
 }
 
 impl FittedScores {
-    pub(crate) fn native_allocation_bound(days: usize, assets: usize) -> Result<usize, LabError> {
-        days.checked_mul(assets)
-            .and_then(|cells| {
-                cells.checked_mul(size_of::<f64>() + size_of::<Option<MissingReason>>())
-            })
-            .and_then(|bytes| bytes.checked_add(days.checked_mul(size_of::<TradingDate>())?))
-            .and_then(|bytes| bytes.checked_add(16 * 1024))
-            .ok_or_else(|| resource("native fitted-score allocation overflow"))
-    }
-
     pub(crate) fn allocation_bound(
         days: usize,
         assets: usize,
@@ -157,27 +145,6 @@ impl FittedScores {
             }),
         })
     }
-
-    pub(crate) fn retained_bytes(&self) -> Result<usize, LabError> {
-        let planes = self
-            .values
-            .capacity()
-            .max(self.missing.capacity())
-            .checked_mul(CELL_BYTES)
-            .and_then(|bytes| {
-                self.dates
-                    .capacity()
-                    .checked_mul(DATE_BYTES)
-                    .and_then(|n| bytes.checked_add(n))
-            })
-            .ok_or_else(|| resource("fitted retained planes overflow"))?;
-        let metadata = alfars_core::codec::canonical_json::canonical_json_exact_len(&self.summary)
-            .map_err(resource)?;
-        metadata
-            .checked_mul(8)
-            .and_then(|n| planes.checked_add(n))
-            .ok_or_else(|| resource("fitted retained metadata overflow"))
-    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -207,55 +174,9 @@ pub struct StratLgbmResearch {
     windows: Vec<StratResearchWindow>,
     feature_names: Vec<String>,
     estimated_allocation_bytes: usize,
-    legacy_origin: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl StratLgbmResearch {
-    /// Crate-internal constructor for legacy W2 library/catalog research flows.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "legacy W2 research constructor wires all sealed fields without inherent impls in legacy/"
-    )]
-    pub(crate) fn from_legacy_parts(
-        fitted: FittedScores,
-        baseline: StratPreview,
-        library_selection: Option<serde_json::Value>,
-        catalog_selection: Option<serde_json::Value>,
-        values: Vec<f64>,
-        missing: Vec<Option<MissingReason>>,
-        label: LabelPanelEvidence,
-        parameters: serde_json::Value,
-        windows: Vec<StratResearchWindow>,
-        feature_names: Vec<String>,
-        estimated_allocation_bytes: usize,
-        legacy_origin: Option<Arc<dyn Any + Send + Sync>>,
-    ) -> Self {
-        Self {
-            fitted,
-            baseline,
-            library_selection,
-            catalog_selection,
-            values,
-            missing,
-            label,
-            parameters,
-            windows,
-            feature_names,
-            estimated_allocation_bytes,
-            legacy_origin,
-        }
-    }
-
-    pub(crate) fn fitted(&self) -> &FittedScores {
-        &self.fitted
-    }
-
-    pub(crate) fn legacy_origin<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.legacy_origin
-            .as_ref()
-            .and_then(|arc| arc.downcast_ref::<T>())
-    }
-
     pub fn fitted_dates(&self) -> &[TradingDate] {
         &self.fitted.dates
     }
@@ -270,9 +191,6 @@ impl StratLgbmResearch {
     }
     pub fn baseline(&self) -> &StratPreview {
         &self.baseline
-    }
-    pub fn has_native_library_origin(&self) -> bool {
-        self.legacy_origin.is_some()
     }
     pub fn values(&self) -> &[f64] {
         &self.values
@@ -407,36 +325,6 @@ fn resolve_lgbm_feature_names(
             })
             .collect(),
     }
-}
-
-pub(crate) fn lgbm_declaration(
-    cadence: usize,
-    trees: usize,
-    model_bytes: usize,
-) -> Result<LgbmTrainingDecl, LabError> {
-    let mut parameters: BTreeMap<String, String> = [
-        ("objective", "regression"),
-        ("metric", "l2"),
-        ("boosting_type", "gbdt"),
-        ("num_leaves", "7"),
-        ("max_depth", "3"),
-        ("learning_rate", "0.05"),
-        ("min_data_in_leaf", "20"),
-        ("feature_fraction", "1.0"),
-        ("bagging_fraction", "1.0"),
-        ("bagging_freq", "0"),
-        ("lambda_l1", "0.0"),
-        ("lambda_l2", "0.0"),
-        ("max_bin", "255"),
-        ("deterministic", "true"),
-        ("force_col_wise", "true"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.into(), value.into()))
-    .collect();
-    parameters.insert("n_estimators".into(), trees.to_string());
-    LgbmTrainingDecl::new(cadence, parameters, 17, 1, 32, 4 * 1024 * 1024, model_bytes)
-        .map_err(LabError::Strat)
 }
 
 /// Run walk-forward LightGBM with default options.
@@ -833,7 +721,6 @@ pub fn research_lgbm_with_options(
         baseline,
         library_selection: None,
         catalog_selection: None,
-        legacy_origin: None,
         values,
         missing,
         label: evaluated_label.evidence,

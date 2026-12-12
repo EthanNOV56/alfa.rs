@@ -35,7 +35,6 @@
 pub mod alpha;
 pub mod domain_ids;
 pub mod governance;
-pub mod legacy;
 pub mod market;
 pub mod trading;
 

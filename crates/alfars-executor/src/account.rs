@@ -61,14 +61,6 @@ impl Account {
             .unwrap_or_else(std::sync::PoisonError::into_inner) // prod-check: allow-poison-recover
     }
 
-    pub(crate) fn try_state_snapshot(&self) -> Result<AccountState, ExecError> {
-        Ok(self.lock_state()?.clone())
-    }
-
-    pub(crate) fn state_snapshot_recover(&self) -> AccountState {
-        self.lock_state_recover().clone()
-    }
-
     /// Set starting cash and NAV balance (`amount` in account currency).
     pub fn seed_cash(&self, amount: f64) {
         let mut st = self.lock_state_recover();

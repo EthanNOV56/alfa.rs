@@ -143,27 +143,6 @@ pub(crate) fn full_pit_snapshot(
     required_pit_snapshot(query, root, &logical, false)
 }
 
-/// Checked sum over workspace budget terms.
-pub(crate) fn workspace_sum(parts: &[u64]) -> Result<u64, DataError> {
-    parts
-        .iter()
-        .try_fold(0_u64, |sum, n| sum.checked_add(*n))
-        .ok_or_else(|| coverage_error("coverage workspace overflow"))
-}
-
-/// Admit a minimum workspace requirement against a caller budget grant.
-pub(crate) fn workspace_admit(phase: &str, minimum: u64, grant: u64) -> Result<(), DataError> {
-    if minimum > grant {
-        return Err(DataError::ResourceLimit {
-            detail: format!(
-                "coverage workspace phase={phase} minimum={minimum} grant={grant} shortfall={}",
-                minimum - grant,
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// Inspect Parquet footer metadata to derive `(row_count, conservative_allocation_bound)`.
 pub(crate) fn file_allocation(path: &Path, role: &str, cap: u64) -> Result<(u64, u64), DataError> {
     if !path.is_file() {

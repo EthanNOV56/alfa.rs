@@ -2,9 +2,7 @@
 //!
 //! Zero legacy dependencies: consumes flat row-major slices (`w`, `close`,
 //! `execution_price`, `tradable_state`), `MatrixCostDecl`, `RebalanceSchedule`,
-//! and `TradableState`. Legacy controlled-session / share-exchange callers in
-//! `crate::legacy::serial_matrix` attach via `pub(crate)` hook traits with zero
-//! kernel duplication.
+//! and `TradableState`.
 
 use crate::cost::MatrixCostDecl;
 use crate::error::ExecError;
@@ -12,7 +10,7 @@ use crate::nav_account::RebalanceSchedule;
 use crate::tradability::TradableState;
 
 /// ΣW = 1 assembly tolerance: relative 1e-6 against target 1.
-pub(crate) const SIGMA_W_REL_TOL: f64 = 1e-6;
+const SIGMA_W_REL_TOL: f64 = 1e-6;
 
 /// Sizing-price timing mode for stateless T2 long-only slice execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -81,72 +79,7 @@ pub struct SignedFactorKernelOutput {
     pub unexecuted_target_residual_exposure: Vec<f64>,
 }
 
-/// Crate-internal hook allowing `crate::legacy::serial_matrix` to inject
-/// share-exchange corporate-action transitions without duplicating the signed loop.
-pub(crate) trait SignedShareExchangeHook {
-    fn start_row(
-        &mut self,
-        t: usize,
-        position: &mut [f64],
-        last_real_mark: &mut [Option<f64>],
-        booksize: f64,
-    ) -> Result<(), ExecError>;
-    fn converted(&self, i: usize) -> bool;
-    fn pinned_exposure(&self, booksize: f64) -> Result<(f64, f64), ExecError>;
-    fn end_row(
-        &mut self,
-        t: usize,
-        position: &mut [f64],
-        last_real_mark: &[Option<f64>],
-    ) -> Result<(), ExecError>;
-    fn terminal_pnl(&self, t: usize) -> f64;
-}
-
-/// Crate-internal hook allowing `crate::legacy::serial_matrix` to attach
-/// controlled corporate-action runtime state without duplicating the T2 loop.
-pub(crate) trait T2ControlledEventHook {
-    fn begin(
-        &mut self,
-        t: usize,
-        position: &mut [f64],
-        close: &[f64],
-        state: &[TradableState],
-    ) -> Result<(), ExecError>;
-    fn reference(&self) -> &[f64];
-    fn locked_quantity(&self) -> &[f64];
-    fn locked_value(&self) -> &[f64];
-    fn pending_value(&self) -> &[f64];
-    fn target_allowed(&self, i: usize, weight: f64) -> Result<(), ExecError>;
-    fn closing_price(&self, i: usize, close: f64, state: TradableState) -> Result<f64, ExecError>;
-    fn end(
-        &mut self,
-        t: usize,
-        position: &mut [f64],
-        close: &[f64],
-        state: &[TradableState],
-    ) -> Result<(), ExecError>;
-    fn event_pnl(&self) -> f64;
-}
-
-/// Crate-internal trace recorder hook for controlled T2 sessions.
-pub(crate) trait T2TraceHook {
-    fn record_step_inputs(&mut self, targets: &[f64], previous_weights: &[f64]);
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "controlled trace captures all per-day step outputs atomically"
-    )]
-    fn record_step_outputs(
-        &mut self,
-        positions: &[f64],
-        deltas: &[f64],
-        opening_value: f64,
-        buy_notional: f64,
-        sell_notional: f64,
-        gross_pnl: f64,
-    );
-}
-
-pub(crate) fn exec_vec<T>(capacity: usize, name: &str) -> Result<Vec<T>, ExecError> {
+fn exec_vec<T>(capacity: usize, name: &str) -> Result<Vec<T>, ExecError> {
     let mut values = Vec::new();
     values.try_reserve_exact(capacity).map_err(|_| {
         ExecError::ResourceLimit(format!("{name} allocation failed for {capacity} items"))
@@ -154,43 +87,10 @@ pub(crate) fn exec_vec<T>(capacity: usize, name: &str) -> Result<Vec<T>, ExecErr
     Ok(values)
 }
 
-pub(crate) fn exec_filled<T: Clone>(
-    length: usize,
-    value: T,
-    name: &str,
-) -> Result<Vec<T>, ExecError> {
+fn exec_filled<T: Clone>(length: usize, value: T, name: &str) -> Result<Vec<T>, ExecError> {
     let mut values = exec_vec(length, name)?;
     values.resize(length, value);
     Ok(values)
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal signed-factor validator checks all flat input slices and shape invariants together"
-)]
-pub(crate) fn validate_signed_factor_inputs(
-    w: &[f64],
-    row_states: &[WeightRowState],
-    close: &[f64],
-    execution_price: &[f64],
-    tradable_state: &[TradableState],
-    n: usize,
-    n_assets: usize,
-    cost: &MatrixCostDecl,
-    caliber: FixedBooksizeAdditive,
-) -> Result<usize, ExecError> {
-    validate_signed_factor_inputs_with_mode(
-        w,
-        row_states,
-        close,
-        execution_price,
-        tradable_state,
-        n,
-        n_assets,
-        cost,
-        caliber,
-        true,
-    )
 }
 
 #[allow(
@@ -354,8 +254,6 @@ pub fn serial_matrix_signed_factor_writeoff_with_schedule_and_skip(
         daily_costs,
         schedule,
         caliber,
-        None,
-        true,
         true,
         skip_rebalance,
     )
@@ -393,8 +291,6 @@ pub fn serial_matrix_signed_general_writeoff(
         daily_costs,
         schedule,
         caliber,
-        None,
-        true,
         false,
         skip_rebalance,
     )
@@ -404,7 +300,7 @@ pub fn serial_matrix_signed_general_writeoff(
     clippy::too_many_arguments,
     reason = "internal signed-factor serial kernel threads flat market/weight/state slices directly"
 )]
-pub(crate) fn serial_matrix_signed_factor_core(
+fn serial_matrix_signed_factor_core(
     w: &[f64],
     row_states: &[WeightRowState],
     close: &[f64],
@@ -416,8 +312,6 @@ pub(crate) fn serial_matrix_signed_factor_core(
     daily_costs: Option<&[MatrixCostDecl]>,
     schedule: &RebalanceSchedule,
     caliber: FixedBooksizeAdditive,
-    mut exchanges: Option<&mut dyn SignedShareExchangeHook>,
-    writeoff_delisted: bool,
     strict_sleeves: bool,
     skip_rebalance: Option<&[bool]>,
 ) -> Result<SignedFactorKernelOutput, ExecError> {
@@ -501,20 +395,10 @@ pub(crate) fn serial_matrix_signed_factor_core(
         let state_row = &tradable_state[offset..offset + n_assets];
         let active = row_states[t] == WeightRowState::Active;
 
-        if let Some(events) = exchanges.as_deref_mut() {
-            events.start_row(t, &mut position, &mut last_real_mark, booksize)?;
-        }
-
         for i in 0..n_assets {
             requested_target[i] = position[i];
             target[i] = position[i];
             blocked[i] = false;
-            if exchanges.as_ref().is_some_and(|events| events.converted(i)) {
-                requested_target[i] = 0.0;
-                target[i] = 0.0;
-                blocked[i] = true;
-                continue;
-            }
             let current_real = matches!(
                 state_row[i],
                 TradableState::Normal | TradableState::LimitUp | TradableState::LimitDown
@@ -542,8 +426,7 @@ pub(crate) fn serial_matrix_signed_factor_core(
                 TradableState::OutsideParticipation | TradableState::Delisted
             ) && (position[i] != 0.0 || w_row[i] != 0.0)
             {
-                let writeoff = writeoff_delisted
-                    && matches!(state_row[i], TradableState::Delisted)
+                let writeoff = matches!(state_row[i], TradableState::Delisted)
                     && w_row[i] == 0.0
                     && position[i] != 0.0
                     && last_real_mark[i].is_some();
@@ -593,9 +476,6 @@ pub(crate) fn serial_matrix_signed_factor_core(
 
         if act {
             for i in 0..n_assets {
-                if exchanges.as_ref().is_some_and(|events| events.converted(i)) {
-                    continue;
-                }
                 if matches!(state_row[i], TradableState::Suspended) {
                     requested_target[i] = position[i];
                     blocked[i] = true;
@@ -617,9 +497,6 @@ pub(crate) fn serial_matrix_signed_factor_core(
 
             let mut pinned_long = 0.0;
             let mut pinned_short = 0.0;
-            if let Some(events) = exchanges.as_ref() {
-                (pinned_long, pinned_short) = events.pinned_exposure(booksize)?;
-            }
             let mut unblocked_long_target = 0.0;
             let mut unblocked_short_target = 0.0;
             let mut target_long_budget = 0.0;
@@ -687,10 +564,7 @@ pub(crate) fn serial_matrix_signed_factor_core(
         }
 
         for i in 0..n_assets {
-            if exchanges.as_ref().is_some_and(|events| events.converted(i)) {
-                continue;
-            }
-            if writeoff_delisted && matches!(state_row[i], TradableState::Delisted) {
+            if matches!(state_row[i], TradableState::Delisted) {
                 if position[i] != 0.0 {
                     let mark = last_real_mark[i].ok_or_else(|| {
                         ExecError::Internal(format!(
@@ -758,43 +632,11 @@ pub(crate) fn serial_matrix_signed_factor_core(
             realized_exposure[offset + i] = actual_exposure;
             residual_exposure[offset + i] = requested_exposure - actual_exposure;
         }
-        if let Some(events) = exchanges.as_deref_mut() {
-            events.end_row(t, &mut position, &last_real_mark)?;
-            for i in 0..n_assets {
-                ending_position[offset + i] = position[i];
-                if events.converted(i) {
-                    realized_exposure[offset + i] = 0.0;
-                    residual_exposure[offset + i] = target_exposure[offset + i];
-                }
-            }
-        }
         gross_pnl[t] = holding_pnl[t] + trade_pnl[t];
-        if let Some(events) = exchanges.as_ref() {
-            gross_pnl[t] += events.terminal_pnl(t);
-        }
         net_pnl[t] = gross_pnl[t] - commission[t] - slippage[t];
         returns[t] = net_pnl[t] / booksize;
         cumulative_return += returns[t];
         normalized_wealth[t] = 1.0 + cumulative_return;
-        if exchanges.is_some()
-            && [
-                holding_pnl[t],
-                trade_pnl[t],
-                gross_pnl[t],
-                commission[t],
-                slippage[t],
-                net_pnl[t],
-                returns[t],
-                normalized_wealth[t],
-                executed_turnover[t],
-            ]
-            .iter()
-            .any(|value| !value.is_finite())
-        {
-            return Err(ExecError::Internal(format!(
-                "share exchange: non-finite row arithmetic at {t}"
-            )));
-        }
     }
 
     Ok(SignedFactorKernelOutput {
@@ -855,11 +697,6 @@ pub fn serial_matrix_t2_slice(
         epsilon,
         sigma_w_waiver,
         same_day_execution_declared,
-        1.0,
-        None,
-        None,
-        None,
-        None,
         None,
         skip_rebalance,
     )
@@ -907,11 +744,6 @@ pub fn serial_matrix_t2_slice_gross(
         epsilon,
         sigma_w_waiver,
         same_day_execution_declared,
-        1.0,
-        None,
-        None,
-        None,
-        None,
         Some((&mut gross_ret, &mut gross_pnl)),
         skip_rebalance,
     )?;
@@ -922,14 +754,11 @@ pub fn serial_matrix_t2_slice_gross(
     })
 }
 
-pub(crate) type ControlledDecisionCallback<'a> =
-    dyn FnMut(usize, &[f64]) -> Result<Vec<f64>, ExecError> + 'a;
-
 #[allow(
     clippy::too_many_arguments,
     reason = "internal T2 serial matrix loop threads flat market/weight/cost/skip slices directly"
 )]
-pub(crate) fn serial_matrix_t2_core(
+fn serial_matrix_t2_core(
     w: &[f64],
     close: &[f64],
     sizing_price: Option<&[f64]>,
@@ -945,11 +774,6 @@ pub(crate) fn serial_matrix_t2_core(
     epsilon: f64,
     sigma_w_waiver: bool,
     same_day_execution_declared: bool,
-    booksize: f64,
-    mut decision: Option<&mut ControlledDecisionCallback<'_>>,
-    mut trace: Option<&mut dyn T2TraceHook>,
-    mut carry: Option<(&mut Vec<f64>, &mut f64)>,
-    mut events: Option<&mut dyn T2ControlledEventHook>,
     mut gross_out: Option<(&mut Vec<f64>, &mut Vec<f64>)>,
     skip_rebalance: Option<&[bool]>,
 ) -> Result<SerialMatrixOutput, ExecError> {
@@ -1063,11 +887,7 @@ pub(crate) fn serial_matrix_t2_core(
     } else {
         warmup_days.max(1)
     };
-    for (t, row) in w
-        .chunks_exact(n_assets)
-        .enumerate()
-        .filter(|_| decision.is_none())
-    {
+    for (t, row) in w.chunks_exact(n_assets).enumerate() {
         let mut sum = 0.0;
         let mut nonzero = 0usize;
         for (i, v) in row.iter().enumerate() {
@@ -1101,107 +921,39 @@ pub(crate) fn serial_matrix_t2_core(
             )));
         }
     }
-    let close_f = if events.is_some() {
-        close.to_vec()
-    } else {
-        forward_fill(close, close, n, n_assets, "close")?
-    };
-    let exec_f = if events.is_some() {
-        execution_price.to_vec()
-    } else {
-        forward_fill(execution_price, close, n, n_assets, "execution_price")?
-    };
+    let close_f = forward_fill(close, close, n, n_assets, "close")?;
+    let exec_f = forward_fill(execution_price, close, n, n_assets, "execution_price")?;
     let sizing_f = match sizing_price {
-        Some(s) if !continuous => {
-            if events.is_some() {
-                s.to_vec()
-            } else {
-                forward_fill(s, close, n, n_assets, "sizing_price")?
-            }
-        }
+        Some(s) if !continuous => forward_fill(s, close, n, n_assets, "sizing_price")?,
         _ => exec_f.clone(),
     };
 
+    const BOOKSIZE: f64 = 1.0;
     let mut ret = vec![0.0; n];
     let mut pnl = vec![0.0; n];
     let mut turnover = vec![0.0; n];
-    let mut position = carry
-        .as_ref()
-        .map_or_else(|| vec![0.0; n_assets], |(p, _)| (*p).clone());
-    let mut equity_prev = carry.as_ref().map_or(0.0, |(_, e)| **e);
+    let mut position = vec![0.0; n_assets];
+    let mut equity_prev = 0.0;
     let mut delta = vec![0.0; n_assets];
     let mut holding_w = vec![0.0; n_assets];
     let mut blocked = vec![false; n_assets];
     for t in 0..n {
         let row = t * n_assets;
-        let static_row = &w[row..row + n_assets];
+        let w_row = &w[row..row + n_assets];
         let s_row = &sizing_f[row..row + n_assets];
         let x_row = &exec_f[row..row + n_assets];
         let c_row = &close_f[row..row + n_assets];
         let st_row = &tradable_state[row..row + n_assets];
 
-        if let Some(event) = events.as_deref_mut() {
-            event.begin(t, &mut position, c_row, st_row)?;
-        }
-        let s_row = events.as_ref().map_or(s_row, |event| event.reference());
-
         let mut equity_sizing = 0.0;
         for i in 0..n_assets {
-            if let Some(event) = events.as_ref() {
-                let free = position[i] - event.locked_quantity()[i];
-                if free != 0.0 {
-                    if !s_row[i].is_finite() || s_row[i] <= 0.0 {
-                        return Err(ExecError::Internal(
-                            "controlled holding lacks prior sizing mark".into(),
-                        ));
-                    }
-                    equity_sizing += free * s_row[i];
-                }
-                equity_sizing += event.locked_value()[i] + event.pending_value()[i];
-            } else {
-                equity_sizing += position[i] * s_row[i];
-            }
+            equity_sizing += position[i] * s_row[i];
         }
-        if equity_sizing == 0.0 {
-            equity_sizing = booksize;
-        }
-        if sigma_w_waiver {
-            equity_sizing = booksize;
+        if equity_sizing == 0.0 || sigma_w_waiver {
+            equity_sizing = BOOKSIZE;
         }
         for i in 0..n_assets {
-            holding_w[i] = if let Some(event) = events.as_ref() {
-                let free = position[i] - event.locked_quantity()[i];
-                let value = if free == 0.0 { 0.0 } else { free * s_row[i] };
-                (value + event.locked_value()[i] + event.pending_value()[i]) / equity_sizing
-            } else {
-                position[i] * s_row[i] / equity_sizing
-            };
-        }
-
-        let dynamic_row;
-        let w_row = if let Some(callback) = decision.as_deref_mut() {
-            if t >= eff_warmup {
-                dynamic_row = callback(t, &holding_w)?;
-                if dynamic_row.len() != n_assets
-                    || dynamic_row.iter().any(|v| !v.is_finite() || *v < 0.0)
-                    || (dynamic_row.iter().sum::<f64>() - 1.0).abs() > SIGMA_W_REL_TOL
-                {
-                    return Err(ExecError::Internal("invalid controlled target row".into()));
-                }
-                &dynamic_row
-            } else {
-                static_row
-            }
-        } else {
-            static_row
-        };
-        if let Some(event) = events.as_ref() {
-            for (i, &weight) in w_row.iter().enumerate() {
-                event.target_allowed(i, weight)?;
-            }
-        }
-        if let Some(audit) = trace.as_deref_mut() {
-            audit.record_step_inputs(w_row, &holding_w);
+            holding_w[i] = position[i] * s_row[i] / equity_sizing;
         }
 
         let skip_today = skip_rebalance.is_some_and(|s| s[t]);
@@ -1234,34 +986,7 @@ pub(crate) fn serial_matrix_t2_core(
         }
         if act {
             for i in 0..n_assets {
-                let raw_budget = equity_sizing;
-                let raw_delta = if let Some(event) = events.as_ref() {
-                    let free = position[i] - event.locked_quantity()[i];
-                    let free_w = (w_row[i]
-                        - (event.locked_value()[i] + event.pending_value()[i]) / equity_sizing)
-                        .max(0.0);
-                    if (free != 0.0 || free_w != 0.0) && (!s_row[i].is_finite() || s_row[i] <= 0.0)
-                    {
-                        return Err(ExecError::Internal(
-                            "controlled target lacks prior sizing observation".into(),
-                        ));
-                    }
-                    if st_row[i] == TradableState::Suspended || (free == 0.0 && free_w == 0.0) {
-                        0.0
-                    } else {
-                        if matches!(
-                            st_row[i],
-                            TradableState::Delisted | TradableState::OutsideParticipation
-                        ) {
-                            return Err(ExecError::Internal(
-                                "controlled target/holding has unavailable market state".into(),
-                            ));
-                        }
-                        free_w * raw_budget / s_row[i] - free
-                    }
-                } else {
-                    w_row[i] * raw_budget / s_row[i] - position[i]
-                };
+                let raw_delta = w_row[i] * equity_sizing / s_row[i] - position[i];
                 blocked[i] = matches!(st_row[i], TradableState::Suspended)
                     || (matches!(st_row[i], TradableState::LimitUp) && raw_delta > 0.0)
                     || (matches!(st_row[i], TradableState::LimitDown) && raw_delta < 0.0);
@@ -1271,16 +996,7 @@ pub(crate) fn serial_matrix_t2_core(
             let mut sum_w_tradable = 0.0;
             for i in 0..n_assets {
                 sum_w_all += w_row[i];
-                if let Some(event) = events.as_ref() {
-                    let lock_w =
-                        (event.locked_value()[i] + event.pending_value()[i]) / equity_sizing;
-                    h_b += lock_w;
-                    if blocked[i] {
-                        h_b += holding_w[i] - lock_w;
-                    } else {
-                        sum_w_tradable += (w_row[i] - lock_w).max(0.0);
-                    }
-                } else if blocked[i] {
+                if blocked[i] {
                     h_b += holding_w[i];
                 } else {
                     sum_w_tradable += w_row[i];
@@ -1291,12 +1007,7 @@ pub(crate) fn serial_matrix_t2_core(
                     if blocked[i] {
                         continue;
                     }
-                    if let Some(event) = events.as_ref() {
-                        let free = position[i] - event.locked_quantity()[i];
-                        if free != 0.0 {
-                            delta[i] = -free;
-                        }
-                    } else if position[i] != 0.0 {
+                    if position[i] != 0.0 {
                         delta[i] = -position[i];
                     }
                 }
@@ -1307,20 +1018,8 @@ pub(crate) fn serial_matrix_t2_core(
                         if blocked[i] {
                             continue;
                         }
-                        if let Some(event) = events.as_ref() {
-                            let free = position[i] - event.locked_quantity()[i];
-                            let free_w = (w_row[i]
-                                - (event.locked_value()[i] + event.pending_value()[i])
-                                    / equity_sizing)
-                                .max(0.0);
-                            if free == 0.0 && free_w == 0.0 {
-                                continue;
-                            }
-                            delta[i] = free_w * scale * equity_sizing / s_row[i] - free;
-                        } else {
-                            let target_shares = w_row[i] * scale * equity_sizing / s_row[i];
-                            delta[i] = target_shares - position[i];
-                        }
+                        let target_shares = w_row[i] * scale * equity_sizing / s_row[i];
+                        delta[i] = target_shares - position[i];
                     }
                 }
             }
@@ -1342,11 +1041,6 @@ pub(crate) fn serial_matrix_t2_core(
         let mut buy_notional = 0.0;
         let mut sell_notional = 0.0;
         for i in 0..n_assets {
-            if events.is_some() && delta[i] != 0.0 && (!x_row[i].is_finite() || x_row[i] <= 0.0) {
-                return Err(ExecError::Internal(
-                    "controlled fill lacks execution observation".into(),
-                ));
-            }
             if delta[i] > 0.0 {
                 buy_notional += delta[i] * x_row[i];
             } else if delta[i] < 0.0 {
@@ -1363,35 +1057,17 @@ pub(crate) fn serial_matrix_t2_core(
         if t > 0 {
             let c_prev = &close_f[row - n_assets..row];
             for i in 0..n_assets {
-                if let Some(event) = events.as_ref() {
-                    let free = position[i] - event.locked_quantity()[i];
-                    if free != 0.0 {
-                        holding_pnl += free
-                            * (event.closing_price(i, c_row[i], st_row[i])? - event.reference()[i]);
-                    }
-                } else {
-                    holding_pnl += position[i] * (c_row[i] - c_prev[i]);
-                }
+                holding_pnl += position[i] * (c_row[i] - c_prev[i]);
             }
         }
         let mut trade_pnl = 0.0;
         for i in 0..n_assets {
-            if let Some(event) = events.as_ref() {
-                if delta[i] != 0.0 {
-                    trade_pnl +=
-                        delta[i] * (event.closing_price(i, c_row[i], st_row[i])? - x_row[i]);
-                }
-            } else {
-                trade_pnl += delta[i] * (c_row[i] - x_row[i]);
-            }
+            trade_pnl += delta[i] * (c_row[i] - x_row[i]);
         }
         pnl[t] = holding_pnl + trade_pnl - buy_cost - sell_cost;
 
-        let zero_position = position.iter().all(|p| *p == 0.0)
-            && events
-                .as_ref()
-                .is_none_or(|event| event.pending_value().iter().all(|p| *p == 0.0));
-        let open_asset = if zero_position { booksize } else { equity_prev };
+        let zero_position = position.iter().all(|p| *p == 0.0);
+        let open_asset = if zero_position { BOOKSIZE } else { equity_prev };
         if open_asset < epsilon {
             ret[t] = 0.0;
             turnover[t] = 0.0;
@@ -1399,9 +1075,7 @@ pub(crate) fn serial_matrix_t2_core(
             ret[t] = pnl[t] / open_asset;
             let mut traded = 0.0;
             for i in 0..n_assets {
-                if events.is_none() || delta[i] != 0.0 {
-                    traded += (delta[i] * x_row[i]).abs();
-                }
+                traded += (delta[i] * x_row[i]).abs();
             }
             turnover[t] = traded / open_asset;
         }
@@ -1409,67 +1083,18 @@ pub(crate) fn serial_matrix_t2_core(
         let mut equity = 0.0;
         for i in 0..n_assets {
             position[i] += delta[i];
+            equity += position[i] * c_row[i];
         }
-        if let Some(event) = events.as_deref_mut() {
-            event.end(t, &mut position, c_row, st_row)?;
-        }
-        for i in 0..n_assets {
-            if let Some(event) = events.as_ref() {
-                let free = position[i] - event.locked_quantity()[i];
-                if free != 0.0 {
-                    equity += free * event.closing_price(i, c_row[i], st_row[i])?;
-                }
-                equity += event.locked_value()[i] + event.pending_value()[i];
-            } else {
-                equity += position[i] * c_row[i];
-            }
-        }
-        let event_pnl = events.as_ref().map_or(0.0, |event| event.event_pnl());
-        let gross_pnl_t = if event_pnl == 0.0 {
-            holding_pnl + trade_pnl
-        } else {
-            holding_pnl + trade_pnl + event_pnl
-        };
-        if event_pnl != 0.0 {
-            pnl[t] = gross_pnl_t - buy_cost - sell_cost;
-            if open_asset >= epsilon {
-                ret[t] = pnl[t] / open_asset;
-            }
-        }
+        let gross_pnl_t = holding_pnl + trade_pnl;
         if let Some((gross_ret_buf, gross_pnl_buf)) = gross_out.as_mut() {
-            let g_pnl = gross_pnl_t - 0.0 - 0.0;
-            gross_pnl_buf[t] = g_pnl;
+            gross_pnl_buf[t] = gross_pnl_t;
             gross_ret_buf[t] = if open_asset < epsilon {
                 0.0
             } else {
-                g_pnl / open_asset
+                gross_pnl_t / open_asset
             };
         }
-        if let Some(audit) = trace.as_deref_mut() {
-            if position.iter().any(|v| !v.is_finite() || *v < 0.0)
-                || !equity.is_finite()
-                || !pnl[t].is_finite()
-                || !ret[t].is_finite()
-                || !turnover[t].is_finite()
-            {
-                return Err(ExecError::Internal(
-                    "invalid controlled execution accounting".into(),
-                ));
-            }
-            audit.record_step_outputs(
-                &position,
-                &delta,
-                open_asset,
-                buy_notional,
-                sell_notional,
-                gross_pnl_t,
-            );
-        }
         equity_prev = equity;
-    }
-    if let Some((carry_positions, carry_equity)) = carry.as_mut() {
-        **carry_positions = position;
-        **carry_equity = equity_prev;
     }
     Ok(SerialMatrixOutput { ret, pnl, turnover })
 }

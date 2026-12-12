@@ -609,14 +609,6 @@ impl TushareHiveSource {
             .ok_or_else(|| self.source_error("Tushare prerequisites have no observation time"))
     }
 
-    pub(crate) fn root_path(&self) -> &std::path::Path {
-        &self.root
-    }
-
-    pub(crate) fn source_error_msg(&self, detail: impl Into<String>) -> DataError {
-        self.source_error(detail)
-    }
-
     pub(crate) fn observation_snapshot(
         &self,
         state: &FetchState,

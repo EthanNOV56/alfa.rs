@@ -79,10 +79,6 @@ impl FactorValueRecord {
         &self.panel
     }
 
-    pub(crate) fn panel_wire_mut(&mut self) -> &mut PanelWire {
-        &mut self.panel
-    }
-
     pub fn estimated_heap_bytes(&self) -> u64 {
         let cells = self.panel.values.capacity().max(self.panel.values.len()) as u64;
         let cell_bytes = cells.saturating_mul(
@@ -698,13 +694,6 @@ impl FactorValueRecord {
             ));
         }
         Ok(record)
-    }
-
-    pub(crate) fn validate_decoded_stage_cache(
-        self,
-        registry: &DatasetRegistry,
-    ) -> Result<Self, DataError> {
-        self.validate_decoded(Some(registry), true)
     }
 
     pub fn id(&self) -> u64 {

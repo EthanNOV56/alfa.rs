@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use rayon::prelude::*;
-
 use crate::error::LabError;
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
@@ -82,10 +80,6 @@ impl Workers {
             },
         };
         Ok(Self(wanted.min(available).max(1)))
-    }
-
-    pub(crate) fn from_env() -> Result<Self, LabError> {
-        Self::resolve(None, false)
     }
 
     pub(crate) fn capped(self, max_jobs: usize) -> Self {
@@ -197,35 +191,6 @@ impl ResearchPool {
         }
         self.peak_grant.fetch_max(total, Ordering::Relaxed);
         Ok(width)
-    }
-
-    pub(crate) fn map<T: Send>(
-        &self,
-        costs: &[u64],
-        job: impl Fn(usize, u64) -> T + Sync + Send,
-    ) -> Result<Vec<T>, LabError> {
-        let width = self.width(costs)?;
-        let evaluate = |i: usize| {
-            let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-            self.peak_active.fetch_max(count, Ordering::SeqCst);
-            struct Active<'a>(&'a AtomicUsize);
-            impl Drop for Active<'_> {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-            let _active = Active(&self.active);
-            // width() already checked this sum and every concurrent grant.
-            job(i, self.shared + self.overhead + costs[i])
-        };
-        Ok(match &self.pool {
-            Some(pool) => pool.install(|| (0..width).into_par_iter().map(evaluate).collect()),
-            None => (0..width).map(evaluate).collect(),
-        })
-    }
-
-    pub(crate) fn overhead(&self) -> u64 {
-        self.overhead
     }
 
     /// Keep whole grants until ordered consumption has dropped each result.

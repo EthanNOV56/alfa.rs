@@ -18,7 +18,6 @@
 )]
 
 pub mod error;
-pub mod legacy;
 pub mod lgbm;
 pub mod linear;
 pub mod online;

@@ -10,8 +10,6 @@ repository.workspace = true
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
-alfars-data.workspace = true
-alfars-executor.workspace = true
 alfars-finmath.workspace = true
 chrono.workspace = true
 serde.workspace = true

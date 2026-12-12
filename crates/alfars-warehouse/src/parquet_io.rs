@@ -1,8 +1,8 @@
 //! Synchronous Arrow/Parquet codecs for artifacts, query-index nodes, batches,
-//! commits, orphan snapshots, and bounded execution readers (zero `tokio`, zero `sha2`).
+//! commits, and orphan snapshots (zero `tokio`, zero `sha2`).
 
 use std::collections::HashMap;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,16 +21,15 @@ use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchR
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use parquet::file::serialized_reader::SerializedFileReader;
 
 use crate::fs_adapter::{WarehouseFile, create_file, open_file};
 use crate::types::{
-    ARTIFACT_CHUNK_BYTES, ArtifactWriteContext, CanonicalArtifactEncoder, FamilyQueryIndexEntry,
-    FamilyQueryIndexKind, FamilyQueryIndexNode, FamilyQueryIndexNodeEncoder, QUERY_INDEX_FANOUT,
+    ArtifactWriteContext, CanonicalArtifactEncoder, FamilyQueryIndexEntry, FamilyQueryIndexKind,
+    FamilyQueryIndexNode, FamilyQueryIndexNodeEncoder, QUERY_INDEX_FANOUT,
     WAREHOUSE_FORMAT_VERSION, WarehouseArtifactManifest, WarehouseBatch, WarehouseBatchCommit,
     WarehouseBatchTrigger, WarehouseEntityKind, WarehouseOrphanSnapshotEntry, WarehouseQueryRoots,
     WarehouseRow, fs_error, hex_digest, integrity, refuse_ungranted_execution_artifact,
-    sha256_digest, validate_nonempty_canonical, warehouse_id_error,
+    sha256_digest, warehouse_id_error,
 };
 
 pub(crate) const ARTIFACT_PARQUET_SCHEMA: &str = "alfars.factor-warehouse.artifact-parquet-1";
@@ -41,16 +40,8 @@ pub(crate) const BATCH_COMMIT_PARQUET_SCHEMA: &str =
 pub(crate) const ORPHAN_SNAPSHOT_PARQUET_SCHEMA: &str =
     "alfars.factor-warehouse.orphan-snapshot-parquet-1";
 
-pub(crate) enum WarehouseArtifactReaderSource {
-    Generic(ParquetRecordBatchReader),
-    Execution {
-        reader: SerializedFileReader<BoundedChunkFile>,
-        retained_decoder_heap: usize,
-    },
-}
-
 pub struct WarehouseArtifactReader {
-    reader: WarehouseArtifactReaderSource,
+    reader: ParquetRecordBatchReader,
     manifest: WarehouseArtifactManifest,
     first_writer: ArtifactWriteContext,
     next_chunk: u32,
@@ -65,90 +56,8 @@ impl WarehouseArtifactReader {
         &self.first_writer
     }
 
-    pub(crate) fn into_first_writer_context(self) -> ArtifactWriteContext {
-        self.first_writer
-    }
-
-    pub(crate) fn from_bounded_serialized(
-        reader: SerializedFileReader<BoundedChunkFile>,
-        retained_decoder_heap: usize,
-        manifest: WarehouseArtifactManifest,
-        first_writer: ArtifactWriteContext,
-    ) -> Self {
-        Self {
-            reader: WarehouseArtifactReaderSource::Execution {
-                reader,
-                retained_decoder_heap,
-            },
-            manifest,
-            first_writer,
-            next_chunk: 0,
-            current: io::Cursor::new(Vec::new()),
-            delivered: 0,
-            complete: Sha256Sink::new(),
-            finished: false,
-        }
-    }
-
-    pub(crate) fn execution_retained_decoder_heap(&self) -> Option<usize> {
-        match &self.reader {
-            WarehouseArtifactReaderSource::Execution {
-                retained_decoder_heap,
-                ..
-            } => Some(*retained_decoder_heap),
-            WarehouseArtifactReaderSource::Generic(_) => None,
-        }
-    }
-
     pub(crate) fn manifest(&self) -> &WarehouseArtifactManifest {
         &self.manifest
-    }
-
-    pub(crate) fn current_capacity(&self) -> usize {
-        self.current.get_ref().capacity()
-    }
-
-    fn read_execution_chunk(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let WarehouseArtifactReaderSource::Execution { reader, .. } = &self.reader else {
-            return Err(io::Error::other("execution reader source mismatch"));
-        };
-        loop {
-            drop(std::mem::take(self.current.get_mut()));
-            self.current.set_position(0);
-            if self.next_chunk as usize == self.manifest.ordered_chunk_hashes.len() {
-                self.finished = true;
-                if self.delivered != self.manifest.total_uncompressed_bytes
-                    || !digest_matches_hex(
-                        std::mem::take(&mut self.complete).finish().1,
-                        &self.manifest.complete_payload_sha256,
-                    )
-                {
-                    return Err(io::Error::other("execution reconstruction mismatch"));
-                }
-                return Ok(0);
-            }
-            let payload = read_bounded_artifact_group(
-                reader,
-                self.next_chunk as usize + 1,
-                &self.manifest,
-                &self.first_writer,
-            )
-            .map_err(|error| io::Error::other(error.to_string()))?;
-            self.complete.write_all(&payload)?;
-            self.delivered = self
-                .delivered
-                .checked_add(payload.len() as u64)
-                .ok_or_else(|| io::Error::other("execution payload length overflow"))?;
-            self.next_chunk = self
-                .next_chunk
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("execution chunk count overflow"))?;
-            self.current = io::Cursor::new(payload);
-            let read = self.current.read(output)?;
-            if read != 0 {
-                return Ok(read);
-            }
-        }
     }
 }
 
@@ -165,10 +74,7 @@ impl Read for WarehouseArtifactReader {
             if self.finished {
                 return Ok(0);
             }
-            let WarehouseArtifactReaderSource::Generic(reader) = &mut self.reader else {
-                return self.read_execution_chunk(buf);
-            };
-            let batch = match reader.next() {
+            let batch = match self.reader.next() {
                 Some(batch) => batch.map_err(|error| io::Error::other(error.to_string()))?,
                 None => {
                     self.finished = true;
@@ -216,311 +122,6 @@ impl Read for WarehouseArtifactReader {
             self.next_chunk += 1;
         }
     }
-}
-
-pub(crate) fn digest_matches_hex(digest: [u8; 32], expected: &str) -> bool {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let expected = expected.as_bytes();
-    expected.len() == 64
-        && digest.iter().enumerate().all(|(index, byte)| {
-            expected[2 * index] == HEX[usize::from(byte >> 4)]
-                && expected[2 * index + 1] == HEX[usize::from(byte & 15)]
-        })
-}
-
-pub(crate) fn bounded_fresh_vec<T>(count: usize) -> Result<Vec<T>, PersistenceError> {
-    let mut values = Vec::new();
-    values.try_reserve_exact(count).map_err(|_| {
-        PersistenceError::LimitExceeded(
-            "execution artifact exceeded its declared bounded allocation".into(),
-        )
-    })?;
-    Ok(values)
-}
-
-pub(crate) struct BoundedChunkFile {
-    pub(crate) file: WarehouseFile,
-    pub(crate) maximum_span: usize,
-    pub(crate) physical_length: u64,
-}
-
-impl BoundedChunkFile {
-    fn clone_file(&self) -> io::Result<WarehouseFile> {
-        #[cfg(windows)]
-        {
-            self.file.clone_reader()
-        }
-        #[cfg(not(windows))]
-        {
-            self.file.try_clone()
-        }
-    }
-
-    fn checked_span(&self, start: u64, length: usize) -> parquet::errors::Result<()> {
-        let length_u64 = u64::try_from(length).map_err(|_| {
-            parquet::errors::ParquetError::General("execution read span overflow".into())
-        })?;
-        if length > self.maximum_span
-            || start
-                .checked_add(length_u64)
-                .is_none_or(|end| end > self.physical_length)
-        {
-            return Err(parquet::errors::ParquetError::General(
-                "execution read outside admitted span".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl parquet::file::reader::Length for BoundedChunkFile {
-    fn len(&self) -> u64 {
-        self.physical_length
-    }
-}
-
-impl parquet::file::reader::ChunkReader for BoundedChunkFile {
-    type T = BufReader<io::Take<WarehouseFile>>;
-
-    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
-        use std::io::{Seek, SeekFrom};
-        self.checked_span(start, 0)?;
-        let mut file = self.clone_file()?;
-        file.seek(SeekFrom::Start(start))?;
-        Ok(BufReader::with_capacity(
-            8192,
-            file.take((self.physical_length - start).min(45)),
-        ))
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
-        self.checked_span(start, length)?;
-        let mut output = bounded_fresh_vec(length).map_err(|_| {
-            parquet::errors::ParquetError::General("execution read reservation refused".into())
-        })?;
-        output.resize(length, 0);
-        #[cfg(windows)]
-        self.file.execution_read_exact_at(&mut output, start)?;
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut output, start)?;
-        #[cfg(not(any(windows, unix)))]
-        return Err(parquet::errors::ParquetError::General(
-            "execution native reads unavailable".into(),
-        ));
-        Ok(bytes::Bytes::from(output))
-    }
-}
-
-fn bounded_profile_error() -> PersistenceError {
-    PersistenceError::ResearchUnsupportedFormat(
-        "artifact file is outside the admitted execution carrier profile".into(),
-    )
-}
-
-fn bounded_limit() -> PersistenceError {
-    PersistenceError::LimitExceeded(
-        "execution artifact exceeded its declared bounded allocation".into(),
-    )
-}
-
-pub(crate) fn bounded_physical_type(column: usize) -> i64 {
-    match column {
-        0 | 11 | 12 => 1,
-        7 | 9 | 13 => 2,
-        _ => 6,
-    }
-}
-
-pub(crate) fn read_bounded_first_writer(
-    reader: &dyn parquet::file::reader::FileReader,
-) -> Result<ArtifactWriteContext, PersistenceError> {
-    let group = reader
-        .get_row_group(0)
-        .map_err(|_| bounded_profile_error())?;
-    let attempted_at_micros = read_bounded_integer_column(group.as_ref(), 9)?;
-    let code_git_hash = visit_bounded_byte_column(group.as_ref(), 10, |bytes| {
-        if bytes.is_empty() || bytes.len() > ARTIFACT_CHUNK_BYTES {
-            return Err(bounded_profile_error());
-        }
-        let text = std::str::from_utf8(bytes).map_err(|_| bounded_profile_error())?;
-        validate_nonempty_canonical(text, "execution first-writer code")?;
-        let mut copy = bounded_fresh_vec(bytes.len())?;
-        copy.extend_from_slice(bytes);
-        String::from_utf8(copy).map_err(|_| bounded_profile_error())
-    })?;
-    let context = ArtifactWriteContext {
-        attempted_at_micros,
-        code_git_hash,
-    };
-    context.validate()?;
-    Ok(context)
-}
-
-fn visit_bounded_byte_column<T>(
-    group: &dyn parquet::file::reader::RowGroupReader,
-    column: usize,
-    visit: impl FnOnce(&[u8]) -> Result<T, PersistenceError>,
-) -> Result<T, PersistenceError> {
-    use parquet::column::reader::ColumnReader;
-    let ColumnReader::ByteArrayColumnReader(mut reader) = group
-        .get_column_reader(column)
-        .map_err(|_| bounded_profile_error())?
-    else {
-        return Err(bounded_profile_error());
-    };
-    let mut values = bounded_fresh_vec(1)?;
-    let counts = reader
-        .read_records(1, None, None, &mut values)
-        .map_err(|_| bounded_profile_error())?;
-    if counts != (1, 1, 1) || values.len() != 1 {
-        return Err(bounded_profile_error());
-    }
-    visit(values[0].data())
-}
-
-fn read_bounded_integer_column(
-    group: &dyn parquet::file::reader::RowGroupReader,
-    column: usize,
-) -> Result<u64, PersistenceError> {
-    use parquet::column::reader::ColumnReader;
-    match group
-        .get_column_reader(column)
-        .map_err(|_| bounded_profile_error())?
-    {
-        ColumnReader::Int32ColumnReader(mut reader) => {
-            let mut values = bounded_fresh_vec(1)?;
-            let counts = reader
-                .read_records(1, None, None, &mut values)
-                .map_err(|_| bounded_profile_error())?;
-            if counts != (1, 1, 1) || values.len() != 1 {
-                return Err(bounded_profile_error());
-            }
-            Ok(u64::from(values[0] as u32))
-        }
-        ColumnReader::Int64ColumnReader(mut reader) => {
-            let mut values = bounded_fresh_vec(1)?;
-            let counts = reader
-                .read_records(1, None, None, &mut values)
-                .map_err(|_| bounded_profile_error())?;
-            if counts != (1, 1, 1) || values.len() != 1 {
-                return Err(bounded_profile_error());
-            }
-            Ok(values[0] as u64)
-        }
-        _ => Err(bounded_profile_error()),
-    }
-}
-
-pub(crate) fn read_bounded_artifact_group(
-    reader: &dyn parquet::file::reader::FileReader,
-    group_index: usize,
-    manifest: &WarehouseArtifactManifest,
-    context: &ArtifactWriteContext,
-) -> Result<Vec<u8>, PersistenceError> {
-    const EMPTY_HASH: &[u8] = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-    let chunks = manifest.ordered_chunk_hashes.len();
-    if group_index > chunks {
-        return Err(bounded_profile_error());
-    }
-    let length = usize::try_from(manifest.total_uncompressed_bytes).map_err(|_| bounded_limit())?;
-    let payload_length = if group_index == 0 {
-        0
-    } else {
-        let offset = (group_index - 1)
-            .checked_mul(ARTIFACT_CHUNK_BYTES)
-            .ok_or_else(bounded_limit)?;
-        length.saturating_sub(offset).min(ARTIFACT_CHUNK_BYTES)
-    };
-    let group = reader
-        .get_row_group(group_index)
-        .map_err(|_| bounded_profile_error())?;
-    let mut payload = Vec::new();
-    for column in 0..17 {
-        if matches!(bounded_physical_type(column), 1 | 2) {
-            let expected = match column {
-                0 => u64::from(WAREHOUSE_FORMAT_VERSION),
-                7 => manifest.total_uncompressed_bytes,
-                9 => context.attempted_at_micros,
-                11 => {
-                    if group_index == 0 {
-                        u64::from(u32::MAX)
-                    } else {
-                        (group_index - 1) as u64
-                    }
-                }
-                12 => chunks as u64,
-                13 => payload_length as u64,
-                _ => return Err(bounded_profile_error()),
-            };
-            if read_bounded_integer_column(group.as_ref(), column)? != expected {
-                return Err(PersistenceError::FingerprintMismatch);
-            }
-        } else {
-            visit_bounded_byte_column(group.as_ref(), column, |bytes| {
-                let expected = match column {
-                    1 => {
-                        if group_index == 0 {
-                            b"manifest".as_slice()
-                        } else {
-                            b"chunk".as_slice()
-                        }
-                    }
-                    2 => manifest.id.as_str().as_bytes(),
-                    3 => manifest.artifact_kind.as_bytes(),
-                    4 => manifest.semantic_version.as_bytes(),
-                    5 => manifest.storage_format.as_bytes(),
-                    6 => manifest.source_fingerprint.as_bytes(),
-                    8 => manifest.complete_payload_sha256.as_bytes(),
-                    10 => context.code_git_hash.as_bytes(),
-                    14 => {
-                        if group_index == 0 {
-                            let mut hashes = bytes.split(|byte| *byte == b'\n');
-                            for hash in &manifest.ordered_chunk_hashes {
-                                if hashes.next() != Some(hash.as_bytes()) {
-                                    return Err(PersistenceError::FingerprintMismatch);
-                                }
-                            }
-                            if hashes.next().is_some() {
-                                return Err(PersistenceError::FingerprintMismatch);
-                            }
-                        } else if !bytes.is_empty() {
-                            return Err(PersistenceError::FingerprintMismatch);
-                        }
-                        return Ok(());
-                    }
-                    15 => {
-                        if bytes.len() != payload_length {
-                            return Err(PersistenceError::FingerprintMismatch);
-                        }
-                        if group_index > 0
-                            && !digest_matches_hex(
-                                sha256_digest(bytes),
-                                &manifest.ordered_chunk_hashes[group_index - 1],
-                            )
-                        {
-                            return Err(PersistenceError::FingerprintMismatch);
-                        }
-                        payload = bounded_fresh_vec(bytes.len())?;
-                        payload.extend_from_slice(bytes);
-                        return Ok(());
-                    }
-                    16 => {
-                        if group_index == 0 {
-                            EMPTY_HASH
-                        } else {
-                            manifest.ordered_chunk_hashes[group_index - 1].as_bytes()
-                        }
-                    }
-                    _ => return Err(bounded_profile_error()),
-                };
-                if bytes != expected {
-                    return Err(PersistenceError::FingerprintMismatch);
-                }
-                Ok(())
-            })?;
-        }
-    }
-    Ok(payload)
 }
 
 fn orphan_snapshot_schema() -> Arc<Schema> {
@@ -1312,7 +913,7 @@ pub(crate) fn open_artifact_reader(
         return Err(PersistenceError::FingerprintMismatch);
     }
     Ok(WarehouseArtifactReader {
-        reader: WarehouseArtifactReaderSource::Generic(reader),
+        reader,
         manifest,
         first_writer: row.first_writer,
         next_chunk: 0,

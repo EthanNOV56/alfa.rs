@@ -11,16 +11,17 @@ repository.workspace = true
 alfars-audit.workspace = true
 alfars-contracts.workspace = true
 alfars-core.workspace = true
-alfars-data.workspace = true
 alfars-diag.workspace = true
 alfars-expr.workspace = true
 alfars-persistence.workspace = true
 arrow.workspace = true
-bytes.workspace = true
 parquet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+bytes.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,7 +1,6 @@
 //! External public-API contract tests for `alfars-executor` (ADR-015 Stages 1a–2).
 //!
-//! Pure in-memory synthetic contract fixtures only (zero `std::fs`, zero `Command::new`,
-//! zero imports from `alfars_executor::legacy::*`).
+//! Pure in-memory synthetic contract fixtures only (zero `std::fs`, zero `Command::new`).
 
 use std::collections::BTreeMap;
 

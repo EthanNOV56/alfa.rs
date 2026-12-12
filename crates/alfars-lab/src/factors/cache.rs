@@ -722,9 +722,6 @@ fn dataset_source_digest(
         let Some(data_env) = lab.data_env() else {
             return Ok(None);
         };
-        if data_env.has_onboarding_inputs() {
-            return Ok(None);
-        }
         let Some(source_name) = data_env.env.dataset_sources.get(dataset_name).cloned() else {
             return Ok(None);
         };
@@ -943,9 +940,6 @@ pub fn compute_raw_factor_cache_key(
         let Some(data_env) = lab.data_env() else {
             return Ok(None);
         };
-        if data_env.has_onboarding_inputs() {
-            return Ok(None);
-        }
         let cal = data_env
             .env
             .bound_calendar()
@@ -1165,9 +1159,6 @@ pub fn compute_postprocess_mv_source_digest(
         let Some(data_env) = lab.data_env() else {
             return Ok(None);
         };
-        if data_env.has_onboarding_inputs() {
-            return Ok(None);
-        }
         let binding = data_env
             .env
             .market_input("CN", Frequency::D1)

@@ -21,8 +21,7 @@ use crate::stats::{average_ranks, pearson_corr};
 
 /// Borrowed pure-slice inputs for independent ex-post portfolio constraint verification.
 ///
-/// Replaces `alfars_book::legacy::neutral_qp::{OptSolveEvidence, NeutralityInputs}` so
-/// `alfars-diag` carries zero `alfars-book` dependency.
+/// Consumes pure borrowed slices so `alfars-diag` carries zero `alfars-book` dependency.
 #[derive(Debug, Clone, Copy)]
 pub struct OptNeutralityInput<'a> {
     /// Solved portfolio weights (length `n_assets >= 1`, all finite).
@@ -306,8 +305,7 @@ impl StratBenchmarkComparison {
 
 /// Borrowed pure-slice inputs for CR-082 strategy benchmark Rank IC comparison.
 ///
-/// Replaces `StratBenchmarkComparisonInput<'a>` (`alfars_strat::legacy::factor_warehouse::*`)
-/// so `alfars-diag` carries zero `alfars-strat` dependency.
+/// Consumes pure borrowed slices so `alfars-diag` carries zero `alfars-strat` dependency.
 #[derive(Debug, Clone, Copy)]
 pub struct StratBenchmarkInput<'a> {
     pub preparation_id: &'a str,

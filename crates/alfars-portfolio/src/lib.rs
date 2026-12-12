@@ -3,11 +3,9 @@
 //!
 //! Strictly acyclic Rust 2024 core DAG (`error` & `semantics` pure leaves;
 //! `target` -> `{error, semantics}`; `blend`, `valuation`, `deadzone`, `rounding` -> `error`;
-//! `planning` -> `{error, semantics, target, rounding, valuation, deadzone}`;
-//! plus one-way policy-quarantined `legacy::t4 -> {blend, target, error}`),
-//! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet (`9/21` locked crates),
-//! minimal 3-prod / 0-dev Cargo dependency profile (zero `alfars-book`, zero L1 deps),
-//! and zero crate-root legacy re-exports.
+//! `planning` -> `{error, semantics, target, rounding, valuation, deadzone}`),
+//! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, and minimal 3-prod / 0-dev
+//! Cargo dependency profile (zero `alfars-book`, zero L1 deps).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub, unused_crate_dependencies)]
@@ -27,7 +25,6 @@
 pub mod blend;
 pub mod deadzone;
 pub mod error;
-pub mod legacy;
 pub mod planning;
 pub mod rounding;
 pub mod semantics;

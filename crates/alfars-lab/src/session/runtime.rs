@@ -1,15 +1,10 @@
 //! Session runtime surface: telemetry, watchdog, incident disposition,
-//! release/rollback deployment records, and termination replay sidecar helpers
-//! (`ADR-020` Stage 1a-iii).
-
-use std::fmt::Display;
-use std::path::Path;
+//! and release/rollback deployment records (`ADR-020` / `ADR-024`).
 
 use alfars_contracts::domain_ids::audit::{ApprovalId, ArchiveId};
-use alfars_core::time::{DateRange, Timestamp, TradingDate};
+use alfars_core::time::{DateRange, Timestamp};
 
 use super::gates::{CheckStatus, PreflightCheck};
-use crate::error::LabError;
 
 // ---------------------------------------------------------------------------
 // Telemetry, watchdog & incident disposition
@@ -150,87 +145,4 @@ pub struct DeploymentRecord {
     pub env_diff: Option<String>,
     pub at: Timestamp,
     pub audit_id: ArchiveId,
-}
-
-// ---------------------------------------------------------------------------
-// Termination policy formatting, decision-timestamp & sidecar helpers
-// ---------------------------------------------------------------------------
-
-pub(crate) fn invalid(detail: impl Display) -> LabError {
-    LabError::ResourceLimit {
-        detail: format!("termination replay context: {detail}"),
-    }
-}
-
-pub(crate) fn termination_policy_tag(
-    fingerprint: Option<&str>,
-    cutoff_micros: Option<u64>,
-) -> serde_json::Value {
-    match (fingerprint, cutoff_micros) {
-        (Some(fingerprint), Some(data_cutoff_micros)) => serde_json::json!({
-            "policy": "public-termination-exit.v1",
-            "source_fingerprint": fingerprint,
-            "data_cutoff_micros": data_cutoff_micros,
-        }),
-        _ => serde_json::Value::Null,
-    }
-}
-
-pub(crate) fn decision_at(date: TradingDate) -> Result<Timestamp, LabError> {
-    let micros = date
-        .days()
-        .checked_mul(86_400_000_000)
-        .and_then(|n| n.checked_add(3_600_000_000))
-        .ok_or_else(|| invalid("decision time overflow"))?;
-    Ok(Timestamp::from_micros(micros))
-}
-
-pub(crate) fn write_sidecar_payload(
-    payload: &impl serde::Serialize,
-    path: &Path,
-) -> Result<(), LabError> {
-    let bytes = serde_json::to_vec(payload).map_err(invalid)?;
-    let options = alfars_persistence::atomic::AtomicWriteOptions {
-        create_parents: true,
-        unix_mode: Some(0o600),
-        sync_parent: true,
-    };
-    alfars_persistence::atomic::write_bytes_atomic(path, &bytes, &options).map_err(invalid)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_sidecar_payload_is_atomic_and_owner_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("nested").join("termination_sidecar.json");
-        let payload = serde_json::json!({
-            "policy": "public-termination-exit.v1",
-            "records": 3,
-        });
-        write_sidecar_payload(&payload, &target).unwrap();
-
-        let loaded: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
-        assert_eq!(loaded, payload);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "termination sidecar must be owner-only 0o600");
-        }
-
-        // Atomic overwrite preserves valid JSON with no torn state.
-        let updated = serde_json::json!({
-            "policy": "public-termination-exit.v1",
-            "records": 7,
-        });
-        write_sidecar_payload(&updated, &target).unwrap();
-        let reloaded: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
-        assert_eq!(reloaded, updated);
-    }
 }

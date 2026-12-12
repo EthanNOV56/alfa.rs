@@ -1,9 +1,8 @@
 //! Durable Factor Warehouse passive research artifact registry plane (L3 Depth-1).
 //!
 //! Strictly acyclic core module DAG (`types`, `fs_adapter`, `parquet_io`,
-//! `query_index`, `store`, `checkpoint`, `promotion`, `retention`, `declarative`) plus
-//! policy-quarantined `legacy::{execution_storage, w2_diag}` (`["alfars-lab"]`
-//! allowlist only). Zero direct `datafusion`/`tokio`/`reqwest`, zero `sha2`,
+//! `query_index`, `store`, `checkpoint`, `promotion`, `retention`, `declarative`).
+//! Zero direct `datafusion`/`tokio`/`reqwest`/`alfars-data`, zero `sha2`,
 //! zero `parking_lot`, physical Research (`ResearchRw`) / Production
 //! (`ProductionRo`) isolation.
 //!
@@ -29,7 +28,6 @@
 pub mod checkpoint;
 pub mod declarative;
 pub(crate) mod fs_adapter;
-pub mod legacy;
 pub(crate) mod parquet_io;
 pub mod promotion;
 pub(crate) mod query_index;

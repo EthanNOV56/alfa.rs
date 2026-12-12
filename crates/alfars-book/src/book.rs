@@ -21,7 +21,7 @@ pub use alfars_contracts::governance::decision_facts::RelaxCategory;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BookId(pub u64);
 
-/// Absorbed from `alfars_risk::legacy::book_compat::ConstraintDeclId` (closes DEBT-081).
+/// Strongly typed optimization constraint declaration identifier (closes DEBT-081).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConstraintDeclId(pub u64);
 

@@ -21,7 +21,6 @@ pub mod checked;
 pub mod error;
 pub mod eval;
 pub mod kernels;
-pub mod legacy;
 pub(crate) mod numerics;
 pub mod operator;
 pub mod parser;

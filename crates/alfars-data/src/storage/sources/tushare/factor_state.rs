@@ -1700,76 +1700,6 @@ pub(super) fn execution_listing_supplement_bytes<'a>(
     Ok((retained, found))
 }
 
-pub(crate) fn execution_listing_workspace(
-    root: &Path,
-    primary_cutoff: &str,
-    research_cutoff: Option<u64>,
-    source_name: &str,
-    symbols: &[String],
-    cap: u64,
-) -> Result<(u64, u64), DataError> {
-    let sum = pit_helpers::workspace_sum;
-    let workspace = sum(&[
-        (symbols.len() as u64)
-            .checked_mul(2048)
-            .ok_or_else(|| state_resource("execution listing workspace overflow"))?,
-        65536,
-        (source_name.len() as u64)
-            .checked_mul(4)
-            .ok_or_else(|| state_resource("execution listing source overflow"))?,
-    ])?;
-    let footer_grant = cap
-        .checked_sub(workspace)
-        .ok_or_else(|| state_resource("execution listing planner workspace exceeds grant"))?;
-    let logical = crate::storage::sources::tushare::hive::full_logical_path("stock_basic")
-        .map_err(|e| state_error(e.to_string()))?;
-    let (_, selected) = crate::storage::sources::tushare::hive::pit_file_as_of(
-        &root.join("pit"),
-        "stock_basic",
-        &logical,
-        primary_cutoff,
-    )
-    .map_err(|e| state_error(e.to_string()))?
-    .ok_or_else(|| state_error("stock_basic not observed by execution cutoff"))?;
-    let (_, primary) =
-        pit_helpers::file_allocation(&selected, "execution listing primary PIT", footer_grant)?;
-    let (_, current) = pit_helpers::file_allocation(
-        &crate::storage::sources::tushare::hive::full_product(&root.join("hive"), "stock_basic"),
-        "execution listing current primary",
-        footer_grant,
-    )?;
-    let mut peak = sum(&[workspace, primary, primary, current])?;
-    pit_helpers::workspace_admit("execution_listing_primary_planning", peak, cap)?;
-    // CodeHistoryV6 alone does not assert that a supplement exists. Reuse the
-    // genuine primary reader and exactly the runtime missing predicate; an
-    // unused backup product must not become a new source requirement.
-    let (dates, _) = daily_listing_dates(root, primary_cutoff, primary, true)?;
-    let primary_retained = sum(&[workspace, execution_listing_primary_bytes(&dates)?])?;
-    let missing: BTreeSet<_> = symbols
-        .iter()
-        .filter(|s| !dates.contains_key(*s))
-        .cloned()
-        .collect();
-    let mut retained = primary_retained;
-    if let Some(cutoff) = research_cutoff.filter(|_| !missing.is_empty()) {
-        let cutoff = pit_helpers::compact_cutoff(cutoff)?;
-        let (_, backup_peak) = super::backup_listings::listing_workspace(
-            root,
-            &cutoff,
-            Some(missing.len()),
-            cap.checked_sub(primary_retained)
-                .ok_or_else(|| state_resource("execution listing planner owners exceed grant"))?
-                as usize,
-        )?;
-        let (supplement, found) = execution_listing_supplement_bytes(source_name, missing.iter())?;
-        retained = sum(&[primary_retained, supplement])?;
-        peak = peak
-            .max(sum(&[primary_retained, backup_peak])?)
-            .max(sum(&[retained, found])?);
-    }
-    Ok((retained, peak))
-}
-
 fn execution_listing_primary_bytes(dates: &ListingDates) -> Result<u64, DataError> {
     dates
         .iter()
@@ -2246,11 +2176,6 @@ pub(crate) trait FactorStateEnvImpl {
 
     fn strict_tushare_root_impl(&self, source_name: &str) -> Result<PathBuf, DataError>;
 
-    fn daily_state_listing_allocation_impl(
-        &self,
-        version: &StablePanelVersion,
-    ) -> Result<u64, DataError>;
-
     fn daily_tradable_state_impl(
         &self,
         raw_benchmark: &VersionedPanelInput,
@@ -2315,50 +2240,6 @@ impl FactorStateEnvImpl for AssembledDataEnv {
                     "benchmark calendar source {source_name:?} is not one registered Tushare source"
                 ))
             })
-    }
-
-    /// Planning bound for the fixed `stock_basic` PIT listing stage that
-    /// `daily_tradable_state` must fund on top of its state-custody owners.
-    /// It is data-derived (the same `file_allocation` recipe and symbol
-    /// workspace the runtime uses) and independent of the trading window, so
-    /// a D×N-only plan can never underfund it at wide universes. Returns 0 for
-    /// non-daily panels (the state stage is daily-only).
-    fn daily_state_listing_allocation_impl(
-        &self,
-        version: &StablePanelVersion,
-    ) -> Result<u64, DataError> {
-        if version.frequency_code != "1d" {
-            return Ok(0);
-        }
-        let source_name = version.calendar.source_name.as_str();
-        let root = self.strict_tushare_root(source_name)?;
-        let cutoff = pit_helpers::compact_cutoff(version.as_of_micros)?;
-        let symbols = version
-            .instruments
-            .iter()
-            .map(|instrument| {
-                self.symbol_ids
-                    .get(&instrument.as_u64())
-                    .cloned()
-                    .ok_or_else(|| {
-                        state_error(format!(
-                            "daily tradable-state listing bound instrument {:?} has no symbol binding",
-                            instrument
-                        ))
-                    })
-            })
-            .collect::<Result<BTreeSet<_>, DataError>>()?;
-        let code_history = self.security_code_history(source_name).map(AsRef::as_ref);
-        let resolved = execution_listing_dates(
-            &root,
-            (&cutoff, Some(version.as_of_micros)),
-            source_name,
-            &symbols,
-            u64::MAX,
-            false,
-            code_history,
-        )?;
-        Ok(resolved.peak_bytes)
     }
 
     /// Materialize the CN daily tradability state from the real Tushare

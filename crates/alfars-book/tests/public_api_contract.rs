@@ -8,11 +8,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
-use alfars_book::legacy::neutral_qp::{
-    ChinaStyleExposureDimension, ChinaStyleExposureSet, NeutralConstraintDeclaration,
-    NeutralObjectiveDeclaration, NeutralOptInput, NeutralityInputs, OptResourceUsage,
-    OptRunRequest, derive_weight_artifact_id, optimize_neutral, preflight_neutral_resource_plan,
-};
 use alfars_book::{
     AlphaTransform, AssetBoxInputs, Book, BookId, BookSource, ClarabelSolverDeclaration,
     ConstraintDeclId, DisqualifiedPolicy, FeasibilityError, GroupRiskBudgetSpec, HeuristicWeights,
@@ -26,21 +21,18 @@ use alfars_book::{
     solve_projected_long_only_controls, solve_research_qp, solve_risk_budget, tie_break_hash,
     transform_alpha,
 };
-use alfars_contracts::alpha::signal::{SignalArtifactRef, SignalValues};
-use alfars_contracts::domain_ids::expr::FactorReleaseId;
 use alfars_contracts::domain_ids::opt::WeightArtifactId;
 use alfars_contracts::market::data_views::{
-    BenchmarkWeightView, DailyReturnView, DailyStyleObservationsView, DailyStyleProjectionView,
-    DataViewError, EffectiveChannelView, IndustryMembershipView, TerminationNoticeView,
+    DailyReturnView, DailyStyleObservationsView, DailyStyleProjectionView, DataViewError,
+    EffectiveChannelView, IndustryMembershipView, TerminationNoticeView,
 };
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{MarketTz, Timestamp, TradingDate};
 use alfars_risk::{
-    CovarianceMatrix, CovarianceView, DailyStyleDeclaration, ExposurePreprocessDeclaration,
-    LedoitWolfDeclaration, RiskModelId, StyleDescriptorKind, StyleExposureInput, StyleModelPreset,
-    compact_ledoit_wolf_from_view, projected_daily_styles, risk_contributions, style_exposures,
+    DailyStyleDeclaration, LedoitWolfDeclaration, StyleDescriptorKind, StyleModelPreset,
+    compact_ledoit_wolf_from_view, projected_daily_styles, risk_contributions,
 };
 
 const CAP: usize = 64 * 1024 * 1024;
@@ -49,31 +41,6 @@ fn sha256_tag(tag: &str) -> String {
     let mut sink = Sha256Sink::new();
     sink.write_all(tag.as_bytes()).expect("sha256 sink write");
     Sha256Hex::<()>::from_bytes(sink.finish().1).into_inner()
-}
-
-struct ContractBenchmark {
-    trade_date: TradingDate,
-    asset_keys: Vec<u64>,
-    unit_weights: Vec<f64>,
-    fp: String,
-}
-
-impl BenchmarkWeightView for ContractBenchmark {
-    fn asset_keys(&self) -> &[u64] {
-        &self.asset_keys
-    }
-    fn unit_weights(&self) -> &[f64] {
-        &self.unit_weights
-    }
-    fn trade_date(&self) -> TradingDate {
-        self.trade_date
-    }
-    fn fingerprint(&self) -> &str {
-        &self.fp
-    }
-    fn logical_owner_bytes(&self) -> Result<usize, DataViewError> {
-        Ok(self.asset_keys.len() * 16 + 128)
-    }
 }
 
 struct ContractIndustries {
@@ -608,152 +575,6 @@ fn book_verified_metadata_explicit_market_tz_contract() {
     assert_eq!(book.source(), BookSource::Optimized);
     assert_eq!(book.weights_artifact(), weight_id.as_str());
     assert_eq!(book.neutral_rebalance_at(), Some(at));
-}
-
-#[test]
-fn legacy_neutral_qp_smoke_contract() {
-    let at = Timestamp::from_civil_utc(2025, 4, 2, 7, 0, 0, 0).unwrap();
-    let day = at.trading_date_in(MarketTz::AsiaShanghai).unwrap();
-
-    // Legacy CR-083 Neutral QP smoke contract.
-    let keys = vec![10, 20, 30, 40, 50, 60];
-    let n = keys.len();
-    let industries = ContractIndustries {
-        as_of: day,
-        asset_keys: keys.clone(),
-        industries: vec![
-            "FIN".into(),
-            "FIN".into(),
-            "FIN".into(),
-            "TECH".into(),
-            "TECH".into(),
-            "TECH".into(),
-        ],
-        fp: sha256_tag("pub-nqp-ind"),
-    };
-    let benchmark = ContractBenchmark {
-        trade_date: day,
-        asset_keys: keys.clone(),
-        unit_weights: vec![0.20, 0.15, 0.15, 0.20, 0.15, 0.15],
-        fp: sha256_tag("pub-nqp-bm"),
-    };
-    let style_input = StyleExposureInput::from_owner_values(
-        day,
-        keys.clone(),
-        vec!["size".into()],
-        vec![1.0, 2.0, 3.0, 1.5, 2.5, 3.5],
-        vec![true; n],
-        vec![sha256_tag("pub-nqp-sty")],
-        vec![ExposurePreprocessDeclaration {
-            winsorize_quantile: None,
-            standardize: true,
-        }],
-    )
-    .unwrap();
-    let styles = style_exposures(style_input, at, MarketTz::AsiaShanghai).unwrap();
-    let mut cov_data = vec![0.0; n * n];
-    for i in 0..n {
-        cov_data[i * n + i] = 0.04 + 0.005 * i as f64;
-    }
-    let cov6 = CovarianceView {
-        model: RiskModelId::new(83),
-        at,
-        covariance: CovarianceMatrix::try_new(n, cov_data).unwrap(),
-        version: sha256_tag("pub-nqp-cov"),
-        asset_keys: keys.clone(),
-        declaration: LedoitWolfDeclaration {
-            lookback_sessions: 20,
-            minimum_observations: 10,
-        },
-        input_fingerprint: sha256_tag("pub-nqp-ret"),
-        shrinkage: 0.0,
-        producer_code_hash: sha256_tag("pub-nqp-prod"),
-    };
-    let strat_fp = sha256_tag("pub-nqp-strat");
-    let request = OptRunRequest {
-        strat_fingerprint: strat_fp.clone(),
-        rebalance_at: at,
-        previous_run: None,
-        universe_name: "contract-6".into(),
-        return_dataset_name: "stock_1d".into(),
-        style_set: ChinaStyleExposureSet {
-            dimensions: vec![ChinaStyleExposureDimension {
-                name: "size".into(),
-                release_id: FactorReleaseId::parse(sha256_tag("pub-nqp-rel")).unwrap(),
-                preprocess: ExposurePreprocessDeclaration {
-                    winsorize_quantile: None,
-                    standardize: true,
-                },
-            }],
-        },
-        covariance: LedoitWolfDeclaration {
-            lookback_sessions: 20,
-            minimum_observations: 10,
-        },
-        objective: NeutralObjectiveDeclaration {
-            risk_aversion: 1.0,
-            turnover_l2: 0.0,
-            regularization_l2: 1e-4,
-        },
-        solver: ClarabelSolverDeclaration {
-            tolerance: 1e-8,
-            max_iterations: 500,
-        },
-        constraints: NeutralConstraintDeclaration {
-            max_position: Some(0.40),
-            industry_neutral: true,
-            style_neutral: true,
-        },
-        max_task_allocation_bytes: CAP,
-    };
-    let signal6 = SignalValues::new(
-        vec![day],
-        keys.iter().copied().map(InstrumentId::new).collect(),
-        vec![0.08, -0.02, -0.06, 0.05, 0.01, -0.06],
-        vec![None; n],
-    )
-    .unwrap();
-    let nqp_in = NeutralOptInput::from_signal_ref(
-        &request,
-        SignalArtifactRef {
-            deterministic_fingerprint: &strat_fp,
-            signal: &signal6,
-        },
-        &signal6,
-    )
-    .unwrap();
-    let plan = preflight_neutral_resource_plan(
-        &request,
-        n,
-        2,
-        32,
-        OptResourceUsage {
-            sessions: 15,
-            source_owner_bytes: 2048,
-        },
-    )
-    .unwrap();
-    let out = optimize_neutral(
-        &nqp_in,
-        None,
-        &cov6,
-        &NeutralityInputs {
-            industries: &industries,
-            benchmark: &benchmark,
-            styles: &styles,
-        },
-        &plan,
-    )
-    .unwrap();
-    assert_eq!(out.evidence().status(), "solved");
-    assert!((out.weights().iter().sum::<f64>() - 1.0).abs() <= 1e-8);
-    let derived = derive_weight_artifact_id(
-        out.problem().problem_fingerprint(),
-        out.asset_keys(),
-        out.weights(),
-    )
-    .unwrap();
-    assert_eq!(derived.as_str(), out.evidence().weight_content_id());
 }
 
 #[test]

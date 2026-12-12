@@ -437,11 +437,7 @@ pub(crate) fn resolve_factor_panel_inputs_key(
         if derived_dataset {
             has_derived_refs = true;
         }
-        if !derived_dataset
-            && probed_datasets.insert(dataset)
-            && !env.has_onboarding_inputs()
-            && frequency != Frequency::Q1
-        {
+        if !derived_dataset && probed_datasets.insert(dataset) && frequency != Frequency::Q1 {
             let probe_fields: &[FieldName] = &required_base_physical;
             let _ = pool_ref_slice_key(
                 env,
@@ -625,11 +621,6 @@ pub fn assemble_factor_panel(
                 LabError::Internal(format!("FactorRun panel assembly failed: {error:?}"))
             })?
     } else {
-        if env.has_onboarding_inputs() {
-            return Err(LabError::Internal(
-                "FactorRun with q1_asof leaves cannot consume daily onboarding inputs".into(),
-            ));
-        }
         let base_physical_fields =
             alfars_data::required_physical_input_fields(&base_fields, base_price_basis);
         let mut derived_inputs = Vec::new();

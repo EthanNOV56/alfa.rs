@@ -1,4 +1,4 @@
-//! Concrete `TushareLegacyHooks` implementation and persisted PIT universe-store
+//! Concrete `TushareLakeHooks` implementation and persisted PIT universe-store
 //! helpers bridging core `AlfarsLab` to Tushare-lake PIT industry, Barra daily
 //! styles, fetch-state fencing, and PIT universe masks (ADR-023 Seam B2/B3).
 //!
@@ -29,7 +29,7 @@ use chrono::{TimeZone, Utc};
 
 use super::state::{
     CachedParticipationMask, IndustrySpec, PitIndustryPanelResult, PitUniverseSummary,
-    TushareLegacyHooks,
+    TushareLakeHooks,
 };
 use crate::Sha256Hasher as Sha256;
 use crate::data::{
@@ -110,12 +110,12 @@ fn hash_json_hex<T: serde::Serialize>(value: &T) -> Result<String, LabError> {
     Ok(Sha256::digest_hex(&bytes))
 }
 
-struct DefaultTushareLegacyHooks;
+struct DefaultTushareLakeHooks;
 
-impl DefaultTushareLegacyHooks {
+impl DefaultTushareLakeHooks {
     #[allow(
         clippy::too_many_arguments,
-        reason = "Barra daily-style helper mirrors TushareLegacyHooks parameters"
+        reason = "Barra daily-style helper mirrors TushareLakeHooks parameters"
     )]
     fn with_daily_style_input<T>(
         env: &mut LabDataEnv,
@@ -168,7 +168,7 @@ impl DefaultTushareLegacyHooks {
     }
 }
 
-impl TushareLegacyHooks for DefaultTushareLegacyHooks {
+impl TushareLakeHooks for DefaultTushareLakeHooks {
     fn pit_shenwan_industry_panel(
         &self,
         env: &LabDataEnv,
@@ -938,6 +938,6 @@ impl TushareLegacyHooks for DefaultTushareLegacyHooks {
     }
 }
 
-pub(crate) fn default_tushare_hooks() -> Arc<dyn TushareLegacyHooks> {
-    Arc::new(DefaultTushareLegacyHooks)
+pub(crate) fn default_tushare_hooks() -> Arc<dyn TushareLakeHooks> {
+    Arc::new(DefaultTushareLakeHooks)
 }

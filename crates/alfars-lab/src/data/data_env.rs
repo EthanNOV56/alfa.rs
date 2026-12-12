@@ -1,7 +1,6 @@
 //! Core data environment (`LabDataEnv`), date/universe helpers, on-demand column
 //! materialization, and factor data reference carriers.
 
-use std::any::Any;
 use std::sync::Arc;
 
 use alfars_audit::{AuditEngine, AuditEventKind, AuditPayload};
@@ -68,21 +67,6 @@ pub(crate) fn bound_calendar_epoch_days(calendar: &BoundCalendar) -> Option<Arc<
     Some(Arc::from(vec.into_boxed_slice()))
 }
 
-/// Crate-internal dependency-inverted provider decoupling `LabDataEnv` from
-/// legacy `DailyFactorInputs` while preserving zero-copy panel assembly during
-/// legacy factor onboarding execution.
-pub(crate) trait OnboardingPanelProvider: Send + Sync {
-    fn as_any(&self) -> &(dyn Any + Send + Sync);
-    fn panel_for_spec(
-        &self,
-        env: &AssembledDataEnv,
-        visibility: &VisibilityCtx,
-        calendar: &BoundCalendar,
-        spec: &PanelSpec,
-        budget: Option<u64>,
-    ) -> Result<Panel, DataError>;
-}
-
 /// Assembled data environment retained by `AlfarsLab`: holds `AssembledDataEnv`
 /// and the long-lived `Pool` row face plus query-time universe state.
 pub struct LabDataEnv {
@@ -90,7 +74,6 @@ pub struct LabDataEnv {
     pub pool: Pool,
     pub universe: Option<String>,
     pub universe_symbols: Vec<String>,
-    pub(crate) onboarding_inputs: Option<Arc<dyn OnboardingPanelProvider>>,
     pub onboarding_execution_window: Option<DateRange>,
     pub data_materialization_peak_bytes: Option<u64>,
 }
@@ -183,27 +166,9 @@ impl LabDataEnv {
             pool,
             universe: None,
             universe_symbols: Vec::new(),
-            onboarding_inputs: None,
             onboarding_execution_window: None,
             data_materialization_peak_bytes: None,
         }
-    }
-
-    pub(crate) fn has_onboarding_inputs(&self) -> bool {
-        self.onboarding_inputs.is_some()
-    }
-
-    pub(crate) fn onboarding_inputs_downcast<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.onboarding_inputs
-            .as_ref()
-            .and_then(|provider| provider.as_any().downcast_ref::<T>())
-    }
-
-    pub(crate) fn set_onboarding_inputs(
-        &mut self,
-        provider: Option<Arc<dyn OnboardingPanelProvider>>,
-    ) {
-        self.onboarding_inputs = provider;
     }
 
     pub(crate) fn factor_panel(
@@ -214,12 +179,6 @@ impl LabDataEnv {
         budget: Option<u64>,
     ) -> Result<Panel, DataError> {
         if spec.frequency == Frequency::Q1 {
-            if self.onboarding_inputs.is_some() {
-                return Err(DataError::Internal {
-                    reason: "a Q1 panel projection cannot consume daily onboarding inputs"
-                        .to_string(),
-                });
-            }
             return alfars_data::panel::align::quarterly::assemble_q1_panel(
                 &self.env, spec, visibility, calendar,
             );
@@ -237,23 +196,14 @@ impl LabDataEnv {
                             .to_string(),
                     });
                 }
-                if self.onboarding_inputs.is_some() {
-                    return Err(DataError::Internal {
-                        reason: "a q1_asof panel projection cannot consume daily onboarding inputs"
-                            .to_string(),
-                    });
-                }
                 return alfars_data::panel::align::quarterly::assemble_q1_asof_d1_panel(
                     &self.env, spec, visibility, calendar,
                 );
             }
         }
-        match &self.onboarding_inputs {
-            Some(inputs) => inputs.panel_for_spec(&self.env, visibility, calendar, spec, budget),
-            None => match budget {
-                Some(bytes) => self.pool.panel_bounded(visibility, calendar, spec, bytes),
-                None => self.pool.panel(visibility, calendar, spec),
-            },
+        match budget {
+            Some(bytes) => self.pool.panel_bounded(visibility, calendar, spec, bytes),
+            None => self.pool.panel(visibility, calendar, spec),
         }
     }
 
@@ -547,21 +497,6 @@ pub(crate) fn research_panel_query(
     Ok((
         Timestamp::from_micros(query_micros),
         VisibilityCtx::Research(research_ctx),
-    ))
-}
-
-/// Bind a share-exchange / termination catalog query to the last admitted
-/// microsecond, preserving the run generation.
-pub(crate) fn research_share_exchange_query(
-    research_ctx: ResearchCtx,
-) -> Result<(Timestamp, VisibilityCtx), LabError> {
-    let (as_of, _) = research_panel_query(research_ctx)?;
-    Ok((
-        as_of,
-        VisibilityCtx::Research(ResearchCtx::new(
-            ResearchCutoff::Instant(as_of),
-            research_ctx.generation(),
-        )),
     ))
 }
 

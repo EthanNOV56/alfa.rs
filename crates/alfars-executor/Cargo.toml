@@ -13,14 +13,13 @@ gpu = ["dep:cudarc"]
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
-alfars-data.workspace = true
 alfars-portfolio.workspace = true
 chrono.workspace = true
 cudarc = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

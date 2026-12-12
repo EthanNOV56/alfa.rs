@@ -12,11 +12,8 @@
 //!    (`align`), canonical `(T × N)` `PanelCore`, and Rayon ephemeral dense panels.
 //! 4. [`feed`]: Unified batch/streaming `MarketFeed`, working `Pool`, and
 //!    version-bound `DataPool` price surface.
-//! 5. [`legacy`]: Policy-quarantined misplaced execution/research modules
-//!    (enforced by `tools/policy.toml`).
 
 pub mod feed;
-pub mod legacy;
 pub mod panel;
 pub mod schema;
 pub mod storage;

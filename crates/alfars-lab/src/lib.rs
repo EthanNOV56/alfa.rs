@@ -1,7 +1,6 @@
 //! L3 Depth-2 research session orchestrator: research epoch `cutoff`
 //! enforcement, pure declarative `DataSpec` / `PipelineRunner` execution,
-//! trial-ledger governance, declarative factor warehouse, and policy-quarantined
-//! legacy W1/W2/W3/CR-082/T4 task-graph workflows (`ADR-020` Stage 1a-iii).
+//! trial-ledger governance, and declarative factor warehouse (`ADR-020` / `ADR-024`).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -24,7 +23,6 @@ mod error;
 pub mod execution;
 pub mod factors;
 pub mod governance;
-pub mod legacy;
 pub mod modeling;
 pub(crate) mod parallel;
 pub mod pipeline;

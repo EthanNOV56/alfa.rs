@@ -1,24 +1,14 @@
-//! Active offline unit tests for `alfars-strat` contracts, preview synthesis,
-//! SHA-256 parity, and bounded JSON decoding (ADR-011 Stage 1b — zero L1 deps).
+//! Active offline unit tests for `alfars-strat` preview synthesis and
+//! Rust-only source hygiene (ADR-011 — zero L1 deps).
 
 use std::path::Path;
 
-use crate::legacy::factor_warehouse::{
-    AdjustmentTrigger, BuiltinMethod, BuiltinPayload, LegacyStratContract, MissingAction,
-    MissingHandling, ModelHyperparams, OwnerFactorPanel, StratCommonLabel, StratLabelEvidenceView,
-    StratOwnerSynthesisRecord, SynthesisMethod, SynthesisParamVersionId, WeightAdjustmentRecord,
-    WeightVersion, synthesize_owner_builtin,
-};
 use crate::{
     FactorPanelView, MissingPolicy, PreviewMethod, StratError, StratStage, preview, preview_ext,
 };
-use alfars_contracts::alpha::signal::{MappingShape, SignConvention, SignalMapping};
-use alfars_contracts::domain_ids::audit::{ApprovalId, DecisionEventId};
-use alfars_contracts::domain_ids::expr::{FactorId, FactorReleaseId};
-use alfars_contracts::domain_ids::strat_risk::SamplingSemantics;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
-use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
+use alfars_core::time::TradingDate;
 
 fn dates(n: usize) -> Vec<TradingDate> {
     (0..n).map(|i| TradingDate::from_days(i as u64)).collect()
@@ -60,109 +50,8 @@ impl OwnedPanel {
     }
 }
 
-fn contract(method: BuiltinMethod) -> LegacyStratContract {
-    LegacyStratContract::new(
-        SynthesisMethod::Builtin(method),
-        SignalMapping::new(
-            MappingShape::Linear {
-                slope: 1.0,
-                intercept: 0.0,
-            },
-            None,
-            SignConvention::AsIs,
-        ),
-        SamplingSemantics::FixedPointLatest,
-        MissingHandling::new(
-            MissingAction::Flat,
-            MissingAction::Flat,
-            MissingAction::Flat,
-        ),
-        "t",
-    )
-}
-
 fn approx(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol
-}
-
-#[test]
-fn lane3_syn_strategy_config_serialization() {
-    let methods = vec![
-        BuiltinMethod::EqualWeight,
-        BuiltinMethod::RankAverage,
-        BuiltinMethod::ICWeighted {
-            lookback_days: Some(60),
-        },
-        BuiltinMethod::InverseVolatility {
-            lookback_days: 20,
-            min_observations: 10,
-            volatility_floor: 1e-6,
-        },
-    ];
-    for m in methods {
-        let json = serde_json::to_string(&m).unwrap();
-        let back: BuiltinMethod = serde_json::from_str(&json).unwrap();
-        assert_eq!(m, back, "roundtrip failed for {json}");
-    }
-    let mapping = SignalMapping::new(
-        MappingShape::QuantileBuckets {
-            breaks: vec![0.0, 0.5],
-            positions: vec![-1.0, 1.0],
-        },
-        Some((-2.0, 2.0)),
-        SignConvention::FlipFitted,
-    );
-    let j = serde_json::to_string(&mapping).unwrap();
-    assert_eq!(mapping, serde_json::from_str(&j).unwrap());
-    let sampling = SamplingSemantics::PreviousPeriodFrozen;
-    assert_eq!(
-        sampling,
-        serde_json::from_str(&serde_json::to_string(&sampling).unwrap()).unwrap()
-    );
-    let missing = MissingHandling::new(
-        MissingAction::Carry,
-        MissingAction::Flat,
-        MissingAction::Error,
-    );
-    assert_eq!(
-        missing,
-        serde_json::from_str(&serde_json::to_string(&missing).unwrap()).unwrap()
-    );
-    // Unknown & deleted dead variants rejected.
-    assert!(serde_json::from_str::<BuiltinMethod>(r#"{"bogus":{}}"#).is_err());
-    assert!(serde_json::from_str::<BuiltinMethod>(r#""signal_weighted""#).is_err());
-
-    // WeightVersion & BuiltinPayload roundtrip.
-    let mut weight_version = WeightVersion::new(
-        SynthesisParamVersionId::new("w0"),
-        vec![(FactorId::new(1), 0.5), (FactorId::new(2), 0.5)],
-        WeightAdjustmentRecord::new(
-            AdjustmentTrigger::Scheduled,
-            "test",
-            &ApprovalId::new(1),
-            Timestamp::from_micros(0),
-            None,
-        ),
-    );
-    weight_version.builtin_payload = Some(BuiltinPayload::StateAware {
-        centroids: vec![vec![0.0, 1.0, 0.5, 0.0]],
-        state_ic: vec![vec![0.02], vec![0.03]],
-    });
-    let j = serde_json::to_string(&weight_version).unwrap();
-    assert_eq!(weight_version, serde_json::from_str(&j).unwrap());
-}
-
-#[test]
-fn strat_contract_fingerprint_deterministic() {
-    let c1 = contract(BuiltinMethod::ICWeighted {
-        lookback_days: None,
-    });
-    let c2 = contract(BuiltinMethod::ICWeighted {
-        lookback_days: None,
-    });
-    assert_eq!(c1.fingerprint(), c2.fingerprint());
-    let c3 = contract(BuiltinMethod::EqualWeight);
-    assert_ne!(c1.fingerprint(), c3.fingerprint());
 }
 
 #[test]
@@ -294,76 +183,6 @@ fn strat_preview_ext_weights_mask_and_missing_policies_offline() {
     ));
 }
 
-#[test]
-fn strat_sha256_sink_parity_exact() {
-    let governance = StratOwnerSynthesisRecord {
-        input_snapshot_fingerprint: "a".repeat(64),
-        ordered_release_decision_event_ids: vec![
-            DecisionEventId::parse("1".repeat(64)).unwrap(),
-            DecisionEventId::parse("2".repeat(64)).unwrap(),
-        ],
-        effective_date: TradingDate::from_days(4),
-        supersedes: None,
-        deterministic_fingerprint: String::new(),
-    }
-    .seal()
-    .unwrap();
-    assert_eq!(
-        governance.deterministic_fingerprint,
-        "47dd509b7354a0daa6a379ceda62f17f52cdef61968d3f1b3bfb123bf8a81b7b"
-    );
-
-    let d = (0..5).map(TradingDate::from_days).collect::<Vec<_>>();
-    let inst = (1..=3).map(InstrumentId::new).collect::<Vec<_>>();
-    let panels = [1u64, 2u64]
-        .into_iter()
-        .map(|id| OwnerFactorPanel {
-            release_id: FactorReleaseId::parse(format!("{id}").repeat(64)).unwrap(),
-            local_factor_id: FactorId::new(id),
-            dates: d.clone(),
-            instruments: inst.clone(),
-            values: vec![Some(1.0); 15],
-            missing: vec![None; 15],
-        })
-        .collect::<Vec<_>>();
-    let vals = vec![Some(0.0); 15];
-    let tags = vec![None; 15];
-    let fp = "d".repeat(64);
-    let label = StratCommonLabel::derive(
-        vec!["a".repeat(64), "b".repeat(64)],
-        &[
-            StratLabelEvidenceView {
-                panel_version_fingerprint: &fp,
-                dates: &d,
-                instruments: &inst,
-                values: &vals,
-                missing_reason_tags: &tags,
-            },
-            StratLabelEvidenceView {
-                panel_version_fingerprint: &fp,
-                dates: &d,
-                instruments: &inst,
-                values: &vals,
-                missing_reason_tags: &tags,
-            },
-        ],
-    )
-    .unwrap();
-    let (version, _signal) = synthesize_owner_builtin(
-        &BuiltinMethod::EqualWeight,
-        &panels,
-        &label,
-        DateRange::new(Date::from_days(0), Date::from_days(3)).unwrap(),
-        DateRange::new(Date::from_days(4), Date::from_days(4)).unwrap(),
-        governance,
-    )
-    .unwrap();
-    assert_eq!(
-        version.id.as_str(),
-        "301f2a84c1506451efa8a5cd98d0495d3d03edffe2743c5f961ac08fb5e7a300"
-    );
-}
-
 fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -395,42 +214,4 @@ fn lane3_syn_model_python_reference_not_in_prod() {
         }
     }
     assert!(hits.is_empty(), "python refs in strat src: {hits:?}");
-}
-
-#[cfg(test)]
-mod relocated_resource_model_json_tests {
-    use super::ModelHyperparams;
-    use alfars_core::codec::json::{JsonError, JsonLimits, deserialize_json_bounded};
-
-    #[test]
-    fn bounded_model_json_enforces_size_depth_and_duplicate_keys() {
-        let input = br#"{"root":[{}, {"nested":{}}]}"#;
-        let decoded: ModelHyperparams = deserialize_json_bounded(input, JsonLimits::new(1024, 16))
-            .expect("bounded model JSON value");
-        assert_eq!(
-            decoded
-                .get("root")
-                .and_then(serde_json::Value::as_array)
-                .map(Vec::len),
-            Some(2)
-        );
-        assert!(matches!(
-            deserialize_json_bounded::<ModelHyperparams>(
-                input,
-                JsonLimits::new(input.len() - 1, 16)
-            ),
-            Err(JsonError::InputTooLarge { .. })
-        ));
-        assert!(matches!(
-            deserialize_json_bounded::<ModelHyperparams>(input, JsonLimits::new(1024, 2)),
-            Err(JsonError::DepthLimitExceeded { limit: 2 })
-        ));
-        assert!(matches!(
-            deserialize_json_bounded::<ModelHyperparams>(
-                br#"{"a":1,"a":2}"#,
-                JsonLimits::new(1024, 16)
-            ),
-            Err(JsonError::DuplicateKey { key }) if key == "a"
-        ));
-    }
 }

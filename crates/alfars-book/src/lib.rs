@@ -7,8 +7,7 @@
 //! hysteresis preparation (`prep`), and projected long-only controls (`clarabel` and `amd`
 //! isolated exclusively here). Strictly acyclic Rust 2024 layout (`error` <- `{numerics, book,
 //! heuristic, erc}`; `{error, numerics}` <- `{prep, kkt}`; `{error, numerics, kkt}` <- `qp` <-
-//! `controls`; plus one-way policy-quarantined `legacy::neutral_qp`),
-//! `#![forbid(unsafe_code)]`, zero L1 dependencies, and zero crate-root legacy re-exports.
+//! `controls`), `#![forbid(unsafe_code)]`, and zero L1 dependencies.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -32,7 +31,6 @@ pub mod erc;
 pub mod error;
 pub mod heuristic;
 pub mod kkt;
-pub mod legacy;
 mod numerics;
 pub mod prep;
 pub mod qp;

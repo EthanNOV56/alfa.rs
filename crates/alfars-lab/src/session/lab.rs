@@ -1,7 +1,7 @@
 //! Core `AlfarsLab` struct, constructors (`new`, `from_data_spec_direct`,
 //! `from_parquet_direct`, `from_data_table`), and crate-internal accessors.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,10 +24,9 @@ use alfars_warehouse::declarative::DeclarativeFactorWarehouse;
 
 use super::runtime::{TelemetryEvent, TelemetryKind};
 use super::state::{
-    CachedParticipationMask, DataSpecOrigin, DynamicUniverseDef, FactorRegistryValidatorFn,
-    FactorRegistryValidatorSlot, InMemoryLabState, LabPersistence, LegacySessionSlots,
-    SessionCachedMarket, SessionCachedPostprocess, SessionSourceDigestCache, TushareHooksSlot,
-    TushareLegacyHooks, compute_effective_data_range,
+    CachedParticipationMask, DataSpecOrigin, DynamicUniverseDef, InMemoryLabState, LabPersistence,
+    SessionCachedMarket, SessionCachedPostprocess, SessionSourceDigestCache, TushareLakeHooks,
+    compute_effective_data_range,
 };
 use crate::data::data_env::{
     FactorDataRefs, FactorPoolInput, FactorUniverseMask, FactorUniverseSelection, LabDataEnv,
@@ -89,9 +88,6 @@ pub struct AlfarsLab {
     pub(super) data_env: Option<LabDataEnv>,
     pub(super) profile: Option<String>,
     pub(super) role: Option<String>,
-    pub(super) staging_versions: HashMap<String, Vec<String>>,
-    pub(super) approved: HashMap<String, Vec<String>>,
-    pub(super) last_deployed: Option<(String, String, String)>,
     pub(super) prod_window: Option<DateRange>,
     pub(super) scheduler_checkpoint_store: Option<ResearchLocalPersistenceStore>,
     pub(super) budget_max_bytes: Option<u64>,
@@ -108,7 +104,7 @@ pub struct AlfarsLab {
     pub(super) static_calendar_days: Option<Arc<[i32]>>,
     pub(super) in_memory_state: Option<InMemoryLabState>,
     pub(super) data_spec_origin: Option<DataSpecOrigin>,
-    pub(super) legacy_slots: LegacySessionSlots,
+    pub(super) tushare_hooks: Option<Arc<dyn TushareLakeHooks>>,
 }
 
 fn new_bare_lab() -> AlfarsLab {
@@ -173,7 +169,7 @@ impl AlfarsLab {
         if self.closed {
             return Ok(());
         }
-        self.legacy_slots.clear();
+        self.tushare_hooks = None;
         self.data_env = None;
         self.data_pool = None;
         self.scheduler_checkpoint_store = None;
@@ -182,8 +178,6 @@ impl AlfarsLab {
             "closed".into(),
         ));
         self.telemetry.clear();
-        self.staging_versions.clear();
-        self.approved.clear();
         self.cutoff = None;
         self.data_range = None;
         self.participation_cache = None;
@@ -220,9 +214,6 @@ impl AlfarsLab {
             data_env: None,
             profile: None,
             role: None,
-            staging_versions: HashMap::new(),
-            approved: HashMap::new(),
-            last_deployed: None,
             prod_window: None,
             scheduler_checkpoint_store: None,
             budget_max_bytes: None,
@@ -239,7 +230,7 @@ impl AlfarsLab {
             static_calendar_days: None,
             in_memory_state: None,
             data_spec_origin: None,
-            legacy_slots: LegacySessionSlots::default(),
+            tushare_hooks: None,
         }
     }
 
@@ -266,9 +257,6 @@ impl AlfarsLab {
             data_env: None,
             profile: None,
             role: None,
-            staging_versions: HashMap::new(),
-            approved: HashMap::new(),
-            last_deployed: None,
             prod_window: None,
             scheduler_checkpoint_store: None,
             budget_max_bytes: None,
@@ -285,7 +273,7 @@ impl AlfarsLab {
             static_calendar_days: None,
             in_memory_state: None,
             data_spec_origin: None,
-            legacy_slots: LegacySessionSlots::default(),
+            tushare_hooks: None,
         })
     }
 
@@ -620,85 +608,15 @@ impl AlfarsLab {
     }
 
     // -----------------------------------------------------------------------
-    // Crate-internal slot & hook accessors for `legacy/` and core modules
+    // Crate-internal hook & session accessors
     // -----------------------------------------------------------------------
 
-    pub(crate) fn legacy_slots(&self) -> &LegacySessionSlots {
-        &self.legacy_slots
+    pub(crate) fn install_tushare_hooks(&mut self, hooks: Arc<dyn TushareLakeHooks>) {
+        self.tushare_hooks = Some(hooks);
     }
 
-    pub(crate) fn legacy_slots_mut(&mut self) -> &mut LegacySessionSlots {
-        &mut self.legacy_slots
-    }
-
-    pub(crate) fn data_env_ref(&self) -> Option<&LabDataEnv> {
-        self.data_env.as_ref()
-    }
-
-    pub(crate) fn data_env_mut_and_legacy_slots(
-        &mut self,
-    ) -> (Option<&mut LabDataEnv>, &LegacySessionSlots) {
-        (self.data_env.as_mut(), &self.legacy_slots)
-    }
-
-    pub(crate) fn install_tushare_hooks(&mut self, hooks: Arc<dyn TushareLegacyHooks>) {
-        self.legacy_slots.insert(TushareHooksSlot(hooks));
-    }
-
-    pub(crate) fn tushare_hooks(&self) -> Option<Arc<dyn TushareLegacyHooks>> {
-        self.legacy_slots
-            .get::<TushareHooksSlot>()
-            .map(|slot| Arc::clone(&slot.0))
-    }
-
-    pub(crate) fn install_factor_registry_validator(
-        &mut self,
-        validator: Arc<FactorRegistryValidatorFn>,
-    ) {
-        self.legacy_slots
-            .insert(FactorRegistryValidatorSlot(validator));
-    }
-
-    pub(crate) fn validate_reserved_factor_id(
-        &self,
-        factor_id: u64,
-        expr_key: &str,
-        market: &str,
-    ) -> Result<(), String> {
-        let Some(slot) = self.legacy_slots.get::<FactorRegistryValidatorSlot>() else {
-            return Err("factor id is not reserved in this lab".to_string());
-        };
-        (slot.0)(&self.legacy_slots, factor_id, expr_key, market)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_data_env_slot_mut(&mut self) -> &mut Option<LabDataEnv> {
-        &mut self.data_env
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_cutoff_mut(&mut self) -> &mut Option<Timestamp> {
-        &mut self.cutoff
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_generation_mut(&mut self) -> &mut u32 {
-        &mut self.generation
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_data_range(&self) -> Option<DateRange> {
-        self.data_range
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_prod_window(&self) -> Option<DateRange> {
-        self.prod_window
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_into_persistence(self) -> LabPersistence {
-        self.persistence
+    pub(crate) fn tushare_hooks(&self) -> Option<Arc<dyn TushareLakeHooks>> {
+        self.tushare_hooks.clone()
     }
 
     pub(crate) fn data_env_and_audit_mut(
@@ -710,22 +628,6 @@ impl AlfarsLab {
             .as_mut()
             .ok_or_else(|| LabError::Internal(missing_msg.to_string()))?;
         Ok((env, &mut self.audit))
-    }
-
-    pub(crate) fn legacy_execution_parts_mut(
-        &mut self,
-    ) -> (
-        &mut AuditEngine,
-        &dyn Clock,
-        Option<&mut LabDataEnv>,
-        &mut LegacySessionSlots,
-    ) {
-        (
-            &mut self.audit,
-            self.clock.as_ref(),
-            self.data_env.as_mut(),
-            &mut self.legacy_slots,
-        )
     }
 
     pub(crate) fn factor_run_data_refs_for_fields(
@@ -1026,34 +928,6 @@ impl AlfarsLab {
         self.epoch_load_error.as_deref()
     }
 
-    pub(crate) fn data_pool(&self) -> Option<&DataPool> {
-        self.data_pool.as_ref()
-    }
-
-    pub(crate) fn staging_versions_mut(&mut self) -> &mut HashMap<String, Vec<String>> {
-        &mut self.staging_versions
-    }
-
-    pub(crate) fn approved(&self) -> &HashMap<String, Vec<String>> {
-        &self.approved
-    }
-
-    pub(crate) fn approved_mut(&mut self) -> &mut HashMap<String, Vec<String>> {
-        &mut self.approved
-    }
-
-    pub(crate) fn last_deployed(&self) -> Option<&(String, String, String)> {
-        self.last_deployed.as_ref()
-    }
-
-    pub(crate) fn set_last_deployed(&mut self, deployed: Option<(String, String, String)>) {
-        self.last_deployed = deployed;
-    }
-
-    pub(crate) fn set_participation_cache(&mut self, cache: Option<CachedParticipationMask>) {
-        self.participation_cache = cache;
-    }
-
     pub(crate) fn market_cache(&self) -> Option<&SessionCachedMarket> {
         self.market_cache.as_ref()
     }
@@ -1136,30 +1010,6 @@ impl AlfarsLab {
         if self.telemetry.len() > 1024 {
             self.telemetry.drain(..self.telemetry.len() - 1024);
         }
-    }
-
-    pub(crate) fn ensure_role(&self, allowed: &str) -> Result<(), LabError> {
-        match &self.profile {
-            Some(p) if p == "production" => {
-                let r = self.role.as_deref().ok_or_else(|| {
-                    LabError::Internal("production profile requires exactly one role (I-34)".into())
-                })?;
-                if r != allowed {
-                    return Err(LabError::Internal(format!(
-                        "role={r} profile has no {allowed} (I-36)"
-                    )));
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    pub(crate) fn writer_role(&self) -> String {
-        self.role
-            .clone()
-            .or_else(|| self.profile.clone())
-            .unwrap_or_else(|| "research".to_string())
     }
 
     pub(crate) fn memory_persistence(

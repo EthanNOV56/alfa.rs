@@ -398,40 +398,6 @@ fn library() -> Result<&'static Library, LabError> {
         .map_err(|e| invalid(e.clone()))
 }
 
-pub(crate) fn lookup_definition_warmup(
-    version: &str,
-    expression: &str,
-) -> Result<LibraryWarmup, LabError> {
-    let definition = library()?
-        .definitions
-        .get(version)
-        .filter(|definition| definition.expression == expression)
-        .ok_or_else(|| invalid("partition warmup requires the bound library definition"))?;
-    Ok(definition.warmup.clone())
-}
-
-pub(crate) fn check_ready_for_candidate(id: &str) -> Result<LibraryDefinition, LabError> {
-    let library = library()?;
-    if let Some(source) = library.catalog.sources.iter().find(|s| s.source_id == id)
-        && source.readiness != DefinitionReadiness::Ready
-    {
-        return Err(invalid(format!(
-            "{id} is not ready: {:?}",
-            source.blocking_reasons
-        )));
-    }
-    let definition = factor_definition(id)?;
-    if !library.catalog.sources.iter().any(|source| {
-        source.readiness == DefinitionReadiness::Ready
-            && source.definition_ids.contains(&definition.definition_id)
-    }) {
-        return Err(invalid(format!(
-            "{id} is not ready; inspect its source blockers"
-        )));
-    }
-    Ok(definition)
-}
-
 pub(crate) fn factor_catalog(readiness: Option<&str>) -> Result<LibraryCatalog, LabError> {
     let mut catalog = library()?.catalog.clone();
     if let Some(readiness) = readiness {

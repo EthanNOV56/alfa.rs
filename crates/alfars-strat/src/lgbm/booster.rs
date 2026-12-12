@@ -10,7 +10,7 @@ use super::ffi::{FEATURE_BLOCK_ROWS, train_columns_raw};
 use super::params::{
     LgbmTrainingDecl, ResearchLgbmParams, is_multiclass_objective, native_lightgbm_parameters,
 };
-use crate::error::{StratError, StratStage};
+use crate::error::StratError;
 
 fn invalid(detail: impl Into<String>) -> StratError {
     StratError::InvalidRequest {
@@ -22,32 +22,6 @@ fn model_error(context: &str, error: impl std::fmt::Display) -> StratError {
     StratError::Model {
         detail: format!("native LightGBM {context} failed: {error}"),
     }
-}
-
-/// Restore a serialized LightGBM booster text buffer and predict on a row-major feature slice
-/// (`num_threads=1`).
-pub(crate) fn predict_booster_bytes(
-    model_bytes: &[u8],
-    row_major_features: &[f64],
-    feature_count: usize,
-) -> Result<Vec<f64>, StratError> {
-    let description = std::str::from_utf8(model_bytes)
-        .map_err(|error| model_error("model UTF-8 decode", error))?;
-    let booster =
-        Booster::from_string(description).map_err(|error| model_error("model restore", error))?;
-    if booster.num_features() != i32::try_from(feature_count).unwrap_or(i32::MAX) {
-        return Err(StratError::ArtifactMismatch {
-            detail: "native LightGBM model feature count mismatch".into(),
-        });
-    }
-    booster
-        .predict_with_params(
-            row_major_features,
-            i32::try_from(feature_count).map_err(|_| invalid("feature count exceeds i32"))?,
-            true,
-            "num_threads=1",
-        )
-        .map_err(|error| model_error("prediction", error))
 }
 
 /// Restored once for bounded, read-only fitted-period prediction blocks.
@@ -302,79 +276,6 @@ pub fn fit_predict_research(
     })
 }
 
-/// Pinned native LightGBM fit + restart-verified prediction over dense row-major feature slices.
-pub(crate) fn fit_native_lightgbm(
-    declaration: &LgbmTrainingDecl,
-    training_features: &[f64],
-    labels: &[f32],
-    inference_features: &[f64],
-    feature_count: usize,
-) -> Result<NativeLgbmFit, StratError> {
-    let parameters = native_lightgbm_parameters(declaration)?;
-    if feature_count == 0
-        || labels.is_empty()
-        || labels.len().checked_mul(feature_count) != Some(training_features.len())
-        || !inference_features.len().is_multiple_of(feature_count)
-        || inference_features.is_empty()
-    {
-        return Err(invalid(
-            "native LightGBM training/prediction shape is invalid",
-        ));
-    }
-    let width = i32::try_from(feature_count).map_err(|_| invalid("feature count exceeds i32"))?;
-    let dataset = Dataset::from_slice(training_features, labels, width, true)
-        .map_err(|error| model_error("Dataset construction", error))?;
-    let booster =
-        Booster::train(dataset, &parameters).map_err(|error| model_error("training", error))?;
-    let predictions = booster
-        .predict_with_params(inference_features, width, true, "num_threads=1")
-        .map_err(|error| model_error("prediction", error))?;
-    if predictions.len() != inference_features.len() / feature_count
-        || predictions.iter().any(|value| !value.is_finite())
-    {
-        return Err(StratError::Model {
-            detail: "native LightGBM predictions are invalid".into(),
-        });
-    }
-    let model_bytes = booster
-        .save_string()
-        .map_err(|error| model_error("model serialization", error))?
-        .into_bytes();
-    if model_bytes.len() > declaration.max_model_bytes_per_window {
-        return Err(StratError::ResourceLimit {
-            requested: model_bytes.len() as u64,
-            limit: declaration.max_model_bytes_per_window as u64,
-            stage: StratStage::ModelPersistence,
-        });
-    }
-    let restored = predict_booster_bytes(&model_bytes, inference_features, feature_count)?;
-    if restored.len() != predictions.len()
-        || restored
-            .iter()
-            .zip(&predictions)
-            .any(|(left, right)| left.to_bits() != right.to_bits())
-    {
-        return Err(StratError::ArtifactMismatch {
-            detail: "native LightGBM model/prediction restart mismatch".into(),
-        });
-    }
-    let feature_importance = booster
-        .feature_importance(ImportanceType::Gain)
-        .map_err(|error| model_error("feature importance", error))?;
-    if feature_importance.len() != feature_count
-        || feature_importance.iter().any(|value| !value.is_finite())
-    {
-        return Err(StratError::Model {
-            detail: "native LightGBM importance shape is invalid".into(),
-        });
-    }
-    Ok(NativeLgbmFit {
-        model_bytes,
-        predictions,
-        feature_importance,
-    })
-}
-
 /// Column-streamed native LightGBM training + restart-verified block prediction over
 /// `FeatureColumnSource`.
 pub fn fit_native_columns(
@@ -559,16 +460,11 @@ mod tests {
         };
         let decl = declaration();
         let rows: Vec<usize> = (0..n).collect();
-        let dense = fit_native_lightgbm(&decl, &dense_x, &labels, &dense_x, 2).unwrap();
         let bounded = fit_native_columns(&decl, &cols, &rows, &labels, 0..n).unwrap();
-        assert_eq!(dense.model_bytes, bounded.model_bytes);
-        assert_eq!(dense.feature_importance, bounded.feature_importance);
-        assert_eq!(dense.predictions.len(), bounded.predictions.len());
-        for (a, b) in dense.predictions.iter().zip(&bounded.predictions) {
-            assert_eq!(a.to_bits(), b.to_bits());
-        }
-        let replayed = predict_booster_bytes(&dense.model_bytes, &dense_x, 2).unwrap();
-        for (a, b) in dense.predictions.iter().zip(&replayed) {
+        let predictor = FittedLgbmPredictor::new(&bounded.model_bytes, 2).unwrap();
+        let replayed = predictor.predict(&dense_x).unwrap();
+        assert_eq!(bounded.predictions.len(), replayed.len());
+        for (a, b) in bounded.predictions.iter().zip(&replayed) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
         let mut research_params = ResearchLgbmParams::defaults(4);

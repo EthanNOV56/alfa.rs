@@ -1120,10 +1120,6 @@ use alfars_data::{
 };
 
 use super::eval::{EvalEngine, ExprInput, FactorValue};
-use crate::legacy::registry::{
-    CsPipelineDecl, MissingAction, MissingHandlingDecl, NeutralizeDecl, NeutralizeFactor,
-    StatsWindow, StatsWindowKind, WinsorDecl, WinsorMethod,
-};
 
 /// Canonical-Panel migration of the pre-CR-060 unit fixture. The hand-authored
 /// values remain an internal regression/lower-bound anchor only; correctness
@@ -1238,8 +1234,7 @@ pub(super) fn regression_panel(mut fields: Vec<(&str, Vec<Vec<f64>>)>) -> Panel 
 }
 
 /// Explicit synthetic 2-instrument × 3-session daily close panel paired with
-/// its backing `DatasetRegistry` for offline `PanelVersion` / `StablePanelVersion`
-/// and `legacy::qcut` contract tests.
+/// its backing `DatasetRegistry` for offline `PanelVersion` contract tests.
 fn synthetic_close_panel(_anchor: &str) -> (Panel, DatasetRegistry) {
     let fields = vec![(
         "close",
@@ -1334,19 +1329,14 @@ fn synthetic_close_panel(_anchor: &str) -> (Panel, DatasetRegistry) {
     (panel, registry)
 }
 
-fn strict_qcut_value(
-    anchor: &str,
-    expression: Expr,
-) -> (
-    FactorValue,
-    alfars_data::legacy::research::StablePanelVersion,
-) {
-    let (input, dataset_registry) = synthetic_close_panel(anchor);
+#[test]
+fn expr_factor_publish_preserves_verified_input_version() {
+    let (input, _) = synthetic_close_panel("expr_factor_publish_preserves_verified_input_version");
     let registry = platform();
     let engine = EvalEngine::new(&registry);
     let checked = registry
-        .check_expr(expression)
-        .expect("checked strict qcut expression");
+        .check_expr(parse("1d:close"))
+        .expect("checked expression");
     let request = super::eval::PreparedEvalRequest::new(
         FactorId::new(7201),
         checked,
@@ -1356,79 +1346,10 @@ fn strict_qcut_value(
         None,
         &registry,
     )
-    .expect("prepared strict qcut request");
+    .expect("prepared request");
     let value = engine
         .evaluate_batch(&request)
-        .expect("strict qcut synthetic panel evaluates");
-    let stable = alfars_data::legacy::research::StablePanelVersion::from_runtime(
-        value.input_version(),
-        value.dates(),
-        value.instruments(),
-        &dataset_registry,
-        "1d",
-        None,
-        None,
-    )
-    .expect("stable panel-version projection");
-    (value, stable)
-}
-
-fn strict_qcut_labels(
-    value: &FactorValue,
-    stable: &alfars_data::legacy::research::StablePanelVersion,
-    direction: alfars_contracts::domain_ids::expr::FactorDirection,
-    bins: usize,
-    budget: u64,
-) -> Result<crate::legacy::qcut::QcutLabels, FactorError> {
-    crate::legacy::qcut::factor_qcut_labels_from_panel(
-        value.panel(),
-        stable.clone(),
-        value.instance_fingerprint().to_string(),
-        value.version().seq,
-        value.input_version().fingerprint().to_string(),
-        direction,
-        bins,
-        budget,
-    )
-}
-
-#[test]
-fn expr_strict_qcut_labels_single_materialization_synthetic() {
-    let (value, stable) = strict_qcut_value(
-        "expr_strict_qcut_labels_single_materialization_synthetic",
-        parse("1d:close"),
-    );
-    let labels = strict_qcut_labels(
-        &value,
-        &stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Long,
-        2,
-        1 << 20,
-    )
-    .expect("one strict label carrier");
-    assert_eq!(
-        labels.labels.len(),
-        value.dates().len() * value.instruments().len()
-    );
-    assert!(
-        labels
-            .formation
-            .iter()
-            .all(|state| *state == crate::legacy::qcut::QcutFormationState::Available)
-    );
-    let roundtrip = serde_json::from_str::<crate::legacy::qcut::QcutLabels>(
-        &serde_json::to_string(&labels).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(roundtrip, labels);
-}
-
-#[test]
-fn expr_factor_publish_preserves_verified_input_version_for_qcut() {
-    let (value, _stable) = strict_qcut_value(
-        "expr_factor_publish_preserves_verified_input_version_for_qcut",
-        parse("1d:close"),
-    );
+        .expect("synthetic panel evaluates");
     let published = value
         .publish(RevisionReason::ImplementationChange)
         .expect("factor revision publication");
@@ -1436,215 +1357,6 @@ fn expr_factor_publish_preserves_verified_input_version_for_qcut() {
         published.input_version().fingerprint(),
         value.input_version().fingerprint()
     );
-}
-
-#[test]
-fn expr_strict_qcut_leading_formation_policy_synthetic() {
-    let (value, stable) = strict_qcut_value(
-        "expr_strict_qcut_leading_formation_policy_synthetic",
-        parse("ts_delay(1d:close, 1)"),
-    );
-    let labels = strict_qcut_labels(
-        &value,
-        &stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Long,
-        2,
-        1 << 20,
-    )
-    .expect("leading missing row is formation warmup");
-    assert_eq!(
-        labels.formation[0],
-        crate::legacy::qcut::QcutFormationState::UnavailableFormation
-    );
-    assert!(
-        labels.formation[1..]
-            .iter()
-            .all(|state| *state == crate::legacy::qcut::QcutFormationState::Available)
-    );
-    let weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
-    assert!(
-        weights.weights[..value.instruments().len()]
-            .iter()
-            .all(|weight| *weight == 0.0)
-    );
-}
-
-#[test]
-fn expr_strict_signed_top_bottom_only_synthetic() {
-    let (value, stable) = strict_qcut_value(
-        "expr_strict_signed_top_bottom_only_synthetic",
-        parse("1d:close"),
-    );
-    let labels = strict_qcut_labels(
-        &value,
-        &stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Long,
-        2,
-        1 << 20,
-    )
-    .unwrap();
-    let weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
-    for row in weights.weights.chunks_exact(value.instruments().len()) {
-        let positive = row
-            .iter()
-            .copied()
-            .filter(|weight| *weight > 0.0)
-            .sum::<f64>();
-        let negative = row
-            .iter()
-            .copied()
-            .filter(|weight| *weight < 0.0)
-            .sum::<f64>();
-        assert_eq!(positive, 1.0);
-        assert_eq!(negative, -1.0);
-        assert_eq!(row.iter().sum::<f64>(), 0.0);
-    }
-}
-
-#[test]
-fn factor_direction_applied_exactly_once_synthetic() {
-    let (long, long_stable) = strict_qcut_value(
-        "factor_direction_applied_exactly_once_synthetic-long",
-        parse("1d:close"),
-    );
-    let (reverse, reverse_stable) = strict_qcut_value(
-        "factor_direction_applied_exactly_once_synthetic-reverse",
-        parse("neg(1d:close)"),
-    );
-    let long_labels = strict_qcut_labels(
-        &long,
-        &long_stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Long,
-        2,
-        1 << 20,
-    )
-    .unwrap();
-    let reverse_labels = strict_qcut_labels(
-        &reverse,
-        &reverse_stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Reverse,
-        2,
-        1 << 20,
-    )
-    .unwrap();
-    for (long, reverse) in long_labels.labels.iter().zip(&reverse_labels.labels) {
-        assert_eq!(long.map(|label| 1 - label), *reverse);
-    }
-}
-
-#[test]
-fn expr_strict_qcut_wire_roundtrip() {
-    let (value, stable) = strict_qcut_value("expr_strict_qcut_wire_roundtrip", parse("1d:close"));
-    let labels = strict_qcut_labels(
-        &value,
-        &stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Long,
-        2,
-        1 << 20,
-    )
-    .unwrap();
-    let weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20).unwrap();
-    let encoded = serde_json::to_string(&weights).unwrap();
-    assert_eq!(
-        serde_json::from_str::<crate::legacy::qcut::FactorWeightMatrix>(&encoded).unwrap(),
-        weights
-    );
-}
-
-#[test]
-fn expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_synthetic() {
-    let (value, stable) = strict_qcut_value(
-        "expr_qcut_weight_construction_rejects_tampered_or_invalid_carriers_synthetic",
-        parse("1d:close"),
-    );
-    let labels = strict_qcut_labels(
-        &value,
-        &stable,
-        alfars_contracts::domain_ids::expr::FactorDirection::Long,
-        2,
-        1 << 20,
-    )
-    .expect("synthetic qcut labels");
-
-    let mut tampered = labels.clone();
-    tampered.labels[0] = tampered.labels[0].map(|label| 1 - label);
-    assert!(matches!(
-        crate::legacy::qcut::signed_top_bottom_weights(&tampered, 1 << 20),
-        Err(FactorError::ContractViolation { .. })
-    ));
-
-    let mut out_of_range = labels.clone();
-    out_of_range.labels[0] = Some(out_of_range.rule.bins as u32);
-    out_of_range.payload_fingerprint = out_of_range
-        .computed_payload_fingerprint()
-        .expect("recomputed adversarial carrier fingerprint");
-    assert!(matches!(
-        crate::legacy::qcut::signed_top_bottom_weights(&out_of_range, 1 << 20),
-        Err(FactorError::ContractViolation { .. })
-    ));
-
-    let mut wrong_axes = labels.clone();
-    wrong_axes.instruments.reverse();
-    wrong_axes.payload_fingerprint = wrong_axes
-        .computed_payload_fingerprint()
-        .expect("recomputed adversarial axes fingerprint");
-    assert!(matches!(
-        crate::legacy::qcut::signed_top_bottom_weights(&wrong_axes, 1 << 20),
-        Err(FactorError::ContractViolation { .. })
-    ));
-
-    let mut weights = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20)
-        .expect("synthetic factor weights");
-    weights.weights[0] += 0.25;
-    weights.payload_fingerprint = weights
-        .computed_payload_fingerprint()
-        .expect("recomputed adversarial weight fingerprint");
-    assert!(matches!(
-        weights.validate_integrity(),
-        Err(FactorError::ContractViolation { .. })
-    ));
-    assert!(matches!(
-        weights.to_panel_core(),
-        Err(FactorError::ContractViolation { .. })
-    ));
-
-    let mut trailing_unavailable = crate::legacy::qcut::signed_top_bottom_weights(&labels, 1 << 20)
-        .expect("synthetic factor weights");
-    let width = trailing_unavailable.instruments.len();
-    let tail = trailing_unavailable.weights.len() - width;
-    trailing_unavailable.weights[tail..].fill(0.0);
-    trailing_unavailable.payload_fingerprint = trailing_unavailable
-        .computed_payload_fingerprint()
-        .expect("recomputed trailing-unavailable fingerprint");
-    assert!(matches!(
-        trailing_unavailable.validate_integrity(),
-        Err(FactorError::ContractViolation { .. })
-    ));
-
-    assert!(matches!(
-        strict_qcut_labels(
-            &value,
-            &stable,
-            alfars_contracts::domain_ids::expr::FactorDirection::Long,
-            value.instruments().len() + 1,
-            1,
-        ),
-        Err(FactorError::ContractViolation { .. })
-    ));
-}
-
-#[test]
-fn expr_strict_qcut_signature_shapes_compile() {
-    let label_ref = crate::legacy::qcut::QcutLabelId {
-        carrier_schema_version: "qcut-label-carrier.v1".into(),
-        rule: crate::legacy::qcut::QcutRule {
-            bins: 2,
-            rank_method: crate::legacy::qcut::QcutRankMethod::AverageRankAlpha,
-            rule_version: "alpha-qcut.v1".into(),
-        },
-        payload_fingerprint: "fp".into(),
-    };
-    assert_eq!(label_ref.carrier_schema_version, "qcut-label-carrier.v1");
 }
 
 #[test]
@@ -2403,50 +2115,7 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
     let exact_nodes = unary_chain(MAX_PROGRAM_NODES - 1);
     let node_stats = exact_nodes.admit().expect("exact node limit is admitted");
     assert_eq!(node_stats.unique_nodes, MAX_PROGRAM_NODES);
-
-    let raw_contract = |expression: Expr| {
-        let output_freq = expression.output_freq();
-        let operator_refs = expression.operators();
-        crate::legacy::registry::FactorContract {
-            id: FactorId::new(0),
-            expression,
-            output_freq,
-            market_params: crate::legacy::registry::MarketParamsDecl {
-                markets: Vec::new(),
-            },
-            coverage: crate::legacy::registry::CoverageDecl {
-                covered_range: None,
-                min_coverage: 0.8,
-                expected_missing_ratio: 0.1,
-                changes_watch: false,
-            },
-            premise: crate::legacy::registry::PremiseDecl {
-                premises: Vec::new(),
-            },
-            dependencies: Vec::new(),
-            cs_pipeline: None,
-            operator_refs,
-        }
-    };
-    let graph = crate::legacy::registry::DependencyGraph::new();
-    let mut factor_registry =
-        crate::legacy::registry::FactorRegistry::new(&graph, &OperatorRegistry::platform());
-    let checked_exact =
-        crate::legacy::registry::CheckedFactorContract::check(raw_contract(exact_nodes), &registry)
-            .expect("exact structural limit contract checks");
-    assert!(
-        factor_registry
-            .register_checked(checked_exact, &gate_evidence())
-            .is_ok(),
-        "FactorContract at the exact structural limit is admitted"
-    );
-    assert!(matches!(
-        crate::legacy::registry::CheckedFactorContract::check(
-            raw_contract(unary_chain(MAX_PROGRAM_NODES)),
-            &registry,
-        ),
-        Err(FactorError::ResourceLimit { .. })
-    ));
+    assert!(registry.check_expr(exact_nodes).is_ok());
 
     let check_rejects_before_binding = |expression: Expr, boundary: &str| {
         let result = registry.check_expr(expression);
@@ -2455,6 +2124,7 @@ fn expr_ast_resource_limit_plus_one_rejected_before_eval() {
             "{boundary} plus one must fail common admission before EvalEngine input binding/output allocation: {result:?}"
         );
     };
+    check_rejects_before_binding(unary_chain(MAX_PROGRAM_NODES), "unary node");
     check_rejects_before_binding(flat_call(MAX_PROGRAM_NODES), "node");
 
     let shared_call = |references: usize| {
@@ -3119,180 +2789,6 @@ fn lane2_vector_reduce_index_semantics() {
 }
 
 #[test]
-fn lane2_cs_undefined_window_winsor_and_mark_semantics_fail_closed() {
-    let winsor = CsPipelineDecl {
-        winsorize: Some(WinsorDecl {
-            method: WinsorMethod::Quantile(0.25, 0.75),
-            bounds: (0.25, 0.75),
-        }),
-        standardize: None,
-        neutralize: None,
-        missing: MissingHandlingDecl {
-            mapping: Vec::new(),
-        },
-        statistics_window: StatsWindow {
-            kind: StatsWindowKind::Rolling,
-            length: 1,
-        },
-    };
-    assert!(matches!(
-        winsor.validate(),
-        Err(FactorError::ContractViolation { ref detail })
-            if detail.contains("WinsorDecl.bounds has no frozen numeric application")
-    ));
-
-    let mut multirow = winsor.clone();
-    multirow.winsorize = None;
-    multirow.statistics_window.length = 4;
-    assert!(matches!(
-        multirow.validate(),
-        Err(FactorError::ContractViolation { ref detail })
-            if detail.contains("Rolling/Expanding estimation semantics are not frozen")
-    ));
-
-    let mut marked = multirow;
-    marked.statistics_window.length = 1;
-    marked.missing.mapping = vec![(MissingReason::Missing, MissingAction::Mark)];
-    assert!(matches!(
-        marked.validate(),
-        Err(FactorError::ContractViolation { ref detail })
-            if detail.contains("authoritative QualityMark source/time provenance")
-    ));
-}
-
-#[test]
-fn lane2_cs_pipeline_rejects_nonfinite_or_unordered_configuration() {
-    let decl = |method, bounds, length| CsPipelineDecl {
-        winsorize: Some(WinsorDecl { method, bounds }),
-        standardize: None,
-        neutralize: None,
-        missing: MissingHandlingDecl {
-            mapping: Vec::new(),
-        },
-        statistics_window: StatsWindow {
-            kind: StatsWindowKind::Rolling,
-            length,
-        },
-    };
-
-    for (label, invalid) in [
-        (
-            "zero statistics window",
-            decl(WinsorMethod::Sigma(1.0), (-1.0, 1.0), 0),
-        ),
-        (
-            "negative sigma",
-            decl(WinsorMethod::Sigma(-1.0), (-1.0, 1.0), 1),
-        ),
-        (
-            "nan sigma",
-            decl(WinsorMethod::Sigma(f64::NAN), (-1.0, 1.0), 1),
-        ),
-        (
-            "infinite sigma",
-            decl(WinsorMethod::Sigma(f64::INFINITY), (-1.0, 1.0), 1),
-        ),
-        (
-            "nan output bound",
-            decl(WinsorMethod::Sigma(1.0), (f64::NAN, 1.0), 1),
-        ),
-        (
-            "infinite output bound",
-            decl(WinsorMethod::Sigma(1.0), (-1.0, f64::INFINITY), 1),
-        ),
-        (
-            "reversed output bounds",
-            decl(WinsorMethod::Sigma(1.0), (2.0, 1.0), 1),
-        ),
-        (
-            "nan quantile",
-            decl(WinsorMethod::Quantile(f64::NAN, 0.8), (0.0, 1.0), 1),
-        ),
-        (
-            "infinite quantile",
-            decl(WinsorMethod::Quantile(0.2, f64::INFINITY), (0.0, 1.0), 1),
-        ),
-        (
-            "low quantile outside domain",
-            decl(WinsorMethod::Quantile(-0.1, 0.8), (0.0, 1.0), 1),
-        ),
-        (
-            "high quantile outside domain",
-            decl(WinsorMethod::Quantile(0.2, 1.1), (0.0, 1.0), 1),
-        ),
-        (
-            "reversed quantiles",
-            decl(WinsorMethod::Quantile(0.8, 0.2), (0.0, 1.0), 1),
-        ),
-    ] {
-        assert!(
-            matches!(
-                invalid.validate(),
-                Err(FactorError::ContractViolation { .. })
-            ),
-            "{label} must fail closed"
-        );
-    }
-
-    for valid_but_unsupported in [
-        decl(WinsorMethod::Sigma(0.0), (-1.0, 1.0), 1),
-        decl(WinsorMethod::Quantile(0.5, 0.5), (0.0, 0.0), 1),
-    ] {
-        assert!(matches!(
-            valid_but_unsupported.validate(),
-            Err(FactorError::ContractViolation { ref detail })
-                if detail.contains("WinsorDecl.bounds has no frozen numeric application")
-        ));
-    }
-
-    let empty_neutralize_field = CsPipelineDecl {
-        winsorize: None,
-        standardize: None,
-        neutralize: Some(NeutralizeDecl {
-            factors: vec![NeutralizeFactor {
-                field: FieldName::new(""),
-                version: None,
-            }],
-        }),
-        missing: MissingHandlingDecl {
-            mapping: Vec::new(),
-        },
-        statistics_window: StatsWindow {
-            kind: StatsWindowKind::Rolling,
-            length: 1,
-        },
-    };
-    assert!(matches!(
-        empty_neutralize_field.validate(),
-        Err(FactorError::ContractViolation { ref detail })
-            if detail.contains("fields must be non-empty")
-    ));
-
-    let declared_neutralization = CsPipelineDecl {
-        winsorize: None,
-        standardize: None,
-        neutralize: Some(NeutralizeDecl {
-            factors: vec![NeutralizeFactor {
-                field: FieldName::new("1d:total_mv"),
-                version: None,
-            }],
-        }),
-        missing: MissingHandlingDecl {
-            mapping: Vec::new(),
-        },
-        statistics_window: StatsWindow {
-            kind: StatsWindowKind::Rolling,
-            length: 1,
-        },
-    };
-    assert!(matches!(
-        declared_neutralization.validate(),
-        Err(FactorError::ContractViolation { ref detail })
-            if detail.contains("requires external factor columns")
-    ));
-}
-
-#[test]
 fn lane2_nan_inf_no_silent_propagation() {
     let reg = platform();
     let engine = EvalEngine::new(&reg);
@@ -3430,58 +2926,10 @@ fn lane2_engine_entry_hygiene() {
 }
 
 // ---------------------------------------------------------------------------
-// L2-P3 (cr-l2-009): registry / deps / version / mine landing
+// L2-P3 (cr-l2-009): version publication & identity serialization
 // ---------------------------------------------------------------------------
 
 use super::error::RevisionReason;
-use crate::legacy::registry::{
-    CheckedFactorContract, CollinearVerdict, CoverageDecl, Dependency, DependencyGraph,
-    DependencyKind, FactorContract, FactorRegistry, GateEvidence, MarketParams, MarketParamsDecl,
-    Premise, PremiseDecl,
-};
-
-fn register_checked_contract(
-    registry: &mut FactorRegistry,
-    contract: FactorContract,
-    evidence: &GateEvidence,
-) -> Result<FactorId, FactorError> {
-    let checked = CheckedFactorContract::check(contract, &platform())?;
-    registry.register_checked(checked, evidence)
-}
-
-fn gate_evidence() -> GateEvidence {
-    GateEvidence {
-        definition_doc: "def".to_string(),
-        inspection_report: "report".to_string(),
-        code_id: "code".to_string(),
-        dependency_data: Vec::new(),
-        version: "v1".to_string(),
-        author: "author".to_string(),
-    }
-}
-
-fn make_contract(expr: Expr, ops: Vec<super::OperatorId>, deps: Vec<Dependency>) -> FactorContract {
-    FactorContract {
-        id: FactorId::new(0),
-        expression: expr.clone(),
-        output_freq: expr.output_freq(),
-        market_params: MarketParamsDecl {
-            markets: Vec::new(),
-        },
-        coverage: CoverageDecl {
-            covered_range: None,
-            min_coverage: 0.8,
-            expected_missing_ratio: 0.1,
-            changes_watch: false,
-        },
-        premise: PremiseDecl {
-            premises: Vec::new(),
-        },
-        dependencies: deps,
-        cs_pipeline: None,
-        operator_refs: ops,
-    }
-}
 
 fn eval_close(values: Vec<f64>) -> FactorValue {
     let engine = EvalEngine::new(&platform());
@@ -3493,168 +2941,6 @@ fn eval_close(values: Vec<f64>) -> FactorValue {
         )]))],
     );
     engine.evaluate_batch(&request).unwrap()
-}
-
-#[test]
-fn lane2_gate_requires_six_artifacts() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let mut ev = gate_evidence();
-    ev.definition_doc.clear();
-    assert!(matches!(
-        register_checked_contract(&mut registry, contract, &ev),
-        Err(FactorError::GateRejected { .. })
-    ));
-    let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
-    assert!(registry.get(&id).is_some());
-}
-
-#[test]
-fn lane2_coverage_declared_and_watched() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let mut contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    contract.coverage = CoverageDecl {
-        covered_range: DateRange::new(Date::from_days(1), Date::from_days(100)),
-        min_coverage: 0.9,
-        expected_missing_ratio: 0.05,
-        changes_watch: true,
-    };
-    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
-    let c = registry.coverage(&id).unwrap();
-    assert_eq!(c.min_coverage, 0.9);
-    assert!(c.changes_watch);
-}
-
-#[test]
-fn lane2_premise_change_triggers_structural_alert() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let mut contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    contract.premise = PremiseDecl {
-        premises: vec![Premise {
-            kind: "field".to_string(),
-            description: "close availability".to_string(),
-            watch: vec!["field_discontinued".to_string()],
-        }],
-    };
-    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
-    let p = registry.premise(&id).unwrap();
-    assert!(
-        p.premises[0]
-            .watch
-            .iter()
-            .any(|w| w == "field_discontinued")
-    );
-}
-
-#[test]
-fn lane2_cross_market_reuse_requires_regate() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let mut c1 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    c1.market_params = MarketParamsDecl {
-        markets: vec![MarketParams {
-            market: "cn".to_string(),
-            params: vec![],
-            version: "v1".to_string(),
-        }],
-    };
-    let mut c2 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    c2.market_params = MarketParamsDecl {
-        markets: vec![MarketParams {
-            market: "hk".to_string(),
-            params: vec![],
-            version: "v1".to_string(),
-        }],
-    };
-    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
-    let id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
-    assert_ne!(id1, id2);
-    assert_eq!(registry.markets(&id2).unwrap().markets[0].market, "hk");
-}
-
-#[test]
-fn seam_b23_same_semantic_same_id() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let c1 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let c2 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
-    let id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
-    assert_eq!(id1, id2, "B23: same semantic => same id");
-}
-
-#[test]
-fn seam_b23_semantic_change_new_id() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let c1 = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let c2 = make_contract(parse("1d:high"), Vec::new(), Vec::new());
-    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
-    let id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
-    assert_ne!(id1, id2, "B23: semantic change => new id");
-}
-
-#[test]
-fn expr_registry_explicit_dependency_changes_semantic_identity() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let dependency = |handle| Dependency {
-        kind: DependencyKind::Data(DatasetHandle(handle)),
-        role: "daily close input".into(),
-    };
-    let first = make_contract(parse("1d:close"), Vec::new(), vec![dependency(41)]);
-    let second = make_contract(parse("1d:close"), Vec::new(), vec![dependency(42)]);
-    let mut first_evidence = gate_evidence();
-    first_evidence.dependency_data = vec![DatasetHandle(41)];
-    let mut second_evidence = gate_evidence();
-    second_evidence.dependency_data = vec![DatasetHandle(42)];
-    let first_id = register_checked_contract(&mut registry, first, &first_evidence).unwrap();
-    let second_id = register_checked_contract(&mut registry, second, &second_evidence).unwrap();
-    assert_ne!(first_id, second_id);
-}
-
-#[test]
-fn expr_registry_rejects_unknown_or_retired_factor_dependencies() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let dependent = |expression: &str, id: FactorId| {
-        make_contract(
-            parse(expression),
-            Vec::new(),
-            vec![Dependency {
-                kind: DependencyKind::Factor(id),
-                role: "upstream factor".into(),
-            }],
-        )
-    };
-    assert!(matches!(
-        register_checked_contract(
-            &mut registry,
-            dependent("1d:high", FactorId::new(999)),
-            &gate_evidence(),
-        ),
-        Err(FactorError::ContractViolation { .. })
-    ));
-
-    let upstream = register_checked_contract(
-        &mut registry,
-        make_contract(parse("1d:close"), Vec::new(), Vec::new()),
-        &gate_evidence(),
-    )
-    .unwrap();
-    assert!(
-        register_checked_contract(
-            &mut registry,
-            dependent("1d:high", upstream.clone()),
-            &gate_evidence(),
-        )
-        .is_ok()
-    );
-    registry.deregister(&upstream).unwrap();
-    assert!(matches!(
-        register_checked_contract(
-            &mut registry,
-            dependent("1d:low", upstream),
-            &gate_evidence()
-        ),
-        Err(FactorError::ContractViolation { .. })
-    ));
 }
 
 #[test]
@@ -3705,25 +2991,6 @@ fn seam_serde_roundtrip_identity_types() {
 }
 
 #[test]
-fn seam_eval_chain_factor_id() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id = register_checked_contract(&mut registry, contract, &gate_evidence()).unwrap();
-    let engine = EvalEngine::new(&platform());
-    let request = eval_request_with_id(
-        id.clone(),
-        parse("1d:close"),
-        vec![ExprInput::panel(regression_panel(vec![(
-            "close",
-            vec![vec![1.0, 2.0]],
-        )]))],
-        None,
-    );
-    let fv = engine.evaluate_batch(&request).unwrap();
-    assert_eq!(fv.id, id, "FactorValue.id must carry registered FactorId");
-}
-
-#[test]
 fn lane2_recompute_publishes_new_version() {
     let v1 = eval_close(vec![1.0, 2.0, 3.0]);
     // A-19.1 (cr-l2-009): Initial allowed on seq=1, rejected on seq>1.
@@ -3749,120 +3016,6 @@ fn expr_factor_version_publish_overflow_is_typed() {
         value.publish(RevisionReason::ImplementationChange),
         Err(FactorError::ResourceLimit { .. })
     ));
-}
-
-#[test]
-fn expr_factor_registry_deregister_preserves_history_without_dangling_semantic_id() {
-    let graph = DependencyGraph::new();
-    let operators = OperatorRegistry::platform();
-    let mut registry = FactorRegistry::new(&graph, &operators);
-    let contract = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let id = register_checked_contract(&mut registry, contract.clone(), &gate_evidence())
-        .expect("initial registration");
-
-    registry.deregister(&id).expect("deregister live factor");
-    assert!(registry.get(&id).is_some(), "history remains queryable");
-    assert!(!registry.list().contains(&id), "retired id is not live");
-    assert!(registry.resolve_u64(id.as_u64()).is_none());
-
-    let reactivated = register_checked_contract(&mut registry, contract, &gate_evidence())
-        .expect("same semantic identity reactivates");
-    assert_eq!(reactivated, id);
-    assert_eq!(registry.list(), vec![id]);
-}
-
-#[test]
-fn expr_factor_registry_deregister_retires_downstream_live_closure() {
-    let operators = OperatorRegistry::platform();
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &operators);
-    let upstream = make_contract(parse("1d:close"), Vec::new(), Vec::new());
-    let upstream_id =
-        register_checked_contract(&mut registry, upstream.clone(), &gate_evidence()).unwrap();
-    let downstream = make_contract(
-        parse("1d:open"),
-        Vec::new(),
-        vec![Dependency {
-            kind: DependencyKind::Factor(upstream_id.clone()),
-            role: "upstream factor".to_string(),
-        }],
-    );
-    let downstream_id =
-        register_checked_contract(&mut registry, downstream.clone(), &gate_evidence()).unwrap();
-
-    registry.deregister(&upstream_id).unwrap();
-    assert!(registry.list().is_empty());
-    assert!(registry.get(&upstream_id).is_some());
-    assert!(registry.get(&downstream_id).is_some());
-    assert!(matches!(
-        register_checked_contract(&mut registry, downstream.clone(), &gate_evidence()),
-        Err(FactorError::ContractViolation { ref detail })
-            if detail.contains("is not a live registration")
-    ));
-
-    assert_eq!(
-        register_checked_contract(&mut registry, upstream, &gate_evidence()).unwrap(),
-        upstream_id
-    );
-    assert_eq!(
-        register_checked_contract(&mut registry, downstream, &gate_evidence()).unwrap(),
-        downstream_id
-    );
-    assert_eq!(registry.list(), vec![upstream_id, downstream_id]);
-}
-
-#[test]
-fn lane2_collinearity_declared_overlap() {
-    let mut registry = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let op = parse("ts_mean(1d:x, 2)").operators().remove(0);
-    let c1 = make_contract(parse("ts_mean(1d:x, 2)"), vec![op.clone()], Vec::new());
-    let c2 = make_contract(parse("ts_mean(1d:y, 2)"), vec![op.clone()], Vec::new());
-    let id1 = register_checked_contract(&mut registry, c1, &gate_evidence()).unwrap();
-    let _id2 = register_checked_contract(&mut registry, c2, &gate_evidence()).unwrap();
-    let report = registry.collinearity(&id1);
-    assert!(report.verdict == CollinearVerdict::Redundant);
-    assert!(report.peers.iter().all(|peer| peer.correlation == 0.5));
-    // Disjoint operators → Independent.
-    let mut registry2 = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let op_a = parse("ts_mean(1d:x, 2)").operators().remove(0);
-    let op_b = parse("cs_rank(1d:y)").operators().remove(0);
-    let a = make_contract(parse("ts_mean(1d:x, 2)"), vec![op_a], Vec::new());
-    let b = make_contract(parse("cs_rank(1d:y)"), vec![op_b], Vec::new());
-    let ida = register_checked_contract(&mut registry2, a, &gate_evidence()).unwrap();
-    let _idb = register_checked_contract(&mut registry2, b, &gate_evidence()).unwrap();
-    let report2 = registry2.collinearity(&ida);
-    assert!(report2.verdict == CollinearVerdict::Independent);
-
-    // Same declared operator and input surface, but a distinct market-scoped
-    // semantic definition, is complete structural overlap.
-    let mut registry3 = FactorRegistry::new(&DependencyGraph::new(), &OperatorRegistry::platform());
-    let operator = parse("ts_mean(1d:x, 2)").operators().remove(0);
-    let mut cn = make_contract(
-        parse("ts_mean(1d:x, 2)"),
-        vec![operator.clone()],
-        Vec::new(),
-    );
-    cn.market_params.markets.push(MarketParams {
-        market: "cn".into(),
-        params: Vec::new(),
-        version: "v1".into(),
-    });
-    let mut hk = make_contract(parse("ts_mean(1d:x, 2)"), vec![operator], Vec::new());
-    hk.market_params.markets.push(MarketParams {
-        market: "hk".into(),
-        params: Vec::new(),
-        version: "v1".into(),
-    });
-    let cn_id = register_checked_contract(&mut registry3, cn, &gate_evidence()).unwrap();
-    let hk_id = register_checked_contract(&mut registry3, hk, &gate_evidence()).unwrap();
-    let complete = registry3.collinearity(&cn_id);
-    assert_eq!(complete.verdict, CollinearVerdict::Rejected);
-    assert_eq!(complete.peers[0].peer, hk_id);
-    assert_eq!(complete.peers[0].correlation, 1.0);
-
-    registry3.deregister(&hk_id).unwrap();
-    let after_retirement = registry3.collinearity(&cn_id);
-    assert!(after_retirement.peers.is_empty());
-    assert_eq!(after_retirement.verdict, CollinearVerdict::Independent);
 }
 
 #[test]

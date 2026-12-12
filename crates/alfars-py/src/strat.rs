@@ -41,10 +41,6 @@ impl PyStratLgbmResearch {
 #[pymethods]
 impl PyStratLgbmResearch {
     #[getter]
-    fn _is_native_library(&self) -> bool {
-        self.inner.has_native_library_origin()
-    }
-    #[getter]
     fn fitted_dates(&self) -> Vec<u64> {
         self.inner
             .fitted_dates()

@@ -44,7 +44,7 @@ pub fn eval_raw_factor_matrix(
     max_task_allocation_bytes: u64,
     max_threads: Option<usize>,
 ) -> Result<RawFactorMatrixOutput, LabError> {
-    if lab.data_env().is_none_or(|env| env.has_onboarding_inputs()) {
+    if lab.data_env().is_none() {
         return Err(LabError::Internal(
             "factor evaluation requires a configured data environment — construct with \
              AlfarsLab.from_config(toml_path), AlfarsLab.from_parquet(path), or \
@@ -233,7 +233,7 @@ pub fn eval_raw_factor_matrix_many(
     max_task_allocation_bytes: u64,
     max_threads: Option<usize>,
 ) -> Result<RawFactorMatrixManyOutput, LabError> {
-    if lab.data_env().is_none_or(|env| env.has_onboarding_inputs()) {
+    if lab.data_env().is_none() {
         return Err(LabError::Internal(
             "factor evaluation requires a configured data environment — construct with \
              AlfarsLab.from_config(toml_path), AlfarsLab.from_parquet(path), or \

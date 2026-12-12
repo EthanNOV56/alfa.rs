@@ -784,9 +784,9 @@ mod tests {
                 }
                 let mut body = vec![0u8; content_length];
                 reader.read_exact(&mut body).unwrap();
+                thread_calls.fetch_add(1, Ordering::SeqCst);
                 reader.get_mut().write_all(raw_reply.as_bytes()).unwrap();
                 reader.get_mut().flush().unwrap();
-                thread_calls.fetch_add(1, Ordering::SeqCst);
             }
         });
         (format!("http://{addr}"), calls, handle)
@@ -815,8 +815,8 @@ mod tests {
             matches!(err, TushareError::Http(ref msg) if msg.contains("302")),
             "expected HTTP 302 fail-closed error, got {err:?}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let (endpoint403, calls403, server403) = spawn_raw_http_server(vec![
             "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
@@ -830,8 +830,8 @@ mod tests {
             matches!(err403, TushareError::Http(ref msg) if msg.contains("403")),
             "expected HTTP 403 fail-closed error, got {err403:?}"
         );
-        assert_eq!(calls403.load(Ordering::SeqCst), 1);
         server403.join().unwrap();
+        assert_eq!(calls403.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -850,8 +850,8 @@ mod tests {
             matches!(err, TushareError::Http(ref msg) if msg.contains("500")),
             "expected HTTP 500 failure, got {err:?}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), RETRIES);
         server.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), RETRIES);
     }
 
     #[test]
@@ -876,7 +876,7 @@ mod tests {
             matches!(err, TushareError::Http(ref msg) if msg.contains("exceeds 512-byte limit")),
             "expected oversize body failure, got {err:?}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

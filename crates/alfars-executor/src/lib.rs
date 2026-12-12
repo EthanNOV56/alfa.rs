@@ -22,7 +22,6 @@ pub mod error;
 #[cfg(feature = "gpu")]
 pub mod gpu_t1;
 pub mod intraday;
-pub mod legacy;
 pub mod nav_account;
 pub mod t1;
 pub mod tradability;

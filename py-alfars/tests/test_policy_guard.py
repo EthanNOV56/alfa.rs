@@ -104,157 +104,40 @@ def test_hygiene_catches_personal_paths_and_broken_links(tmp_path: Path) -> None
     assert "broken relative link" in joined
 
 
-def test_repo_policy_covers_all_21_crates() -> None:
+def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
-    assert len(cfg["architecture"]["layers"]) == 21
-    assert cfg["architecture"]["layers"]["alfars-contracts"] == 0
-    assert cfg["architecture"]["heavy_deps"]["libm"] == ["alfars-finmath"]
-    assert ["alfars-core", "alfars-contracts"] in cfg["architecture"]["unidirectional_pipelines"]
-    assert (
-        ["alfars-persistence", "alfars-data"]
-        not in cfg["architecture"]["unidirectional_pipelines"]
-    )
-    assert ["alfars-data", "alfars-persistence"] in cfg["architecture"]["independent_siblings"]
-    assert cfg["architecture"]["zero_workspace_deps"] == ["alfars-core", "alfars-finmath"]
-    assert cfg["architecture"]["heavy_deps"]["windows-permissions"] == ["alfars-persistence"]
-    assert cfg["architecture"]["heavy_deps"]["winsafe"] == ["alfars-persistence"]
-    assert cfg["architecture"]["heavy_deps"]["lz4"] == ["alfars-persistence"]
-    assert cfg["architecture"]["heavy_deps"]["rustix"] == [
-        "alfars-persistence",
-        "alfars-data",
-    ]
-    assert "tower-http" not in cfg["architecture"]["heavy_deps"]
-    assert cfg["architecture"]["heavy_deps"]["axum"] == ["alfars-server"]
-    assert cfg["architecture"]["heavy_deps"]["tracing-appender"] == ["alfars-cli"]
-    assert cfg["architecture"]["heavy_deps"]["time"] == ["alfars-cli"]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_contracts::legacy"] == [
-        "alfars-data",
-        "alfars-executor",
-        "alfars-portfolio",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::execution"] == [
-        "alfars-executor",
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["heavy_deps"]["cudarc"] == ["alfars-executor"]
-    assert cfg["architecture"]["heavy_deps"]["zeroize"] == ["alfars-persistence"]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_data::legacy::research"] == [
-        "alfars-diag",
-        "alfars-executor",
-        "alfars-expr",
-        "alfars-lab",
-    ]
-    assert cfg["architecture"].get("legacy_internal_seams", {}) == {}
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::factor_warehouse"] == [
-        "alfars-lab",
-        "alfars-warehouse",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::registry"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_expr::legacy::qcut"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"][
-        "alfars_strat::legacy::factor_warehouse"
-    ] == [
-        "alfars-lab",
-    ]
-    assert "alfars_strat::legacy::factor_warehouse" not in cfg["architecture"].get(
-        "legacy_internal_seams", {}
-    )
-    assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-strat/src/legacy"]
-    ) == {
-        "FactorPanelView",
-        "FittedLgbmPredictor",
-        "LgbmTrainingDecl",
-        "LinearWfConfig",
-        "MissingPolicy",
-        "OnlineExpertConfig",
-        "PrefixGrams",
-        "PreviewMethod",
-        "ResearchLgbmParams",
-        "StratError",
-        "StratStage",
-    }
-    # Historic ADR-016 milestone: alfars-risk is the first 100% legacy-free L2 crate.
-    assert "alfars_risk::legacy::book_compat" not in cfg["architecture"]["legacy_quarantine"]
-    assert "crates/alfars-risk/src/legacy" not in cfg["architecture"]["legacy_forbid_inherent_impls"]
-    assert not any(
-        k.startswith("alfars_risk::legacy") for k in cfg["architecture"]["legacy_quarantine"]
-    )
-    # ADR-020 Stage 1a domino deletion: alfars_book::legacy::optimizer retired workspace-wide.
-    assert "alfars_book::legacy::optimizer" not in cfg["architecture"]["legacy_quarantine"]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_book::legacy::neutral_qp"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_portfolio::legacy::t4"] == [
-        "alfars-executor",
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::matching"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::research"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::serial_matrix"] == [
-        "alfars-diag",
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::account_matrix"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_executor::legacy::portfolio_t4"] == [
-        "alfars-lab",
-    ]
-    # ADR-022 Stage 2 domino deletion: alfars_executor::legacy::lob_experiment retired workspace-wide.
-    assert "alfars_executor::legacy::lob_experiment" not in cfg["architecture"]["legacy_quarantine"]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::factor_evidence"] == [
-        "alfars-lab",
-        "alfars-warehouse",
-    ]
-    # ADR-019 milestone: alfars-mine is 100% legacy-free (0 consumed allowlists, 0 legacy module).
-    assert not any(
-        "alfars-mine" in allowlist
-        for allowlist in cfg["architecture"]["legacy_quarantine"].values()
-    )
-    assert not any(
-        k.startswith("alfars_mine::legacy") for k in cfg["architecture"]["legacy_quarantine"]
-    )
-    assert "crates/alfars-mine/src/legacy" not in cfg["architecture"]["legacy_forbid_inherent_impls"]
+    arch = cfg["architecture"]
+    assert len(arch["layers"]) == 21
+    assert arch["layers"]["alfars-contracts"] == 0
+    assert ["alfars-core", "alfars-contracts"] in arch["unidirectional_pipelines"]
+    assert ["alfars-persistence", "alfars-data"] not in arch["unidirectional_pipelines"]
+    assert ["alfars-data", "alfars-persistence"] in arch["independent_siblings"]
+    assert arch["zero_workspace_deps"] == ["alfars-core", "alfars-finmath"]
+
+    heavy = arch["heavy_deps"]
+    assert len(heavy) == 19
+    assert heavy["libm"] == ["alfars-finmath"]
+    assert heavy["windows-permissions"] == ["alfars-persistence"]
+    assert heavy["winsafe"] == ["alfars-persistence"]
+    assert heavy["lz4"] == ["alfars-persistence"]
+    assert heavy["zeroize"] == ["alfars-persistence"]
+    assert heavy["rustix"] == ["alfars-persistence", "alfars-data"]
+    assert "tower-http" not in heavy
+    assert heavy["axum"] == ["alfars-server"]
+    assert heavy["cudarc"] == ["alfars-executor"]
+    assert heavy["tracing-appender"] == ["alfars-cli"]
+    assert heavy["time"] == ["alfars-cli"]
+    assert heavy["zip"] == ["alfars-cli"]
+
+    # ADR-024 Stage 2 milestone: 21/21 crates are permanently zero-legacy.
+    for table in ("legacy_quarantine", "legacy_internal_seams", "legacy_forbid_inherent_impls"):
+        assert table not in arch
+    assert cp.scan_zero_legacy(REPO_ROOT, cfg) == []
+
     assert "crates/alfars-mine/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
     assert "crates/alfars-mine/src/gpu_similarity.rs" not in cfg["unsafe_audit"]["allowed_files"]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_diag::legacy::screen"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"][
-        "alfars_warehouse::legacy::execution_storage"
-    ] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_warehouse::legacy::w2_diag"] == [
-        "alfars-lab",
-    ]
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::task_graph"] == []
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::factor_warehouse"] == []
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::strat_legacy"] == []
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::opt_portfolio_legacy"] == []
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::execution_legacy"] == []
-    assert cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::local_mine_legacy"] == []
-    assert (
-        cfg["architecture"]["legacy_quarantine"]["alfars_lab::legacy::research_bundle_legacy"]
-        == []
-    )
-    # ADR-022 + ADR-023 Stage 2b milestone: 100% of Layer 4 (alfars, alfars-server, alfars-cli, alfars-py)
-    # is 100% legacy-free (0 consumed allowlists) and all 5 alfars-cli binary roots are locked under
-    # `#![forbid(unsafe_code)]`.
-    for clean_l4 in ("alfars", "alfars-server", "alfars-cli", "alfars-py"):
-        assert not any(
-            clean_l4 in allowlist
-            for allowlist in cfg["architecture"]["legacy_quarantine"].values()
-        )
+    assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
+    assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
     for cli_bin in (
         "crates/alfars-cli/src/bin/alfars.rs",
         "crates/alfars-cli/src/bin/alfars_coordinator.rs",
@@ -263,329 +146,6 @@ def test_repo_policy_covers_all_21_crates() -> None:
         "crates/alfars-cli/src/bin/migrate_lake.rs",
     ):
         assert cli_bin in cfg["unsafe_audit"]["forbid_crates"]
-    for prefix in (
-        "alfars_book::legacy::neutral_qp",
-        "alfars_portfolio::legacy::t4",
-        "alfars_executor::legacy::matching",
-        "alfars_executor::legacy::research",
-        "alfars_executor::legacy::serial_matrix",
-        "alfars_executor::legacy::account_matrix",
-        "alfars_executor::legacy::portfolio_t4",
-        "alfars_executor::legacy::lob_experiment",
-        "alfars_diag::legacy::factor_evidence",
-        "alfars_diag::legacy::screen",
-        "alfars_warehouse::legacy::execution_storage",
-        "alfars_warehouse::legacy::w2_diag",
-        "alfars_lab::legacy::task_graph",
-        "alfars_lab::legacy::factor_warehouse",
-        "alfars_lab::legacy::strat_legacy",
-        "alfars_lab::legacy::opt_portfolio_legacy",
-        "alfars_lab::legacy::execution_legacy",
-        "alfars_lab::legacy::local_mine_legacy",
-        "alfars_lab::legacy::research_bundle_legacy",
-    ):
-        assert prefix not in cfg["architecture"].get("legacy_internal_seams", {})
-    assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-executor/src/legacy"]
-    ) == {
-        "Account",
-        "BookSide",
-        "CommissionAndExtraRates",
-        "ContinuousSettlement",
-        "CostConfig",
-        "CostModelId",
-        "ExecError",
-        "FactorCostProfile",
-        "FeeSchedule",
-        "FixedBooksizeAdditive",
-        "GpuT1",
-        "GpuT1Error",
-        "GpuT1Panels",
-        "IntradayDayExecutionRequest",
-        "IntradayDayExecutionResult",
-        "IntradayExecutionAttribution",
-        "IntradayMatchIndex",
-        "IntradayMatchMode",
-        "IntradayReplayConfig",
-        "IntradayReplayResult",
-        "IntradayStepOptions",
-        "LimitRule",
-        "LotSettlement",
-        "MboEvent",
-        "MboEventType",
-        "NavAccountConfig",
-        "NavAccountOutput",
-        "NavFeeParams",
-        "NavMode",
-        "NavSlippageModel",
-        "NoExecutionReason",
-        "PanelExecutionPriceKind",
-        "PanelTradabilityInput",
-        "PriceLevel",
-        "RebalanceSchedule",
-        "SerialMatrixGrossNetOutput",
-        "SerialMatrixOutput",
-        "SignedFactorKernelOutput",
-        "SnapshotBookEvent",
-        "T1CostDecl",
-        "T1FreezeEvent",
-        "T1Nav",
-        "T2SizingMode",
-        "WeightRowState",
-    }
-    assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-portfolio/src/legacy"]
-    ) == {
-        "BlendedPortfolioTarget",
-        "CashEvent",
-        "DeadzoneSummary",
-        "ExecutionStep",
-        "IntegerParentIntent",
-        "IntegerTargetPlan",
-        "LotRoundingPolicy",
-        "OrderIntentInput",
-        "ParentTargetDelta",
-        "PlannedOrderIntent",
-        "PortfolioError",
-        "PortfolioRebalanceConfig",
-        "PortfolioRebalanceOutput",
-        "PositionSemantics",
-        "PriceTiming",
-        "RebalancePlan",
-        "SemanticsKind",
-        "SettlementTiming",
-        "SleeveAllocation",
-        "SleeveBlendConfig",
-        "SleeveBookSlice",
-        "TargetPosition",
-        "ValuationSummary",
-    }
-    assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-book/src/legacy"]
-    ) == {
-        "AlphaTransform",
-        "AssetBoxInputs",
-        "Book",
-        "BookId",
-        "BookSource",
-        "ClarabelSolverDeclaration",
-        "ConstraintDeclId",
-        "ConstraintSource",
-        "ConstraintViolation",
-        "DisqualifiedPolicy",
-        "FeasibilityError",
-        "GroupRiskBudgetSpec",
-        "HeuristicWeights",
-        "KktSolveParams",
-        "LongOnlyControlOutput",
-        "LongOnlyControls",
-        "NumericalQualityMarkers",
-        "PortfolioMode",
-        "PreparedSection",
-        "ProjectedLongOnlyControlInput",
-        "RebalanceHysteresisInput",
-        "RelaxEvent",
-        "RelaxStep",
-        "ResearchQpCovariance",
-        "ResearchQpMode",
-        "ResearchQpProblem",
-        "ResearchQpSolution",
-        "RiskBudgetSolution",
-        "SectionPrepInput",
-        "SignalAllocation",
-        "SignalMatrixView",
-        "SolveStatus",
-    }
-    assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-diag/src/legacy"]
-    ) == {
-        "BacktestSeriesInput",
-        "BacktestSummary",
-        "DecileGeometryBlock",
-        "DecileGeometrySummary",
-        "DecileRole",
-        "DiagError",
-        "DrawdownEpisode",
-        "DsrResult",
-        "ExcessReturnSummary",
-        "HacFailureReason",
-        "HacInferenceResult",
-        "LongOnlyExcessSummary",
-        "MonthlyMatrixRow",
-        "MrBootstrapInput",
-        "OptNeutralityInput",
-        "PboResult",
-        "PeriodicFreq",
-        "PeriodicRow",
-        "PmTearsheet",
-        "QuantileAssignment",
-        "QuantileCoverage",
-        "QuantileMinObsPolicy",
-        "QuantileSliceSummary",
-        "RankAutocorrSummary",
-        "RankIcSummary",
-        "RoleThresholds",
-        "RollingMetricsRow",
-        "StratBenchmarkComparison",
-        "StratBenchmarkInput",
-        "StratBenchmarkScore",
-        "VolRegime",
-        "VolRegimeActiveRet",
-        "YearlyRankIc",
-    }
-    assert set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-warehouse/src/legacy"]
-    ) == {
-        "AlphaAttemptRecord",
-        "ArtifactWriteContext",
-        "AttemptNonEvaluationReason",
-        "AttemptPValue",
-        "BlobRetentionPolicy",
-        "BytesArtifactEncoder",
-        "DeclarativeAliasRecord",
-        "DeclarativeCandidateInput",
-        "DeclarativeDisposition",
-        "DeclarativeFactorBatchReport",
-        "DeclarativeFactorHistory",
-        "DeclarativeFactorPage",
-        "DeclarativeFactorRecord",
-        "DeclarativeFactorWarehouse",
-        "DeclarativeFamilyPolicy",
-        "DeclarativeFreshness",
-        "DeclarativeLifecycle",
-        "DeclarativeOosVerdict",
-        "DeclarativePowerStatus",
-        "DeclarativeReservation",
-        "DeclarativeWarehouseConfig",
-        "DeclarativeWarehouseError",
-        "DeclarativeWarehouseState",
-        "DeclarativeWarehouseSummary",
-        "DistributionSummaryPayload",
-        "FactorRole",
-        "FactorValueManifest",
-        "FactorWarehouseConfig",
-        "FactorWarehouseStore",
-        "FactorWarehouseView",
-        "FalseDiscoveryRateMethod",
-        "FamilyQueryIndexCursor",
-        "FamilyQueryIndexEntry",
-        "FamilyQueryIndexKind",
-        "FamilyQueryIndexNode",
-        "FamilyQueryIndexPage",
-        "FamilyQueryIndexValue",
-        "IcDecayHorizonStats",
-        "MultipleTestingTrigger",
-        "NamespaceHeadRecord",
-        "NearestPeerEntry",
-        "OutOfSampleVerdict",
-        "PerformanceSnapshot",
-        "PersistedCorrMatrixView",
-        "PersistedCorrSnapshot",
-        "PowerNotEvaluatedReason",
-        "PowerStatus",
-        "PreparedArtifact",
-        "PreparedFamilyProjectionDelta",
-        "PreparedWarehouseBatch",
-        "QuantileBucketStats",
-        "QuantileProfilePayload",
-        "ResearchBlobPin",
-        "StablePanelVersion",
-        "WarehouseArtifactChunk",
-        "WarehouseArtifactManifest",
-        "WarehouseArtifactReader",
-        "WarehouseAuthorityLease",
-        "WarehouseBatch",
-        "WarehouseBatchCommit",
-        "WarehouseBatchDraft",
-        "WarehouseBatchTrigger",
-        "WarehouseBlobSweepOutcome",
-        "WarehouseCheckpoint",
-        "WarehouseCheckpointLease",
-        "WarehouseCursor",
-        "WarehouseDependencyEdge",
-        "WarehouseEntityKind",
-        "WarehouseOrphanAuditPage",
-        "WarehouseOrphanAuditSession",
-        "WarehouseOrphanBatchEntry",
-        "WarehouseOrphanBatchState",
-        "WarehouseOrphanObjectEntry",
-        "WarehouseOrphanObjectKind",
-        "WarehousePage",
-        "WarehousePayloadRef",
-        "WarehouseQuery",
-        "WarehouseQueryRoots",
-        "WarehouseRow",
-        "YearlyIcStats",
-    }
-    lab_forbid = set(
-        cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-lab/src/legacy"]
-    )
-    assert len(lab_forbid) == 217
-    assert {
-        "AlfarsLab",
-        "ChronologicalFold",
-        "ChunkedFactorEvalOptions",
-        "ChunkedFactorEvalOutcome",
-        "EvaluatedResearchLabel",
-        "FactorBatchTrialOutcome",
-        "FactorDateRange",
-        "FactorResearchProfile",
-        "FactorValueRecord",
-        "FactorPanelLineage",
-        "InMemoryLabState",
-        "LabDataEnv",
-        "LabDesensitizedBundleRequest",
-        "LabError",
-        "LabelMissingKind",
-        "LabelPanelEvidence",
-        "OptTradeRow",
-        "ParityAuditOptions",
-        "ParityAuditOutcome",
-        "PipelineBatchEntry",
-        "PipelineBatchOptions",
-        "PipelineBatchOutcome",
-        "PipelineRunner",
-        "PitUniverseSummary",
-        "ResearchBundleError",
-        "StratLgbmResearch",
-        "StratLinearResearch",
-        "StratPreview",
-        "StrategyBatchTrialInput",
-        "TrialLedger",
-    }.issubset(lab_forbid)
-    assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
-    assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
-    assert "alfars_data::legacy::execution" not in cfg["architecture"].get(
-        "legacy_internal_seams", {}
-    )
-    # Historic ADR-021 Stage 1a L1 domino deletion: alfars-persistence is 100% legacy-free!
-    assert not any(
-        k.startswith("alfars_persistence::legacy")
-        for k in cfg["architecture"]["legacy_quarantine"]
-    )
-    assert not any(
-        k.startswith("alfars_persistence::legacy")
-        for k in cfg["architecture"].get("legacy_internal_seams", {})
-    )
-    assert (
-        "crates/alfars-persistence/src/legacy"
-        not in cfg["architecture"]["legacy_forbid_inherent_impls"]
-    )
-    # ADR-024 Stage 1: alfars-distributed is 100% legacy-free (0 consumed allowlists, 0 legacy/).
-    assert not any(
-        k.startswith("alfars_distributed::legacy")
-        for k in cfg["architecture"]["legacy_quarantine"]
-    )
-    assert (
-        "crates/alfars-distributed/src/legacy"
-        not in cfg["architecture"]["legacy_forbid_inherent_impls"]
-    )
-    distributed_allowlists = {
-        prefix
-        for prefix, allowlist in cfg["architecture"]["legacy_quarantine"].items()
-        if "alfars-distributed" in allowlist
-    }
-    assert distributed_allowlists == set()
 
 
 def test_independent_siblings_blocks_both_directions() -> None:
@@ -597,115 +157,55 @@ def test_independent_siblings_blocks_both_directions() -> None:
     assert len(rev) == 1 and "`alfars-persistence` -> `alfars-data`" in rev[0]
 
 
-def test_legacy_quarantine_blocks_new_consumers(tmp_path: Path) -> None:
-    rules = {"alfars_contracts::legacy": ["alfars-data", "alfars-executor", "alfars-portfolio"]}
-
+def test_scan_zero_legacy_passes_clean_and_rejects_reintroduction(tmp_path: Path) -> None:
     def write(rel: str, body: str) -> None:
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(body, encoding="utf-8")
 
+    # Clean workspace: comments and non-legacy identifiers (`legacy_industry`) must pass.
     write(
-        "crates/alfars-data/src/ok.rs",
-        "use alfars_contracts::legacy::portfolio_t4_dto::PortfolioError;\n",
+        "crates/alfars-data/src/storage/sources/tushare/legacy_industry.rs",
+        "// Historical note about ::legacy:: paths\npub const RETIRED: &[&str] = &[];\n",
     )
     write(
-        "crates/alfars-risk/src/comment_only.rs",
-        "// historical note about alfars_contracts::legacy\npub fn ok() {}\n",
+        "crates/alfars-data/src/storage/sources/tushare/universe.rs",
+        "use super::legacy_industry::RETIRED;\npub fn ok() { let _ = RETIRED; }\n",
     )
-    write(
-        "crates/alfars-contracts/src/legacy/ok.rs",
-        "use crate::legacy::exec_decls::ExecError;\n",
-    )
-    write(
-        "crates/alfars-risk/src/disallowed_direct.rs",
-        "use alfars_contracts::legacy::exec_decls::ExecError;\n",
-    )
-    write(
-        "crates/alfars-book/src/disallowed_braced.rs",
-        "use alfars_contracts::{alpha, legacy};\n",
-    )
-    write(
-        "crates/alfars-contracts/src/trading/disallowed_internal.rs",
-        "use crate::legacy::exec_decls::ExecError;\n",
-    )
+    assert cp.scan_zero_legacy(tmp_path, {"architecture": {}}) == []
 
-    findings = cp.scan_legacy_quarantine(rules, tmp_path)
-    joined = "\n".join(findings)
-    assert len(findings) == 3
-    assert "alfars-risk/src/disallowed_direct.rs:1" in joined
-    assert "alfars-book/src/disallowed_braced.rs:1" in joined
-    assert "alfars-contracts/src/trading/disallowed_internal.rs:1" in joined
-    assert "alfars-data/src/ok.rs" not in joined
-    assert "comment_only.rs" not in joined
-    assert "alfars-contracts/src/legacy/ok.rs" not in joined
-
-
-def test_legacy_quarantine_multisegment_blocks_external_and_core_backedges(
-    tmp_path: Path,
-) -> None:
-    rules = {
-        "alfars_data::legacy::execution": ["alfars-cli", "alfars-executor", "alfars-lab"],
-        "alfars_data::legacy::research": ["alfars-book", "alfars-lab"],
+    # Synthetic legacy file, legacy directory, mod legacy;, and ::legacy:: / crate::legacy / super::legacy imports.
+    write("crates/alfars-alpha/src/legacy.rs", "pub fn old() {}\n")
+    write("crates/alfars-beta/src/legacy/compat.rs", "pub fn old() {}\n")
+    write("crates/alfars-alpha/src/lib.rs", "pub mod legacy;\n")
+    write(
+        "crates/alfars-gamma/src/bad.rs",
+        "use alfars_contracts::legacy::exec_decls::ExecError;\n"
+        "use crate::legacy::t4;\n"
+        "use super::legacy;\n"
+        "use alfars::executor::legacy::research::Foo;\n",
+    )
+    bad_cfg = {
+        "architecture": {
+            "legacy_quarantine": {"alfars_contracts::legacy": ["alfars-data"]},
+            "legacy_internal_seams": {"alfars_data::legacy::research": ["crates/alfars-data/src/x.rs"]},
+            "legacy_forbid_inherent_impls": {"crates/alfars-data/src/legacy": ["Pool"]},
+        }
     }
-    seams = {"alfars_data::legacy::research": ["crates/alfars-data/src/config.rs"]}
-
-    def write(rel: str, body: str) -> None:
-        p = tmp_path / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(body, encoding="utf-8")
-
-    # Allowed external consumers & intra-legacy cross-calls & documented seam
-    write("crates/alfars-lab/src/ok.rs", "use alfars_data::legacy::execution::lob_replay;\n")
-    write("crates/alfars-book/src/ok.rs", "use alfars_data::legacy::research::universe;\n")
-    write(
-        "crates/alfars-data/src/legacy/research/ok.rs",
-        "use crate::legacy::execution::account_market;\n",
-    )
-    write(
-        "crates/alfars-data/src/config.rs",
-        "use crate::legacy::research::security_code_history;\n",
-    )
-    write(
-        "crates/alfars-data/src/core_test_only.rs",
-        "pub fn ok() {}\n#[cfg(test)]\nmod tests {\n    use crate::legacy::research::universe;\n}\n",
-    )
-
-    # Disallowed external consumers & disallowed core back-edges
-    write(
-        "crates/alfars-book/src/bad_exec.rs",
-        "use alfars_data::legacy::execution::lob_replay;\n",
-    )
-    write(
-        "crates/alfars-risk/src/bad_glob.rs",
-        "use alfars_data::legacy::*;\n",
-    )
-    write(
-        "crates/alfars-audit/src/bad_braced.rs",
-        "use alfars_data::legacy::{research};\n",
-    )
-    write(
-        "crates/alfars-data/src/feed.rs",
-        "use crate::legacy::execution::account_market;\n",
-    )
-    write(
-        "crates/alfars-data/src/gateway.rs",
-        "use crate::legacy::research::universe;\n",
-    )
-
-    findings = cp.scan_legacy_quarantine(rules, tmp_path, seams)
+    findings = cp.scan_zero_legacy(tmp_path, bad_cfg)
     joined = "\n".join(findings)
-    assert len(findings) == 6
-    assert "alfars-book/src/bad_exec.rs:1" in joined
-    assert "alfars-risk/src/bad_glob.rs:1" in joined
-    assert "alfars-audit/src/bad_braced.rs:1" in joined
-    assert "alfars-data/src/feed.rs:1" in joined
-    assert "alfars-data/src/gateway.rs:1" in joined
-    assert "alfars-lab/src/ok.rs" not in joined
-    assert "alfars-book/src/ok.rs" not in joined
-    assert "alfars-data/src/legacy/research/ok.rs" not in joined
-    assert "alfars-data/src/config.rs" not in joined
-    assert "alfars-data/src/core_test_only.rs" not in joined
+    assert "[architecture.legacy_quarantine]" in joined
+    assert "[architecture.legacy_internal_seams]" in joined
+    assert "[architecture.legacy_forbid_inherent_impls]" in joined
+    assert "crates/alfars-alpha/src/legacy.rs: forbidden legacy module file" in joined
+    assert "crates/alfars-beta/src/legacy: forbidden legacy module directory" in joined
+    assert "crates/alfars-alpha/src/lib.rs:1: forbidden legacy reference `mod legacy`" in joined
+    assert "crates/alfars-gamma/src/bad.rs:1" in joined
+    assert "crates/alfars-gamma/src/bad.rs:2" in joined
+    assert "crates/alfars-gamma/src/bad.rs:3" in joined
+    assert "crates/alfars-gamma/src/bad.rs:4" in joined
+    assert "legacy_industry.rs" not in joined
+    assert "universe.rs" not in joined
 
 
 def test_alfars_core_is_pure_platform_agnostic() -> None:
@@ -725,128 +225,6 @@ def test_cargo_to_pep440_prerelease_mapping() -> None:
     assert cp._cargo_to_pep440("0.5.0-alpha.1") == "0.5.0a1"
     assert cp._cargo_to_pep440("0.5.0-beta.2") == "0.5.0b2"
     assert cp._cargo_to_pep440("1.0.0-rc.3") == "1.0.0rc3"
-
-
-def test_legacy_forbid_inherent_impls_blocks_core_types_but_allows_ext_traits(
-    tmp_path: Path,
-) -> None:
-    rules = {"crates/alfars-data/src/legacy": ["AssembledDataEnv", "Pool", "Master"]}
-    leg = tmp_path / "crates" / "alfars-data" / "src" / "legacy"
-    leg.mkdir(parents=True)
-    (leg / "ok.rs").write_text(
-        "impl LegacyResearchEnvExt for AssembledDataEnv {}\n"
-        "impl LocalHelper {\n    fn x() {}\n}\n",
-        encoding="utf-8",
-    )
-    (leg / "bad.rs").write_text(
-        "impl AssembledDataEnv {\n    pub fn leak(&self) {}\n}\n"
-        "impl crate::Master {\n    pub fn leak() {}\n}\n",
-        encoding="utf-8",
-    )
-    findings = cp.scan_legacy_inherent_impls(rules, tmp_path)
-    joined = "\n".join(findings)
-    assert len(findings) == 2
-    assert "bad.rs:1" in joined and "AssembledDataEnv" in joined
-    assert "bad.rs:4" in joined and "Master" in joined
-    assert "ok.rs" not in joined
-
-
-def test_alfars_persistence_legacy_quarantine_zero_seams_and_no_root_reexport(
-    tmp_path: Path,
-) -> None:
-    rules = {
-        "alfars_persistence::legacy::research_transfer": [
-            "alfars-distributed",
-            "alfars-warehouse",
-            "alfars-audit",
-        ],
-        "alfars_persistence::legacy::worker_protocol": ["alfars-distributed"],
-        "alfars_persistence::legacy::lab_compat": ["alfars-lab", "alfars-audit"],
-    }
-
-    def write(rel: str, body: str) -> None:
-        p = tmp_path / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(body, encoding="utf-8")
-
-    # Positive (allowed): allowlisted external callers, intra-legacy calls, bare `pub mod legacy;` in lib.rs
-    write(
-        "crates/alfars-distributed/src/ok.rs",
-        "use alfars_persistence::legacy::worker_protocol::seal_worker_root;\n"
-        "use alfars_persistence::legacy::research_transfer::ResearchTransferStore;\n",
-    )
-    write(
-        "crates/alfars-lab/src/ok.rs",
-        "use alfars_persistence::legacy::lab_compat::exchange::publish_staging;\n",
-    )
-    write(
-        "crates/alfars-persistence/src/legacy/research_transfer.rs",
-        "use crate::legacy::worker_protocol::secure_test_cache_root;\n",
-    )
-    write("crates/alfars-persistence/src/lib.rs", "pub mod legacy;\n")
-
-    # Negative (disallowed): non-allowlisted external callers, core->legacy back-edges, bare `use crate::legacy;`
-    write(
-        "crates/alfars-lab/src/bad_worker.rs",
-        "use alfars_persistence::legacy::worker_protocol::seal_worker_root;\n",
-    )
-    write(
-        "crates/alfars-expr/src/bad_transfer.rs",
-        "use alfars_persistence::legacy::research_transfer::ResearchTransferStore;\n",
-    )
-    write(
-        "crates/alfars-persistence/src/checkpoint.rs",
-        "use crate::legacy::lab_compat::exchange;\n",
-    )
-    write(
-        "crates/alfars-persistence/src/windows_worker_fs.rs",
-        "use crate::legacy;\n",
-    )
-
-    findings = cp.scan_legacy_quarantine(rules, tmp_path)
-    joined = "\n".join(findings)
-    assert "alfars-lab/src/bad_worker.rs:1" in joined
-    assert "alfars-expr/src/bad_transfer.rs:1" in joined
-    assert "alfars-persistence/src/checkpoint.rs:1" in joined
-    assert "alfars-persistence/src/windows_worker_fs.rs:1" in joined
-    assert "alfars-distributed/src/ok.rs" not in joined
-    assert "alfars-lab/src/ok.rs" not in joined
-    assert "alfars-persistence/src/legacy/research_transfer.rs" not in joined
-    assert "alfars-persistence/src/lib.rs" not in joined
-
-    # Negative (disallowed): root `lib.rs` re-exporting a quarantined legacy symbol
-    write(
-        "crates/alfars-persistence/src/lib.rs",
-        "pub mod legacy;\npub use legacy::research_transfer::ResearchTransferStore;\n",
-    )
-    reexport_findings = cp.scan_legacy_quarantine(rules, tmp_path)
-    assert any(
-        "alfars-persistence/src/lib.rs:2" in f and "crate root must not re-export" in f
-        for f in reexport_findings
-    )
-
-
-def test_alfars_persistence_forbid_inherent_impls_in_legacy(tmp_path: Path) -> None:
-    rules = {
-        "crates/alfars-persistence/src/legacy": [
-            "PersistenceStore",
-            "CheckpointStore",
-            "WindowsCacheContext",
-        ]
-    }
-    leg = tmp_path / "crates" / "alfars-persistence" / "src" / "legacy"
-    leg.mkdir(parents=True)
-    (leg / "ok.rs").write_text(
-        "pub fn helper(_ctx: &crate::windows_worker_fs::WindowsCacheContext) {}\n",
-        encoding="utf-8",
-    )
-    (leg / "bad.rs").write_text(
-        "impl WindowsCacheContext {\n    pub fn leak(&self) {}\n}\n",
-        encoding="utf-8",
-    )
-    findings = cp.scan_legacy_inherent_impls(rules, tmp_path)
-    assert len(findings) == 1
-    assert "bad.rs:1" in findings[0] and "WindowsCacheContext" in findings[0]
 
 
 def test_strict_lint_ratchet_passes_and_rejects_missing_lint(tmp_path: Path) -> None:
@@ -1008,10 +386,10 @@ pub fn cfg_test_helper() -> i32 { 6 }
         "crates/alfars-py/src/surface.rs",
         "pub fn py_entrypoint() -> i32 { 99 }\n",
     )
-    # Quarantined legacy tree is exempt.
+    # Feature-gated testkit helper is exempt.
     write(
-        "crates/alfars-data/src/legacy/compat.rs",
-        "pub fn quarantined_fn() -> i32 { 0 }\n",
+        "crates/alfars-data/src/testkit.rs",
+        "pub fn synthetic_fixture() -> i32 { 0 }\n",
     )
 
     cfg = {
@@ -1029,7 +407,7 @@ pub fn cfg_test_helper() -> i32 { 6 }
         ("crates/alfars-core/src/api.rs", 6, "pub fn moved_existing_api() -> i32 { 5 }"),
         ("crates/alfars-core/src/api.rs", 8, "pub fn cfg_test_helper() -> i32 { 6 }"),
         ("crates/alfars-py/src/surface.rs", 1, "pub fn py_entrypoint() -> i32 { 99 }"),
-        ("crates/alfars-data/src/legacy/compat.rs", 1, "pub fn quarantined_fn() -> i32 { 0 }"),
+        ("crates/alfars-data/src/testkit.rs", 1, "pub fn synthetic_fixture() -> i32 { 0 }"),
     ]
     findings = cp.scan_added_prod_lines(
         added, cfg, tmp_path, removed_pub_idents={"moved_existing_api"}
@@ -1044,7 +422,7 @@ pub fn cfg_test_helper() -> i32 { 6 }
     assert "moved_existing_api" not in joined
     assert "cfg_test_helper" not in joined
     assert "py_entrypoint" not in joined
-    assert "quarantined_fn" not in joined
+    assert "synthetic_fixture" not in joined
 
 
 def test_diff_guard_rejects_bare_allow_and_accepts_reasoned_allow(tmp_path: Path) -> None:
@@ -1090,65 +468,3 @@ mod tests {
     assert ":6 " not in joined
     assert ":11 " not in joined
     assert ":14 " not in joined
-
-
-def test_legacy_quarantine_blocks_alfars_facade_aliases(tmp_path: Path) -> None:
-    rules = {
-        "alfars_contracts::legacy": ["alfars-data"],
-        "alfars_executor::legacy::research": ["alfars-lab"],
-        "alfars_lab::legacy::research_bundle_legacy": ["alfars-py"],
-    }
-
-    def write(rel: str, body: str) -> None:
-        p = tmp_path / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(body, encoding="utf-8")
-
-    # 1. Facade-aliased 3-segment legacy path inside crates/alfars/tests
-    write(
-        "crates/alfars/tests/x.rs",
-        "use alfars::executor::legacy::research::ResearchConfig;\n",
-    )
-    # 2. Facade-aliased braced & glob legacy imports in another non-allowlisted crate
-    write(
-        "crates/alfars-server/src/braced.rs",
-        "use alfars::executor::legacy::{research};\n",
-    )
-    write(
-        "crates/alfars-server/src/glob.rs",
-        "use alfars::executor::legacy::*;\n",
-    )
-    # 3. Bare re-export and crate:: alias inside crates/alfars/src/lib.rs
-    write(
-        "crates/alfars/src/lib.rs",
-        "pub use alfars_lab as lab;\n"
-        "pub use lab::legacy::research_bundle_legacy::Foo;\n",
-    )
-    write(
-        "crates/alfars/src/sub.rs",
-        "use crate::lab::legacy::research_bundle_legacy::Foo;\n",
-    )
-    # 4. Facade-aliased 2-segment legacy path in a non-allowlisted crate
-    write(
-        "crates/alfars-risk/src/two_seg.rs",
-        "use alfars::contracts::legacy::Bar;\n",
-    )
-    # 5. Clean core facade imports (and comments) must produce 0 findings
-    write(
-        "crates/alfars/tests/clean.rs",
-        "// historical note: alfars::executor::legacy::research\n"
-        "use alfars::executor::T1Nav;\n"
-        "use alfars::lab::AlfarsLab;\n",
-    )
-
-    findings = cp.scan_legacy_quarantine(rules, tmp_path)
-    joined = "\n".join(findings)
-    assert len(findings) == 6, findings
-    assert "crates/alfars/tests/x.rs:1" in joined
-    assert "crates/alfars-server/src/braced.rs:1" in joined
-    assert "crates/alfars-server/src/glob.rs:1" in joined
-    assert "crates/alfars/src/lib.rs:2" in joined
-    assert "crates/alfars/src/sub.rs:1" in joined
-    assert "crates/alfars-risk/src/two_seg.rs:1" in joined
-    assert all("via facade alias" in f for f in findings)
-    assert "clean.rs" not in joined

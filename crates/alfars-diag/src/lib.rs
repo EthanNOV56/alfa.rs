@@ -5,11 +5,9 @@
 //! pure-slice neutrality/benchmark verification. Strictly acyclic Rust 2024 core DAG
 //! (`error` & `stats` pure leaves; `multiple_testing` -> `stats`; `performance` -> L0;
 //! `tearsheet_metrics` -> `stats`; `ic` -> `{stats, multiple_testing}`; `quantile` ->
-//! `{error, stats}`; `verify` -> `{error, stats}`; `performance ⊥ ic ⊥ quantile`; plus
-//! one-way policy-quarantined `legacy::{factor_evidence, screen}`), `#![forbid(unsafe_code)]`,
-//! 7/7 strict lint ratchet (`11/21` locked crates — 100% of L0 + L1 + L2), zero `statrs`
-//! workspace-wide, zero L1 / sibling L2 dependencies in core, and zero crate-root legacy
-//! re-exports.
+//! `{error, stats}`; `verify` -> `{error, stats}`; `performance ⊥ ic ⊥ quantile`),
+//! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, zero `statrs` workspace-wide,
+//! and zero L1 / sibling L2 dependencies.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub, unused_crate_dependencies)]
@@ -28,7 +26,6 @@
 
 pub mod error;
 pub mod ic;
-pub mod legacy;
 pub mod multiple_testing;
 pub mod performance;
 pub mod quantile;

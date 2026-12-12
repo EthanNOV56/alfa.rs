@@ -5,7 +5,7 @@ Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
 Makefile and CI. This script enforces the five workspace-specific invariants
 that standard tools do not provide out of the box:
 
-  1. arch                - Acyclic L0->L4 crate DAG & heavy-dependency isolation (`cargo metadata`)
+  1. arch                - Acyclic L0->L4 crate DAG, heavy-dep isolation & permanent zero-legacy guard
   2. unsafe-audit        - `#![forbid(unsafe_code)]` on pure-Rust crates & audited unsafe allowlist
   3. strict-lint-ratchet - Refactored-crate `#![cfg_attr(not(test), deny(...))]` strict lint lock
   4. diff-guard          - Block newly added panics/unsafe, bare `#[allow(...)]`, and 0-caller `pub` symbols
@@ -51,6 +51,12 @@ RE_CRATE_DENY_DIRECT = re.compile(r"^#!\[\s*(?:deny|forbid)\s*\((.*)\)\s*\]$", r
 RE_CRATE_DENY_CFG_NOT_TEST = re.compile(
     r"^#!\[\s*cfg_attr\s*\(\s*not\s*\(\s*test\s*\)\s*,\s*(?:deny|forbid)\s*\((.*)\)\s*,?\s*\)\s*\]$",
     re.DOTALL,
+)
+RE_ZERO_LEGACY = re.compile(r"::legacy\b|\b(?:crate|super|self)::legacy\b|\bmod\s+legacy\b")
+FORBIDDEN_LEGACY_POLICY_TABLES = (
+    "legacy_quarantine",
+    "legacy_internal_seams",
+    "legacy_forbid_inherent_impls",
 )
 
 DIFF_FORBIDDEN: list[tuple[str, re.Pattern[str], str | None]] = [
@@ -141,223 +147,56 @@ def is_test_rs(rel: str) -> bool:
     )
 
 
-def scan_legacy_quarantine(
-    legacy_quarantine: dict[str, list[str]],
+def scan_zero_legacy(
     repo_root: Path = REPO_ROOT,
-    internal_seams: dict[str, list[str]] | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Block any crate outside the explicit allowlist from importing quarantined legacy paths."""
-    crates_dir = repo_root / "crates"
-    if not legacy_quarantine or not crates_dir.is_dir():
-        return []
-
-    seams_by_prefix = {k: set(v) for k, v in (internal_seams or {}).items()}
-    rules: list[
-        tuple[
-            str,
-            set[str],
-            str,
-            str | None,
-            re.Pattern[str],
-            re.Pattern[str] | None,
-            re.Pattern[str] | None,
-            re.Pattern[str] | None,
-            re.Pattern[str] | None,
-        ]
-    ] = []
-    for prefix, allowed_crates in sorted(legacy_quarantine.items()):
-        allowed_set = set(allowed_crates)
-        if "::" in prefix:
-            parts = prefix.split("::")
-            owner_crate = parts[0].replace("_", "-")
-            top_mod = parts[1]
-            subpath_rs = "::".join(parts[1:])
-            root, leaf = prefix.rsplit("::", 1)
-            ext_rx = re.compile(
-                rf"\b{re.escape(prefix)}\b"
-                rf"|\b{re.escape(root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
-                rf"|\b{re.escape(root)}::\*"
-            )
-            facade_ext_rx: re.Pattern[str] | None = None
-            facade_self_rx: re.Pattern[str] | None = None
-            facade_lib_bare_rx: re.Pattern[str] | None = None
-            facade_mod = parts[0].removeprefix("alfars_") if parts[0].startswith("alfars_") else None
-            if len(parts) == 2:
-                int_rx = re.compile(
-                    rf"\b(?:crate|super)::{re.escape(leaf)}\b"
-                    rf"|\b(?:crate|super)::\{{[^}}]*\b{re.escape(leaf)}\b"
-                )
-                if facade_mod:
-                    fm = re.escape(facade_mod)
-                    lf = re.escape(leaf)
-                    facade_ext_rx = re.compile(
-                        rf"\balfars::{fm}::{lf}\b"
-                        rf"|\balfars::{fm}::\{{[^}}]*\b{lf}\b"
-                        rf"|\balfars::{fm}::\*"
-                    )
-                    facade_self_rx = re.compile(
-                        rf"\b(?:crate|self|super)::{fm}::{lf}\b"
-                        rf"|\b(?:crate|self|super)::{fm}::\{{[^}}]*\b{lf}\b"
-                        rf"|\b(?:crate|self|super)::{fm}::\*"
-                    )
-                    facade_lib_bare_rx = re.compile(
-                        rf"\b{fm}::{lf}\b"
-                        rf"|\b{fm}::\{{[^}}]*\b{lf}\b"
-                        rf"|\b{fm}::\*"
-                    )
-            else:
-                int_root = "::".join(parts[1:-1])
-                int_rx = re.compile(
-                    rf"\b(?:crate|super)::{re.escape(subpath_rs)}\b"
-                    rf"|\b(?:crate|super)::{re.escape(int_root)}::\{{[^}}]*\b{re.escape(leaf)}\b"
-                    rf"|\b(?:crate|super)::{re.escape(int_root)}::\*"
-                    rf"|\b(?:crate|super)::{re.escape(int_root)}\s*(?:;|as\b)"
-                )
-                if facade_mod:
-                    fm = re.escape(facade_mod)
-                    sp = re.escape(subpath_rs)
-                    ir = re.escape(int_root)
-                    lf = re.escape(leaf)
-                    facade_ext_rx = re.compile(
-                        rf"\balfars::{fm}::{sp}\b"
-                        rf"|\balfars::{fm}::{ir}::\{{[^}}]*\b{lf}\b"
-                        rf"|\balfars::{fm}::{ir}::\*"
-                        rf"|\balfars::{fm}::{ir}\s*(?:;|as\b)"
-                    )
-                    facade_self_rx = re.compile(
-                        rf"\b(?:crate|self|super)::{fm}::{sp}\b"
-                        rf"|\b(?:crate|self|super)::{fm}::{ir}::\{{[^}}]*\b{lf}\b"
-                        rf"|\b(?:crate|self|super)::{fm}::{ir}::\*"
-                        rf"|\b(?:crate|self|super)::{fm}::{ir}\s*(?:;|as\b)"
-                    )
-                    facade_lib_bare_rx = re.compile(
-                        rf"\b{fm}::{sp}\b"
-                        rf"|\b{fm}::{ir}::\{{[^}}]*\b{lf}\b"
-                        rf"|\b{fm}::{ir}::\*"
-                        rf"|\b{fm}::{ir}\s*(?:;|as\b)"
-                    )
-            rules.append(
-                (
-                    prefix,
-                    allowed_set,
-                    owner_crate,
-                    top_mod,
-                    ext_rx,
-                    int_rx,
-                    facade_ext_rx,
-                    facade_self_rx,
-                    facade_lib_bare_rx,
-                )
-            )
-        else:
-            owner_crate = prefix.replace("_", "-")
-            ext_rx = re.compile(rf"\b{re.escape(prefix)}\b")
-            rules.append((prefix, allowed_set, owner_crate, None, ext_rx, None, None, None, None))
-
+    """Permanently forbid `legacy` modules, `::legacy::` references, and legacy policy tables (ADR-024)."""
     findings: list[str] = []
+
+    effective_cfg = cfg
+    if effective_cfg is None:
+        policy_path = repo_root / "tools" / "policy.toml"
+        if policy_path.is_file():
+            effective_cfg = load_config(policy_path)
+    if effective_cfg is not None:
+        arch = effective_cfg.get("architecture", {})
+        for table in FORBIDDEN_LEGACY_POLICY_TABLES:
+            if arch.get(table):
+                findings.append(
+                    f"tools/policy.toml: [architecture.{table}] must not define legacy rules "
+                    "(workspace is permanently zero-legacy under ADR-024)"
+                )
+
+    crates_dir = repo_root / "crates"
+    if not crates_dir.is_dir():
+        return findings
+
+    for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
+        legacy_file = crate_dir / "src" / "legacy.rs"
+        if legacy_file.exists():
+            findings.append(
+                f"{legacy_file.relative_to(repo_root).as_posix()}: forbidden legacy module file "
+                "(workspace is permanently zero-legacy)"
+            )
+        legacy_dir = crate_dir / "src" / "legacy"
+        if legacy_dir.exists():
+            findings.append(
+                f"{legacy_dir.relative_to(repo_root).as_posix()}: forbidden legacy module directory "
+                "(workspace is permanently zero-legacy)"
+            )
+
     for rs in sorted(crates_dir.rglob("*.rs")):
         rel = rs.relative_to(repo_root).as_posix()
-        parts = rel.split("/")
-        if len(parts) < 3:
-            continue
-        crate_name = parts[1]
-        is_facade_crate = crate_name == "alfars"
-        is_facade_lib = rel == "crates/alfars/src/lib.rs"
         src = rs.read_text(encoding="utf-8")
-        for (
-            prefix,
-            allowed_set,
-            owner_crate,
-            top_mod,
-            ext_rx,
-            int_rx,
-            facade_ext_rx,
-            facade_self_rx,
-            facade_lib_bare_rx,
-        ) in rules:
-            if crate_name in allowed_set:
-                continue
-            is_owner = crate_name == owner_crate
-            is_owner_lib = is_owner and top_mod is not None and rel == f"crates/{owner_crate}/src/lib.rs"
-            if is_owner_lib:
-                lib_reexport_rx = re.compile(
-                    rf"\buse\s+(?:(?:crate|self)::)?{re.escape(top_mod)}\b"
+        for lineno, line in enumerate(src.splitlines(), start=1):
+            code = line.split("//", 1)[0]
+            m = RE_ZERO_LEGACY.search(code)
+            if m:
+                findings.append(
+                    f"{rel}:{lineno}: forbidden legacy reference `{m.group(0)}` "
+                    "(workspace is permanently zero-legacy)"
                 )
-                for lineno, line in enumerate(
-                    src.splitlines()[: production_prefix_end_line(src) - 1], start=1
-                ):
-                    code = line.split("//", 1)[0]
-                    if lib_reexport_rx.search(code):
-                        findings.append(
-                            f"{rel}:{lineno}: crate root must not re-export or import quarantined "
-                            f"`{prefix}` (only `pub mod {top_mod};` is allowed)"
-                        )
-                        break
-                continue
-            is_quarantine_mod = (
-                is_owner
-                and top_mod is not None
-                and (
-                    rel == f"crates/{owner_crate}/src/{top_mod}.rs"
-                    or rel.startswith(f"crates/{owner_crate}/src/{top_mod}/")
-                    or rel == f"crates/{owner_crate}/src/testkit.rs"
-                    or is_test_rs(rel)
-                    or rel in seams_by_prefix.get(prefix, set())
-                )
-            )
-            if is_quarantine_mod:
-                continue
-            lines = src.splitlines()
-            if is_owner:
-                lines = lines[: production_prefix_end_line(src) - 1]
-            for lineno, line in enumerate(lines, start=1):
-                code = line.split("//", 1)[0]
-                if ext_rx.search(code) or (is_owner and int_rx is not None and int_rx.search(code)):
-                    findings.append(
-                        f"{rel}:{lineno}: quarantined legacy import `{prefix}` disallowed in `{crate_name}` "
-                        f"(allowed: {sorted(allowed_set)})"
-                    )
-                    break
-                if (
-                    (facade_ext_rx is not None and facade_ext_rx.search(code))
-                    or (is_facade_crate and facade_self_rx is not None and facade_self_rx.search(code))
-                    or (
-                        is_facade_lib
-                        and facade_lib_bare_rx is not None
-                        and facade_lib_bare_rx.search(code)
-                    )
-                ):
-                    findings.append(
-                        f"{rel}:{lineno}: quarantined legacy import `{prefix}` disallowed in `{crate_name}` "
-                        f"via facade alias (allowed: {sorted(allowed_set)})"
-                    )
-                    break
-    return findings
-
-
-def scan_legacy_inherent_impls(
-    forbid_inherent: dict[str, list[str]], repo_root: Path = REPO_ROOT
-) -> list[str]:
-    """Forbid inherent `impl <CoreType>` blocks inside quarantined legacy subtrees (ADR-008 Stage 3)."""
-    findings: list[str] = []
-    for rel_dir, forbidden_types in sorted(forbid_inherent.items()):
-        base = repo_root / rel_dir
-        if not base.is_dir() or not forbidden_types:
-            continue
-        type_alt = "|".join(re.escape(t) for t in sorted(forbidden_types))
-        rx = re.compile(
-            rf"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_]+::)*({type_alt})(?:<[^>]*>)?\s*(?:\{{|where\b)"
-        )
-        for rs in sorted(base.rglob("*.rs")):
-            rel = rs.relative_to(repo_root).as_posix()
-            for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
-                code = line.split("//", 1)[0]
-                m = rx.match(code)
-                if m:
-                    findings.append(
-                        f"{rel}:{lineno}: inherent `impl {m.group(1)}` disallowed inside `{rel_dir}` "
-                        f"(use an explicit Legacy*Ext extension trait)"
-                    )
     return findings
 
 
@@ -392,9 +231,6 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
     independent_siblings: list[list[str]] = arch.get("independent_siblings", [])
     no_build_rs: set[str] = set(arch.get("no_build_rs", []))
     zero_ws_deps: set[str] = set(arch.get("zero_workspace_deps", []))
-    legacy_quarantine: dict[str, list[str]] = arch.get("legacy_quarantine", {})
-    legacy_internal_seams: dict[str, list[str]] = arch.get("legacy_internal_seams", {})
-    legacy_forbid_inherent: dict[str, list[str]] = arch.get("legacy_forbid_inherent_impls", {})
 
     ws_pkgs = {p["name"]: p for p in meta["packages"]}
     findings: list[str] = []
@@ -433,15 +269,14 @@ def check_arch(cfg: dict[str, Any], repo_root: Path = REPO_ROOT) -> CheckResult:
                     findings.append(f"reverse pipeline edge: `{crate}` -> `{dep}`")
 
     findings.extend(check_independent_siblings(adj, independent_siblings))
-    findings.extend(scan_legacy_quarantine(legacy_quarantine, repo_root, legacy_internal_seams))
-    findings.extend(scan_legacy_inherent_impls(legacy_forbid_inherent, repo_root))
+    findings.extend(scan_zero_legacy(repo_root, cfg))
 
     return CheckResult(
         "arch",
         not findings,
         time.monotonic() - t0,
         f"verified {len(ws_pkgs)} crates across L0-L4, {len(heavy_deps)} isolated heavy deps"
-        f" & {len(legacy_quarantine)} legacy quarantine rule(s)"
+        " & 0 legacy modules (permanent zero-legacy enforced)"
         if not findings
         else f"{len(findings)} layering/isolation violation(s)",
         findings,
@@ -715,12 +550,8 @@ def scan_added_prod_lines(
         parts = rel.split("/")
         if len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src":
             crate_name = parts[1]
-            is_legacy_or_testkit = (
-                rel.startswith(f"crates/{crate_name}/src/legacy/")
-                or rel == f"crates/{crate_name}/src/legacy.rs"
-                or rel == f"crates/{crate_name}/src/testkit.rs"
-            )
-            if crate_name not in skip_zero_caller_crates and not is_legacy_or_testkit:
+            is_testkit = rel == f"crates/{crate_name}/src/testkit.rs"
+            if crate_name not in skip_zero_caller_crates and not is_testkit:
                 m_pub = RE_PUB_ITEM_DECL.match(code_no_str)
                 if m_pub:
                     ident = m_pub.group(1)

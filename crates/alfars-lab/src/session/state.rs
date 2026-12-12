@@ -1,8 +1,6 @@
-//! Core session state types, caches, `LegacySessionSlots`, and
-//! dependency-inverted `TushareLegacyHooks`.
+//! Core session state types, caches, and dependency-inverted `TushareLakeHooks`.
 
-use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use alfars_core::ids::InstrumentId;
@@ -169,7 +167,7 @@ pub(crate) fn compute_effective_data_range(
 }
 
 /// Industry neutralization level shared across `factor_cache`, `factor_postprocess`,
-/// and `TushareLegacyHooks`.
+/// and `TushareLakeHooks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndustrySpec {
     SwL1,
@@ -267,85 +265,17 @@ pub(crate) struct CachedParticipationMask {
     pub(crate) bytes: u64,
 }
 
-/// Type-erased crate-internal slot map decoupling core `AlfarsLab` from all
-/// legacy session state and caches (ADR-020 Cut #3).
-///
-/// Each `legacy/` subtree MUST use its own private nominal state struct as the
-/// `TypeId` key so two subtrees can never collide.
-#[derive(Default)]
-pub(crate) struct LegacySessionSlots {
-    slots: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-    shared: std::sync::Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
-}
-
-impl LegacySessionSlots {
-    pub(crate) fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.slots
-            .get(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_ref::<T>())
-    }
-
-    pub(crate) fn get_mut<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
-        self.slots
-            .get_mut(&TypeId::of::<T>())
-            .and_then(|b| b.downcast_mut::<T>())
-    }
-
-    pub(crate) fn get_or_insert_with<T: Any + Send + Sync>(
-        &mut self,
-        init: impl FnOnce() -> T,
-    ) -> &mut T {
-        let entry = self
-            .slots
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| Box::new(init()));
-        match entry.downcast_mut::<T>() {
-            Some(v) => v,
-            None => unreachable!("TypeId slot guaranteed to hold T"), // policy: allow-unreachable
-        }
-    }
-
-    pub(crate) fn get_or_init_shared<T: Any + Send + Sync + Default>(
-        &self,
-    ) -> Result<Arc<T>, LabError> {
-        let mut guard = self
-            .shared
-            .lock()
-            .map_err(|_| LabError::Internal("legacy session shared slots poisoned".into()))?;
-        let arc = guard
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| Arc::new(T::default()))
-            .clone();
-        arc.downcast::<T>()
-            .map_err(|_| LabError::Internal("legacy session shared slot type mismatch".into()))
-    }
-
-    pub(crate) fn insert<T: Any + Send + Sync>(&mut self, value: T) -> Option<T> {
-        self.slots
-            .insert(TypeId::of::<T>(), Box::new(value))
-            .and_then(|old| old.downcast::<T>().ok().map(|b| *b))
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.slots.clear();
-        if let Ok(mut guard) = self.shared.lock() {
-            guard.clear();
-        }
-    }
-}
-
-/// Pure core DTO returned by `TushareLegacyHooks::pit_shenwan_industry_panel`.
+/// Pure core DTO returned by `TushareLakeHooks::pit_shenwan_industry_panel`.
 pub(crate) struct PitIndustryPanelResult {
     pub(crate) codes: Vec<i16>,
     pub(crate) n_labels: usize,
     pub(crate) source_digest: String,
 }
 
-/// Dependency-inverted port implemented strictly inside `legacy/` for Tushare-lake
-/// capabilities (Shenwan PIT industry, Tushare fetch-state snapshots, code-history
-/// tags, Barra daily styles, Tushare tradable states, and PIT universe members).
-/// Zero legacy types appear in any signature.
-pub(crate) trait TushareLegacyHooks: Send + Sync {
+/// Dependency-inverted port for Tushare-lake capabilities (Shenwan PIT industry,
+/// Tushare fetch-state snapshots, code-history tags, Barra daily styles,
+/// Tushare tradable states, and PIT universe members).
+pub(crate) trait TushareLakeHooks: Send + Sync {
     fn pit_shenwan_industry_panel(
         &self,
         env: &LabDataEnv,
@@ -509,13 +439,6 @@ pub(crate) trait TushareLegacyHooks: Send + Sync {
         LabError,
     >;
 }
-
-pub(super) struct TushareHooksSlot(pub(super) Arc<dyn TushareLegacyHooks>);
-
-pub(super) type FactorRegistryValidatorFn =
-    dyn Fn(&LegacySessionSlots, u64, &str, &str) -> Result<(), String> + Send + Sync;
-
-pub(super) struct FactorRegistryValidatorSlot(pub(super) Arc<FactorRegistryValidatorFn>);
 
 pub(crate) enum LabPersistence {
     Memory(PersistenceStore),

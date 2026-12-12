@@ -72,7 +72,7 @@ pub fn run_factor_matrix(
             request.frequency
         )));
     }
-    if lab.data_env().is_none_or(|env| env.has_onboarding_inputs()) {
+    if lab.data_env().is_none() {
         return Err(LabError::Internal(
             "factor evaluation requires a configured data environment — construct with \
              AlfarsLab.from_config(toml_path), AlfarsLab.from_parquet(path), or \
@@ -134,16 +134,13 @@ pub fn run_factor_matrix(
         }
         let factor_id = match candidate.factor_id {
             Some(id) => match FactorId::from_persisted(id) {
-                Some(fid) => {
-                    if let Err(reason) = lab.validate_reserved_factor_id(
-                        fid.as_u64(),
-                        base_expr.key().0.as_str(),
-                        request.market,
-                    ) {
-                        failures.push(failure(candidate, "validate", reason));
-                        continue;
-                    }
-                    fid
+                Some(_) => {
+                    failures.push(failure(
+                        candidate,
+                        "validate",
+                        "factor id is not reserved in this lab".to_string(),
+                    ));
+                    continue;
                 }
                 None => {
                     failures.push(failure(

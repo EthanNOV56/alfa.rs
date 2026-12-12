@@ -4,19 +4,16 @@
 //! Zero disk I/O, zero `std::fs`, zero `Command::new`, zero `alfars-data`, zero `alfars-expr`,
 //! zero `serde_json`. Exercises `controls` (dynamic $K \in \{1, 3, 7\}$, non-China `MarketTz`,
 //! pinning/termination/zero-turnover carry, compact vs. dense covariance consistency, `amd`
-//! fill-bound `ResourceLimit` enforcement), `legacy::neutral_qp`, `numerics`, and `book`.
+//! fill-bound `ResourceLimit` enforcement), `numerics`, and `book`.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
-use alfars_contracts::alpha::signal::{SignalArtifactRef, SignalValues};
-use alfars_contracts::domain_ids::expr::FactorReleaseId;
-use alfars_contracts::domain_ids::opt::{OptRunId, WeightArtifactId};
+use alfars_contracts::domain_ids::opt::WeightArtifactId;
 use alfars_contracts::market::data_views::{
-    BenchmarkWeightView, DailyReturnView, DailyStyleInputView, DailyStyleObservationsView,
-    DailyStyleProjectionView, DataViewError, EffectiveChannelView, IndustryMembershipView,
-    TerminationNoticeView,
+    DailyReturnView, DailyStyleInputView, DailyStyleObservationsView, DailyStyleProjectionView,
+    DataViewError, EffectiveChannelView, IndustryMembershipView, TerminationNoticeView,
 };
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::codec::canonical_json::{Sha256Sink, canonical_json_to_vec};
@@ -24,11 +21,9 @@ use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
 use alfars_core::ids::{InstrumentId, Sha256Hex};
 use alfars_core::time::{MarketTz, Timestamp, TradingDate};
 use alfars_risk::{
-    CompactCovarianceView, CovarianceMatrix, CovarianceView, DailyStyleDeclaration,
-    DailyStyleReport, ExposurePreprocessDeclaration, LedoitWolfDeclaration, RiskModelId,
-    StyleDescriptorKind, StyleExposureInput, StyleModelPreset, compact_ledoit_wolf_from_view,
+    CompactCovarianceView, CovarianceView, DailyStyleDeclaration, DailyStyleReport,
+    LedoitWolfDeclaration, StyleDescriptorKind, StyleModelPreset, compact_ledoit_wolf_from_view,
     daily_styles, ledoit_wolf_from_view, portfolio_variance, projected_daily_styles,
-    style_exposures,
 };
 
 use crate::book::{Book, BookSource, NumericalQualityMarkers, SolveStatus};
@@ -36,11 +31,6 @@ use crate::controls::{
     LongOnlyControls, ProjectedLongOnlyControlInput, solve_projected_long_only_controls,
 };
 use crate::error::FeasibilityError;
-use crate::legacy::neutral_qp::{
-    ChinaStyleExposureDimension, ChinaStyleExposureSet, NeutralConstraintDeclaration,
-    NeutralObjectiveDeclaration, NeutralOptInput, NeutralityInputs, OptResourceUsage,
-    OptRunRequest, derive_weight_artifact_id, optimize_neutral, preflight_neutral_resource_plan,
-};
 use crate::numerics::{clean_numerical_zero_weights, project_box_simplex, safe_clamp};
 use crate::qp::ClarabelSolverDeclaration;
 
@@ -71,35 +61,6 @@ impl SplitMixLcg {
 // ---------------------------------------------------------------------------
 // Synthetic in-memory L0 `data_views` test doubles
 // ---------------------------------------------------------------------------
-
-struct SyntheticBenchmarkView {
-    trade_date: TradingDate,
-    asset_keys: Vec<u64>,
-    unit_weights: Vec<f64>,
-    fingerprint: String,
-}
-
-impl BenchmarkWeightView for SyntheticBenchmarkView {
-    fn asset_keys(&self) -> &[u64] {
-        &self.asset_keys
-    }
-
-    fn unit_weights(&self) -> &[f64] {
-        &self.unit_weights
-    }
-
-    fn trade_date(&self) -> TradingDate {
-        self.trade_date
-    }
-
-    fn fingerprint(&self) -> &str {
-        &self.fingerprint
-    }
-
-    fn logical_owner_bytes(&self) -> Result<usize, DataViewError> {
-        Ok(self.asset_keys.len() * 16 + 256)
-    }
-}
 
 #[derive(Clone)]
 struct SyntheticIndustryView {
@@ -1089,265 +1050,7 @@ fn controls_amd_fill_bound_preflight_and_resource_limit_enforcement() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Legacy Neutral QP Offline Tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn legacy_neutral_qp_offline_neutrality_determinism_and_resource_limits() {
-    let at = Timestamp::from_civil_utc(2025, 4, 2, 7, 0, 0, 0).unwrap();
-    let day = at.trading_date_in(MarketTz::AsiaShanghai).unwrap();
-    let asset_keys = vec![101, 102, 103, 104, 105, 106, 107, 108];
-    let n = asset_keys.len();
-
-    let industries = SyntheticIndustryView {
-        as_of: day,
-        asset_keys: asset_keys.clone(),
-        industries: vec![
-            "FIN".into(),
-            "FIN".into(),
-            "FIN".into(),
-            "FIN".into(),
-            "TECH".into(),
-            "TECH".into(),
-            "TECH".into(),
-            "TECH".into(),
-        ],
-        fingerprint: synthetic_sha256("nqp-ind"),
-    };
-    let benchmark = SyntheticBenchmarkView {
-        trade_date: day,
-        asset_keys: asset_keys.clone(),
-        unit_weights: vec![0.15, 0.12, 0.13, 0.10, 0.14, 0.12, 0.14, 0.10],
-        fingerprint: synthetic_sha256("nqp-bm"),
-    };
-    let style_input = StyleExposureInput::from_owner_values(
-        day,
-        asset_keys.clone(),
-        vec!["size".into(), "value".into()],
-        vec![
-            1.0, 0.4, 2.0, 1.2, 3.0, 0.8, 4.0, 1.8, 1.5, 0.5, 2.5, 1.5, 3.5, 0.9, 4.5, 2.1,
-        ],
-        vec![true; n * 2],
-        vec![synthetic_sha256("nqp-sty-1"), synthetic_sha256("nqp-sty-2")],
-        vec![
-            ExposurePreprocessDeclaration {
-                winsorize_quantile: None,
-                standardize: true,
-            },
-            ExposurePreprocessDeclaration {
-                winsorize_quantile: None,
-                standardize: true,
-            },
-        ],
-    )
-    .unwrap();
-    let styles = style_exposures(style_input, at, MarketTz::AsiaShanghai).unwrap();
-
-    // Correlated PD covariance matrix.
-    let mut cov_data = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            cov_data[i * n + j] = if i == j {
-                0.04 + 0.004 * i as f64
-            } else {
-                0.006 * if (i < 4) == (j < 4) { 1.0 } else { 0.3 }
-            };
-        }
-    }
-    let covariance = CovarianceView {
-        model: RiskModelId::new(83),
-        at,
-        covariance: CovarianceMatrix::try_new(n, cov_data).unwrap(),
-        version: synthetic_sha256("nqp-cov"),
-        asset_keys: asset_keys.clone(),
-        declaration: LedoitWolfDeclaration {
-            lookback_sessions: 30,
-            minimum_observations: 15,
-        },
-        input_fingerprint: synthetic_sha256("nqp-ret"),
-        shrinkage: 0.1,
-        producer_code_hash: synthetic_sha256("nqp-risk-prod"),
-    };
-
-    let strat_fp = synthetic_sha256("nqp-strat");
-    let prev_run = OptRunId::from_digest([0x33; 32]);
-    let request = OptRunRequest {
-        strat_fingerprint: strat_fp.clone(),
-        rebalance_at: at,
-        previous_run: Some(prev_run),
-        universe_name: "synthetic-8".into(),
-        return_dataset_name: "stock_1d".into(),
-        style_set: ChinaStyleExposureSet {
-            dimensions: vec![
-                ChinaStyleExposureDimension {
-                    name: "size".into(),
-                    release_id: FactorReleaseId::parse(synthetic_sha256("rel-size")).unwrap(),
-                    preprocess: ExposurePreprocessDeclaration {
-                        winsorize_quantile: None,
-                        standardize: true,
-                    },
-                },
-                ChinaStyleExposureDimension {
-                    name: "value".into(),
-                    release_id: FactorReleaseId::parse(synthetic_sha256("rel-value")).unwrap(),
-                    preprocess: ExposurePreprocessDeclaration {
-                        winsorize_quantile: None,
-                        standardize: true,
-                    },
-                },
-            ],
-        },
-        covariance: LedoitWolfDeclaration {
-            lookback_sessions: 30,
-            minimum_observations: 15,
-        },
-        objective: NeutralObjectiveDeclaration {
-            risk_aversion: 1.5,
-            turnover_l2: 0.25,
-            regularization_l2: 1e-4,
-        },
-        solver: ClarabelSolverDeclaration {
-            tolerance: 1e-8,
-            max_iterations: 500,
-        },
-        constraints: NeutralConstraintDeclaration {
-            max_position: Some(0.30),
-            industry_neutral: true,
-            style_neutral: true,
-        },
-        max_task_allocation_bytes: TEST_CAP,
-    };
-
-    let instruments: Vec<InstrumentId> =
-        asset_keys.iter().copied().map(InstrumentId::new).collect();
-    let signal = SignalValues::new(
-        vec![day],
-        instruments.clone(),
-        vec![0.09, -0.03, 0.04, -0.05, 0.07, -0.02, 0.03, -0.06],
-        vec![None; n],
-    )
-    .unwrap();
-    let input = NeutralOptInput::from_signal_ref(
-        &request,
-        SignalArtifactRef {
-            deterministic_fingerprint: &strat_fp,
-            signal: &signal,
-        },
-        &signal,
-    )
-    .unwrap();
-
-    let plan = preflight_neutral_resource_plan(
-        &request,
-        n,
-        2,
-        64,
-        OptResourceUsage {
-            sessions: 20,
-            source_owner_bytes: 2048,
-        },
-    )
-    .unwrap();
-    let neutrality = NeutralityInputs {
-        industries: &industries,
-        benchmark: &benchmark,
-        styles: &styles,
-    };
-    let prev_weights = benchmark.unit_weights.clone();
-
-    let out1 =
-        optimize_neutral(&input, Some(&prev_weights), &covariance, &neutrality, &plan).unwrap();
-    let out2 =
-        optimize_neutral(&input, Some(&prev_weights), &covariance, &neutrality, &plan).unwrap();
-
-    // Determinism & weight-artifact identity.
-    assert_eq!(out1.weights(), out2.weights());
-    assert_eq!(
-        out1.problem().problem_fingerprint(),
-        out2.problem().problem_fingerprint()
-    );
-    assert_eq!(
-        out1.evidence().deterministic_fingerprint(),
-        out2.evidence().deterministic_fingerprint()
-    );
-    assert_eq!(out1.evidence().status(), "solved");
-    let derived = derive_weight_artifact_id(
-        out1.problem().problem_fingerprint(),
-        out1.asset_keys(),
-        out1.weights(),
-    )
-    .unwrap();
-    assert_eq!(derived.as_str(), out1.evidence().weight_content_id());
-
-    // Exact weight sum, box bounds, industry neutrality, and 2-style neutrality.
-    let w = out1.weights();
-    assert!((w.iter().sum::<f64>() - 1.0).abs() <= 1e-8);
-    assert!(w.iter().all(|wi| (-1e-8..=0.30 + 1e-8).contains(wi)));
-    let fin_active: f64 = (0..4).map(|i| w[i] - benchmark.unit_weights[i]).sum();
-    let tech_active: f64 = (4..8).map(|i| w[i] - benchmark.unit_weights[i]).sum();
-    assert!(fin_active.abs() <= 1e-8);
-    assert!(tech_active.abs() <= 1e-8);
-    for s in 0..2 {
-        let sty_active: f64 = (0..n)
-            .map(|i| (w[i] - benchmark.unit_weights[i]) * styles.values()[i * 2 + s])
-            .sum();
-        assert!(sty_active.abs() <= 1e-8, "style {s} residual={sty_active}");
-    }
-
-    // Fail-closed ResourceLimit checks: tiny byte budget, dimension cap, and plan mismatch.
-    let mut tiny_req = request.clone();
-    tiny_req.max_task_allocation_bytes = 512;
-    assert!(matches!(
-        preflight_neutral_resource_plan(
-            &tiny_req,
-            n,
-            2,
-            64,
-            OptResourceUsage {
-                sessions: 20,
-                source_owner_bytes: 2048,
-            },
-        ),
-        Err(FeasibilityError::ResourceLimit { .. })
-    ));
-    assert!(matches!(
-        preflight_neutral_resource_plan(
-            &request,
-            5_001,
-            2,
-            64,
-            OptResourceUsage {
-                sessions: 20,
-                source_owner_bytes: 2048,
-            },
-        ),
-        Err(FeasibilityError::ResourceLimit { .. })
-    ));
-    let wrong_group_plan = preflight_neutral_resource_plan(
-        &request,
-        n,
-        3,
-        64,
-        OptResourceUsage {
-            sessions: 20,
-            source_owner_bytes: 2048,
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        optimize_neutral(
-            &input,
-            Some(&prev_weights),
-            &covariance,
-            &neutrality,
-            &wrong_group_plan,
-        ),
-        Err(FeasibilityError::ResourceLimit { .. })
-    ));
-}
-
-// ---------------------------------------------------------------------------
-// 3. Numerics Tests: safe_clamp, project_box_simplex, clean_numerical_zero_weights
+// 2. Numerics Tests: safe_clamp, project_box_simplex, clean_numerical_zero_weights
 // ---------------------------------------------------------------------------
 
 #[test]
