@@ -5,9 +5,8 @@
 //! `PipelineRun`, `PipelineComparison`, `LivePrediction`, `PseudoProdResult`,
 //! `TruncationAuditReport`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::{ArrayRef, Float64Array, StringArray};
@@ -26,17 +25,16 @@ use serde_json::{Map, Value};
 
 use alfars_data::DataError;
 use alfars_data::panel::dataspec::UniverseSpec;
-use alfars_data::storage::parquet_filter::{
-    filter_calendar_parquet_physically, filter_parquet_physically,
-};
 use alfars_lab::pipeline::runner::{
-    ExternalFactorPanel, FunnelRow, LGBM_MONOTONE_KEY, PipelineBookConfig, PipelineLiveOptions,
-    PipelineModelOutput, PipelineRunOptions, PipelineRunner, PipelineSignalOutput,
-    PseudoProdCacheContext, PseudoProdOutcome, PseudoProdRequest, RawMatrix, RoutingTableInput,
-    TruncationViolation, compare_aligned_matrices_detailed, compare_callback_matrices_strict,
-    compare_universe_matrices_detailed, default_online_expert_pipeline_spec,
-    effective_pipeline_factors, eval_lagged_factors_batch, eval_universe_mask_raw,
-    extract_lgbm_spec_monotone, is_alpha_free_risk_solver, parse_lot_rounding, update_per_key_max,
+    ExternalFactorPanel, FunnelRow, LGBM_MONOTONE_KEY, ParityAuditOptions, ParityAuditOutcome,
+    PipelineBatchEntry, PipelineBatchOptions, PipelineBatchOutcome, PipelineBookConfig,
+    PipelineLiveOptions, PipelineModelOutput, PipelineRunOptions, PipelineRunOutcome,
+    PipelineRunner, PipelineSignalOutput, PseudoProdCacheContext, PseudoProdOutcome,
+    PseudoProdParityReport, PseudoProdRequest, RawMatrix, RoutingTableInput,
+    TruncationAuditOutcome, TruncationTableAuditOptions, TruncationViolation,
+    compare_callback_matrices_strict, compare_universe_matrices_detailed,
+    default_online_expert_pipeline_spec, eval_universe_mask_raw, extract_lgbm_spec_monotone,
+    is_alpha_free_risk_solver, parse_lot_rounding, update_per_key_max,
     validate_lgbm_spec_monotone_af109, validate_online_expert_spec,
 };
 use alfars_lab::pipeline::{
@@ -59,11 +57,10 @@ use super::dataspec::PyUniverseSpec;
 use super::factor::PyFactor;
 use super::lab::{PyLab, checked_lab};
 use super::lab_backtest::default_fee_for_schedule;
-use super::lab_direct::{InMemoryLabState, clone_truncated_in_memory_impl};
+use super::lab_direct::clone_truncated_in_memory_impl;
 use super::opt_spec::{PyBookSpec, PyOptResult};
 use super::reports::{PyBacktestComparison, PyExecutionSpec, new_backtest_result_from_mapping};
 use super::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
-use super::trial_ledger::build_scope_key;
 
 // ---------------------------------------------------------------------------
 // Internal Python <-> JSON / Mapping helpers
@@ -3035,82 +3032,68 @@ fn opt_window_to_naive_pair(
     Ok(Some(parse_window_pair(w, arg)?))
 }
 
-fn opt_window_to_iso_pair(
-    win: Option<&Bound<'_, PyAny>>,
-    arg: &str,
-) -> PyResult<Option<(String, String)>> {
-    Ok(opt_window_to_naive_pair(win, arg)?.map(|(s, e)| {
-        (
-            s.format("%Y-%m-%d").to_string(),
-            e.format("%Y-%m-%d").to_string(),
-        )
-    }))
+struct ResolvedRunSymbols {
+    factor_syms: Vec<Option<Vec<String>>>,
+    model_syms: Vec<Option<Vec<String>>>,
+    signal_syms: Option<Vec<String>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_pipeline_impl(
-    py: Python<'_>,
-    lab: &Bound<'_, PyAny>,
-    pipeline_obj: &Bound<'_, PyAny>,
-    fit_window: Option<&Bound<'_, PyAny>>,
-    inference_window: Option<&Bound<'_, PyAny>>,
-    max_threads: Option<usize>,
-    run_backtest: bool,
-    precomputed_factors: Option<&HashMap<(Option<String>, String), alfars_lab::FactorValueRecord>>,
-    strategy_name_override: Option<&str>,
-    store_lab_ref: bool,
-) -> PyResult<PyPipelineRun> {
-    let pipeline_ref = pipeline_obj
-        .extract::<PyRef<'_, PyPipeline>>()
-        .map_err(|_| {
-            PyTypeError::new_err(format!(
-                "pipeline must be a Pipeline (got {})",
-                py_type_name(pipeline_obj)
-            ))
-        })?;
-    let pipeline_clone = pipeline_ref.clone();
-    drop(pipeline_ref);
-
-    let fit_win_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
-    let inf_win_nd = opt_window_to_naive_pair(inference_window, "inference_window")?;
-    let fit_win_iso = fit_win_nd.map(|(s, e)| {
-        (
-            s.format("%Y-%m-%d").to_string(),
-            e.format("%Y-%m-%d").to_string(),
-        )
-    });
-    let inf_win_iso = inf_win_nd.map(|(s, e)| {
-        (
-            s.format("%Y-%m-%d").to_string(),
-            e.format("%Y-%m-%d").to_string(),
-        )
-    });
-
-    // 1. Register pipeline universes on the Python Lab wrapper so `PyLab.session.universe_specs`
-    //    stays synchronized with the underlying `AlfarsLab` registry.
-    if !pipeline_clone.spec.universes.is_empty() {
-        let mut univ_args = Vec::with_capacity(pipeline_clone.spec.universes.len());
-        for dto in &pipeline_clone.spec.universes {
-            univ_args.push(universe_dto_to_py(py, dto)?);
+fn resolve_pipeline_run_symbols(
+    guard: &alfars_lab::AlfarsLab,
+    out: &PipelineRunOutcome,
+) -> ResolvedRunSymbols {
+    let factor_syms: Vec<Option<Vec<String>>> = out
+        .factors
+        .iter()
+        .map(|(_, rec)| {
+            alfars_lab::execution::t2_weights::resolve_symbols(guard, rec.instruments()).ok()
+        })
+        .collect();
+    let model_syms: Vec<Option<Vec<String>>> = out
+        .models
+        .iter()
+        .map(|(_, m)| match m {
+            PipelineModelOutput::Linear(r) => alfars_lab::execution::t2_weights::resolve_symbols(
+                guard,
+                &r.baseline().signal.instruments,
+            )
+            .ok(),
+            PipelineModelOutput::Lgbm(r) => alfars_lab::execution::t2_weights::resolve_symbols(
+                guard,
+                &r.baseline().signal.instruments,
+            )
+            .ok(),
+            PipelineModelOutput::OnlineExpert(r) => {
+                alfars_lab::execution::t2_weights::resolve_symbols(guard, r.instruments()).ok()
+            }
+        })
+        .collect();
+    let signal_syms: Option<Vec<String>> = match &out.signal {
+        PipelineSignalOutput::SingleModel(_) => None,
+        PipelineSignalOutput::Factor(rec) => {
+            alfars_lab::execution::t2_weights::resolve_symbols(guard, rec.instruments()).ok()
         }
-        let args_tuple = PyTuple::new(py, univ_args)?;
-        lab.getattr("universe")?
-            .getattr("register")?
-            .call(args_tuple, None)?;
-    }
-
-    // 2. Resolve effective mask & optional BookSpec mask propagation (supporting both str and
-    //    Factor default masks on Python `PyLab`).
-    let default_mask_py = lab.getattr("default_mask")?;
-    let default_mask_str: Option<String> = default_mask_py
-        .extract::<String>()
-        .ok()
-        .filter(|s| !s.is_empty());
-    let eff_mask_py: Bound<'_, PyAny> = match &pipeline_clone.spec.mask {
-        Some(m) => m.as_str().into_pyobject(py)?.into_any(),
-        None => default_mask_py,
+        PipelineSignalOutput::Preview(prev) => {
+            alfars_lab::execution::t2_weights::resolve_symbols(guard, &prev.signal.instruments).ok()
+        }
     };
-    let opt_cfg: Option<PipelineBookConfig> = match &pipeline_clone.optimizer {
+    ResolvedRunSymbols {
+        factor_syms,
+        model_syms,
+        signal_syms,
+    }
+}
+
+fn resolve_pipeline_book_config(
+    py: Python<'_>,
+    pipe: &PyPipeline,
+    default_mask_py: &Bound<'_, PyAny>,
+) -> PyResult<Option<PipelineBookConfig>> {
+    let eff_mask_py: Bound<'_, PyAny> = match &pipe.spec.mask {
+        Some(m) => m.as_str().into_pyobject(py)?.into_any(),
+        None => default_mask_py.clone(),
+    };
+    match &pipe.optimizer {
         Some(opt_spec) => {
             let has_mask =
                 opt_spec.inner.mask_expr.is_some() || opt_spec.extras.mask_plane.is_some();
@@ -3119,96 +3102,36 @@ fn run_pipeline_impl(
             } else {
                 opt_spec.clone()
             };
-            Some(book_spec_to_config(&eff_opt))
+            Ok(Some(book_spec_to_config(&eff_opt)))
         }
-        None => None,
-    };
+        None => Ok(None),
+    }
+}
 
-    let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
-    let inner_arc = Arc::clone(&py_lab_ref.inner);
-    let record_ledger_active = checked_lab(&inner_arc)
-        .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
-        .unwrap_or(false);
-    drop(py_lab_ref);
-
-    let fingerprint_override = if run_backtest && record_ledger_active {
-        Some(pipeline_clone.fingerprint(py)?)
-    } else {
-        pipeline_clone.fingerprint(py).ok()
-    };
-
-    let run_opts = PipelineRunOptions {
-        fit_window: fit_win_nd,
-        inference_window: inf_win_nd,
-        optimizer: opt_cfg,
-        external_factors: external_factor_panels(&pipeline_clone.external_factors),
-        default_mask: default_mask_str,
-        max_threads,
-        run_backtest,
-        closed_loop_backtest: false,
-        precomputed_factors: precomputed_factors.cloned(),
-        strategy_name_override: strategy_name_override.map(ToString::to_string),
-        record_trial_ledger: true,
-        fingerprint_override,
-    };
-
-    // 3. Delegate complete multi-stage orchestration to pure-Rust `PipelineRunner::run` GIL-free.
-    let spec_for_run = pipeline_clone.spec.clone();
-    let (outcome, factor_syms, model_syms, signal_syms) = py.detach(move || {
-        let mut guard = checked_lab(&inner_arc)?;
-        let out =
-            PipelineRunner::run(&mut guard, &spec_for_run, &run_opts).map_err(pipeline_lab_err)?;
-        let f_syms: Vec<Option<Vec<String>>> = out
-            .factors
-            .iter()
-            .map(|(_, rec)| {
-                alfars_lab::execution::t2_weights::resolve_symbols(&guard, rec.instruments()).ok()
-            })
-            .collect();
-        let m_syms: Vec<Option<Vec<String>>> = out
-            .models
-            .iter()
-            .map(|(_, m)| match m {
-                PipelineModelOutput::Linear(r) => {
-                    alfars_lab::execution::t2_weights::resolve_symbols(
-                        &guard,
-                        &r.baseline().signal.instruments,
-                    )
-                    .ok()
-                }
-                PipelineModelOutput::Lgbm(r) => alfars_lab::execution::t2_weights::resolve_symbols(
-                    &guard,
-                    &r.baseline().signal.instruments,
-                )
-                .ok(),
-                PipelineModelOutput::OnlineExpert(r) => {
-                    alfars_lab::execution::t2_weights::resolve_symbols(&guard, r.instruments()).ok()
-                }
-            })
-            .collect();
-        let s_syms: Option<Vec<String>> = match &out.signal {
-            PipelineSignalOutput::SingleModel(_) => None,
-            PipelineSignalOutput::Factor(rec) => {
-                alfars_lab::execution::t2_weights::resolve_symbols(&guard, rec.instruments()).ok()
-            }
-            PipelineSignalOutput::Preview(prev) => {
-                alfars_lab::execution::t2_weights::resolve_symbols(&guard, &prev.signal.instruments)
-                    .ok()
-            }
-        };
-        Ok::<_, PyErr>((out, f_syms, m_syms, s_syms))
-    })?;
-
-    // 4. Wrap pure-Rust outputs into Python surface classes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "PyPipelineRun wrapper forwards Python handles, resolved symbols, and window metadata without extra heap allocation"
+)]
+fn wrap_pipeline_run_outcome(
+    py: Python<'_>,
+    lab: &Bound<'_, PyAny>,
+    pipeline_obj: &Bound<'_, PyAny>,
+    spec: &PipelineSpec,
+    outcome: PipelineRunOutcome,
+    syms: ResolvedRunSymbols,
+    fit_win_iso: Option<(String, String)>,
+    inf_win_iso: Option<(String, String)>,
+    store_lab_ref: bool,
+) -> PyResult<PyPipelineRun> {
     let factors_dict = PyDict::new(py);
-    for ((k, rec), syms) in outcome.factors.into_iter().zip(factor_syms) {
+    for ((k, rec), f_syms) in outcome.factors.into_iter().zip(syms.factor_syms) {
         factors_dict.set_item(
             k,
             Bound::new(
                 py,
                 PyFactor {
                     inner: rec,
-                    symbols: syms,
+                    symbols: f_syms,
                 },
             )?,
         )?;
@@ -3217,13 +3140,13 @@ fn run_pipeline_impl(
 
     let models_out = PyDict::new(py);
     let mut model_py_objs: Vec<Py<PyAny>> = Vec::with_capacity(outcome.models.len());
-    for ((m_name, m_out), syms) in outcome.models.into_iter().zip(model_syms) {
+    for ((m_name, m_out), m_syms) in outcome.models.into_iter().zip(syms.model_syms) {
         let obj: Bound<'_, PyAny> = match m_out {
             PipelineModelOutput::Linear(r) => Bound::new(
                 py,
                 PyStratLinearResearch {
                     inner: *r,
-                    symbols: syms,
+                    symbols: m_syms,
                 },
             )?
             .into_any(),
@@ -3231,7 +3154,7 @@ fn run_pipeline_impl(
                 py,
                 PyStratLgbmResearch {
                     inner: *r,
-                    symbols: syms,
+                    symbols: m_syms,
                 },
             )?
             .into_any(),
@@ -3239,7 +3162,7 @@ fn run_pipeline_impl(
                 py,
                 super::ns::PyOnlineExpertResult {
                     inner: *r,
-                    symbols: syms,
+                    symbols: m_syms,
                 },
             )?
             .into_any(),
@@ -3258,7 +3181,7 @@ fn run_pipeline_impl(
             py,
             PyFactor {
                 inner: *rec,
-                symbols: signal_syms,
+                symbols: syms.signal_syms,
             },
         )?
         .into_any()
@@ -3267,7 +3190,7 @@ fn run_pipeline_impl(
             py,
             PyStratPreview {
                 inner: *prev,
-                symbols: signal_syms,
+                symbols: syms.signal_syms,
             },
         )?
         .into_any()
@@ -3284,7 +3207,7 @@ fn run_pipeline_impl(
     };
 
     let has_backtest = outcome.backtest.is_some();
-    let bt_py: Py<PyAny> = match (outcome.backtest, pipeline_clone.spec.execution.as_ref()) {
+    let bt_py: Py<PyAny> = match (outcome.backtest, spec.execution.as_ref()) {
         (Some(report), Some(exec_spec)) => {
             let eff_lot_size = exec_spec.lot_size.filter(|&v| v > 0);
             let eff_sizing = exec_spec.sizing.as_deref().unwrap_or(
@@ -3329,32 +3252,110 @@ fn run_pipeline_impl(
 pub(crate) fn run_pipeline_for_lab(
     py: Python<'_>,
     lab: &Bound<'_, PyAny>,
-    pipeline: &Bound<'_, PyAny>,
+    pipeline_obj: &Bound<'_, PyAny>,
     fit_window: Option<&Bound<'_, PyAny>>,
     inference_window: Option<&Bound<'_, PyAny>>,
     max_threads: Option<usize>,
     run_backtest: bool,
 ) -> PyResult<PyPipelineRun> {
-    run_pipeline_impl(
-        py,
-        lab,
-        pipeline,
-        fit_window,
-        inference_window,
+    let pipeline_ref = pipeline_obj
+        .extract::<PyRef<'_, PyPipeline>>()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "pipeline must be a Pipeline (got {})",
+                py_type_name(pipeline_obj)
+            ))
+        })?;
+    let pipeline_clone = pipeline_ref.clone();
+    drop(pipeline_ref);
+
+    let fit_win_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
+    let inf_win_nd = opt_window_to_naive_pair(inference_window, "inference_window")?;
+    let fit_win_iso = fit_win_nd.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    });
+    let inf_win_iso = inf_win_nd.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    });
+
+    if !pipeline_clone.spec.universes.is_empty() {
+        let mut univ_args = Vec::with_capacity(pipeline_clone.spec.universes.len());
+        for dto in &pipeline_clone.spec.universes {
+            univ_args.push(universe_dto_to_py(py, dto)?);
+        }
+        let args_tuple = PyTuple::new(py, univ_args)?;
+        lab.getattr("universe")?
+            .getattr("register")?
+            .call(args_tuple, None)?;
+    }
+
+    let default_mask_py = lab.getattr("default_mask")?;
+    let default_mask_str: Option<String> = default_mask_py
+        .extract::<String>()
+        .ok()
+        .filter(|s| !s.is_empty());
+    let opt_cfg = resolve_pipeline_book_config(py, &pipeline_clone, &default_mask_py)?;
+
+    let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
+    let inner_arc = Arc::clone(&py_lab_ref.inner);
+    let record_ledger_active = checked_lab(&inner_arc)
+        .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
+        .unwrap_or(false);
+    drop(py_lab_ref);
+
+    let fingerprint_override = if run_backtest && record_ledger_active {
+        Some(pipeline_clone.fingerprint(py)?)
+    } else {
+        pipeline_clone.fingerprint(py).ok()
+    };
+
+    let run_opts = PipelineRunOptions {
+        fit_window: fit_win_nd,
+        inference_window: inf_win_nd,
+        optimizer: opt_cfg,
+        external_factors: external_factor_panels(&pipeline_clone.external_factors),
+        default_mask: default_mask_str,
         max_threads,
         run_backtest,
-        None,
-        None,
+        closed_loop_backtest: false,
+        precomputed_factors: None,
+        strategy_name_override: None,
+        record_trial_ledger: true,
+        fingerprint_override,
+    };
+
+    let spec_for_run = pipeline_clone.spec.clone();
+    let (outcome, syms) = py.detach(move || {
+        let mut guard = checked_lab(&inner_arc)?;
+        let out =
+            PipelineRunner::run(&mut guard, &spec_for_run, &run_opts).map_err(pipeline_lab_err)?;
+        let syms = resolve_pipeline_run_symbols(&guard, &out);
+        Ok::<_, PyErr>((out, syms))
+    })?;
+
+    wrap_pipeline_run_outcome(
+        py,
+        lab,
+        pipeline_obj,
+        &pipeline_clone.spec,
+        outcome,
+        syms,
+        fit_win_iso,
+        inf_win_iso,
         true,
     )
 }
 
 /// Internal Rust orchestration entry point backing `AlfarsLab.run_pipelines(...)` (`AF-101`).
 ///
-/// Deduplicates and evaluates shared `(mask, expr)` factor expressions across all pipelines
-/// once in pure Rust (`eval_lagged_factors_batch`), executes each pipeline via `PipelineRunner::run`,
-/// and assembles a `PipelineComparison` backed by `BacktestComparison` and optional `TrialLedger`
-/// `n_eff` / `dsr_cum` accounting.
+/// Thin PyO3 bridge delegating shared-factor deduplication, batch execution, and
+/// `TrialLedger` `n_eff` / `dsr_cum` accounting to `PipelineRunner::run_pipelines_batch`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pipelines_for_lab(
     py: Python<'_>,
@@ -3374,16 +3375,53 @@ pub(crate) fn run_pipelines_for_lab(
         ));
     }
 
-    let default_mask_str: Option<String> = lab
-        .getattr("default_mask")?
+    let fit_win_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
+    let inf_win_nd = opt_window_to_naive_pair(inference_window, "inference_window")?;
+    let fit_win_iso = fit_win_nd.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    });
+    let inf_win_iso = inf_win_nd.map(|(s, e)| {
+        (
+            s.format("%Y-%m-%d").to_string(),
+            e.format("%Y-%m-%d").to_string(),
+        )
+    });
+
+    let default_mask_py = lab.getattr("default_mask")?;
+    let default_mask_str: Option<String> = default_mask_py
         .extract::<String>()
         .ok()
         .filter(|s| !s.is_empty());
-    let mut parsed_pipes: Vec<(String, Bound<'_, PyAny>, PyPipeline)> =
-        Vec::with_capacity(entries.len());
+
+    let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
+    let inner_arc = Arc::clone(&py_lab_ref.inner);
+    let record_ledger_active = checked_lab(&inner_arc)
+        .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
+        .unwrap_or(false);
+    drop(py_lab_ref);
+
+    struct ParsedBatchPipe<'py> {
+        name: String,
+        obj: Bound<'py, PyAny>,
+        pipe: PyPipeline,
+        opt_cfg: Option<PipelineBookConfig>,
+        ext_panels: BTreeMap<String, ExternalFactorPanel>,
+        fp_override: Option<String>,
+    }
+    struct OwnedBatchInput {
+        name: String,
+        spec: PipelineSpec,
+        opt_cfg: Option<PipelineBookConfig>,
+        ext_panels: BTreeMap<String, ExternalFactorPanel>,
+        fp_override: Option<String>,
+    }
+
+    let mut parsed_pipes: Vec<ParsedBatchPipe<'_>> = Vec::with_capacity(entries.len());
     let mut seen_univs: BTreeSet<String> = BTreeSet::new();
     let mut all_univ_dtos: Vec<UniverseSpecDto> = Vec::new();
-    let mut grouped_exprs: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
 
     for (name, obj) in entries {
         let p_ref = obj.extract::<PyRef<'_, PyPipeline>>().map_err(|_| {
@@ -3399,20 +3437,21 @@ pub(crate) fn run_pipelines_for_lab(
                 all_univ_dtos.push(dto.clone());
             }
         }
-        let eff_mask = p_clone
-            .spec
-            .mask
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| default_mask_str.clone());
-        let set = grouped_exprs.entry(eff_mask).or_default();
-        let eff_factors = effective_pipeline_factors(&p_clone.spec.factors);
-        for (k, expr) in &eff_factors {
-            if !p_clone.external_factors.contains_key(k) {
-                set.insert(expr.clone());
-            }
-        }
-        parsed_pipes.push((name, obj, p_clone));
+        let opt_cfg = resolve_pipeline_book_config(py, &p_clone, &default_mask_py)?;
+        let ext_panels = external_factor_panels(&p_clone.external_factors);
+        let fp_override = if run_backtest && record_ledger_active {
+            Some(p_clone.fingerprint(py)?)
+        } else {
+            p_clone.fingerprint(py).ok()
+        };
+        parsed_pipes.push(ParsedBatchPipe {
+            name,
+            obj,
+            pipe: p_clone,
+            opt_cfg,
+            ext_panels,
+            fp_override,
+        });
     }
 
     if !all_univ_dtos.is_empty() {
@@ -3426,67 +3465,74 @@ pub(crate) fn run_pipelines_for_lab(
             .call(args_tuple, None)?;
     }
 
-    // Evaluate shared factor union once per unique effective mask in pure Rust (GIL-free).
-    let inner_arc = {
-        let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
-        Arc::clone(&py_lab_ref.inner)
+    let batch_opts = PipelineBatchOptions {
+        fit_window: fit_win_nd,
+        inference_window: inf_win_nd,
+        default_mask: default_mask_str,
+        max_threads,
+        run_backtest,
+        record_trial_ledger: true,
     };
-    let shared_cache: HashMap<(Option<String>, String), alfars_lab::FactorValueRecord> = py
-        .detach(move || {
+    let owned_entries: Vec<OwnedBatchInput> = parsed_pipes
+        .iter()
+        .map(|entry| OwnedBatchInput {
+            name: entry.name.clone(),
+            spec: entry.pipe.spec.clone(),
+            opt_cfg: entry.opt_cfg.clone(),
+            ext_panels: entry.ext_panels.clone(),
+            fp_override: entry.fp_override.clone(),
+        })
+        .collect();
+
+    let (batch_outcome, sym_list): (PipelineBatchOutcome, Vec<ResolvedRunSymbols>) =
+        py.detach(move || {
             let mut guard = checked_lab(&inner_arc)?;
-            let mut cache: HashMap<(Option<String>, String), alfars_lab::FactorValueRecord> =
-                HashMap::new();
-            for (mask_opt, expr_set) in grouped_exprs {
-                if expr_set.is_empty() {
-                    continue;
-                }
-                let mut key_to_expr: Vec<(String, String)> = Vec::with_capacity(expr_set.len());
-                for (idx, expr) in expr_set.into_iter().enumerate() {
-                    key_to_expr.push((format!("__shared_f_{idx}"), expr));
-                }
-                let evaluated = eval_lagged_factors_batch(
-                    &mut guard,
-                    &key_to_expr,
-                    mask_opt.as_deref(),
-                    max_threads,
-                )
-                .map_err(pipeline_lab_err)?;
-                for (key, expr) in key_to_expr {
-                    if let Some(rec) = evaluated.get(&key) {
-                        cache.insert((mask_opt.clone(), expr), rec.clone());
-                    }
-                }
-            }
-            Ok::<_, PyErr>(cache)
+            let batch_entries: Vec<PipelineBatchEntry<'_>> = owned_entries
+                .iter()
+                .map(|entry| PipelineBatchEntry {
+                    name: entry.name.clone(),
+                    spec: &entry.spec,
+                    optimizer: entry.opt_cfg.clone(),
+                    external_factors: entry.ext_panels.clone(),
+                    fingerprint_override: entry.fp_override.clone(),
+                })
+                .collect();
+            let outcome =
+                PipelineRunner::run_pipelines_batch(&mut guard, &batch_entries, &batch_opts)
+                    .map_err(pipeline_lab_err)?;
+            let syms: Vec<ResolvedRunSymbols> = outcome
+                .runs
+                .iter()
+                .map(|(_, out)| resolve_pipeline_run_symbols(&guard, out))
+                .collect();
+            Ok::<_, PyErr>((outcome, syms))
         })?;
 
-    // Execute each pipeline reusing the shared evaluated factor cache.
     let runs_dict = PyDict::new(py);
     let bt_dict = PyDict::new(py);
-    let mut name_to_fp: Vec<(String, String)> = Vec::with_capacity(parsed_pipes.len());
-
-    for (name, pipe_obj, pipe_clone) in &parsed_pipes {
-        let pipe_fp = pipe_clone.fingerprint(py)?;
-        let run = run_pipeline_impl(
+    for (((name, outcome), syms), parsed) in batch_outcome
+        .runs
+        .into_iter()
+        .zip(sym_list)
+        .zip(parsed_pipes.iter())
+    {
+        let run = wrap_pipeline_run_outcome(
             py,
             lab,
-            pipe_obj,
-            fit_window,
-            inference_window,
-            max_threads,
-            run_backtest,
-            Some(&shared_cache),
-            Some(name.as_str()),
+            &parsed.obj,
+            &parsed.pipe.spec,
+            outcome,
+            syms,
+            fit_win_iso.clone(),
+            inf_win_iso.clone(),
             true,
         )?;
         if run.has_backtest {
             bt_dict.set_item(name.as_str(), run.backtest.bind(py))?;
         }
         runs_dict.set_item(name.as_str(), Bound::new(py, run)?)?;
-        name_to_fp.push((name.clone(), pipe_fp));
     }
 
-    // Resolve optional benchmark (str symbol/expr or precomputed BacktestResult).
     let bm_obj: Option<Bound<'_, PyAny>> = match benchmark {
         Some(bm) if !bm.is_none() => {
             if let Ok(bm_str) = bm.extract::<String>() {
@@ -3504,7 +3550,6 @@ pub(crate) fn run_pipelines_for_lab(
         _ => None,
     };
 
-    // Build BacktestComparison directly via `BacktestComparison.from_results` (or constructor).
     let cmp_cls = py.get_type::<PyBacktestComparison>();
     let cmp_kw = PyDict::new(py);
     if let Some(ref bm) = bm_obj {
@@ -3517,43 +3562,11 @@ pub(crate) fn run_pipelines_for_lab(
         cmp_cls.call((&bt_dict,), Some(&cmp_kw))?
     };
 
-    // Query TrialLedger for cumulative n_eff / dsr_cum when active.
-    let mut n_eff: Option<f64> = None;
-    let mut dsr_cum: BTreeMap<String, f64> = BTreeMap::new();
-    if let Ok(py_lab) = lab.extract::<PyRef<'_, PyLab>>()
-        && let Ok(guard) = checked_lab(&py_lab.inner)
-        && guard.trial_ledger_mode() != alfars_lab::TrialLedgerMode::Off
-    {
-        let asset_class = guard
-            .trial_ledger()
-            .map_or("default", |l| l.config().asset_class.as_str());
-        let scope_win = opt_window_to_iso_pair(inference_window, "inference_window")?
-            .unwrap_or_else(|| (String::new(), String::new()));
-        let scope = build_scope_key(asset_class, alfars_lab::TrialSplitRole::Val, scope_win);
-        if let Ok(summary) = guard.query_strategy_ledger(&scope)
-            && summary.n_strategies > 0
-        {
-            if summary.n_eff.is_finite() {
-                n_eff = Some(summary.n_eff);
-            }
-            for (strat_name, fp) in &name_to_fp {
-                if let Some(entry) = summary
-                    .entries
-                    .iter()
-                    .find(|e| e.record.pipeline_fingerprint == *fp)
-                    && entry.cumulative_dsr.is_finite()
-                {
-                    dsr_cum.insert(strat_name.clone(), entry.cumulative_dsr);
-                }
-            }
-        }
-    }
-
     Ok(PyPipelineComparison {
         runs: runs_dict.unbind(),
         comparison: cmp_obj.unbind(),
-        n_eff,
-        dsr_cum,
+        n_eff: batch_outcome.n_eff,
+        dsr_cum: batch_outcome.dsr_cum,
     })
 }
 
@@ -3604,328 +3617,6 @@ fn resolve_audit_universes(
         }
     }
     Ok(out)
-}
-
-/// Immutable snapshot of Lab configuration + source lineage used by worker threads
-/// inside `_audit_truncation_py`.
-struct AuditSnapshot {
-    lab_cls: Py<PyAny>,
-    pipeline_py: Py<PyPipeline>,
-    pipeline_universes: Vec<UniverseSpecDto>,
-    audit_mask_name: Option<String>,
-    extra_universes: Vec<String>,
-    orig_start: NaiveDate,
-    norm_fit: Option<(NaiveDate, NaiveDate)>,
-    norm_inf: Option<(NaiveDate, NaiveDate)>,
-    max_threads: Option<usize>,
-    budget_max_bytes: Option<u64>,
-    budget_max_threads: Option<usize>,
-    reg_specs: Vec<Py<PyAny>>,
-    field_univs: Vec<(String, String)>,
-    default_mask: Option<String>,
-    // Source lineage
-    data_spec: Option<Py<PyAny>>,
-    in_memory_state: Option<InMemoryLabState>,
-    warmup_start: Py<PyAny>,
-    market: String,
-    scope: String,
-    // Parquet/DataFrame lineage (when data_spec is None)
-    src_path: Option<String>,
-    date_col: String,
-    partition_keys: Vec<String>,
-    calendar_source: Option<String>,
-    fields: Py<PyAny>,
-    rename: Py<PyAny>,
-    aliases: Py<PyAny>,
-    custom_fields: Py<PyAny>,
-    allow_custom_fields: bool,
-}
-
-struct BranchOutput {
-    signal: RawMatrix,
-    opt: Option<RawMatrix>,
-    univ_raw: Option<RawMatrix>,
-    extra_univs: BTreeMap<String, RawMatrix>,
-    elapsed_ms: f64,
-}
-
-type TruncLabOutputs = (
-    RawMatrix,
-    Option<RawMatrix>,
-    Option<RawMatrix>,
-    BTreeMap<String, RawMatrix>,
-);
-
-fn setup_and_run_trunc_lab(
-    py: Python<'_>,
-    snap: &AuditSnapshot,
-    trunc_lab: &Bound<'_, PyAny>,
-    t_star: NaiveDate,
-) -> PyResult<TruncLabOutputs> {
-    if snap.budget_max_bytes.is_some() || snap.budget_max_threads.is_some() {
-        let bkw = PyDict::new(py);
-        bkw.set_item("max_bytes", snap.budget_max_bytes)?;
-        bkw.set_item("max_threads", snap.budget_max_threads)?;
-        trunc_lab.getattr("set_budget")?.call((), Some(&bkw))?;
-    }
-    let t_star_py = naive_date_to_py(py, t_star)?;
-    let orig_start_py = naive_date_to_py(py, snap.orig_start)?;
-    trunc_lab.call_method1("set_cutoff", (&t_star_py,))?;
-    trunc_lab.call_method1("set_data_range", (&orig_start_py, &t_star_py))?;
-
-    if !snap.reg_specs.is_empty() {
-        let args = PyTuple::new(py, snap.reg_specs.iter().map(|s| s.bind(py)))?;
-        trunc_lab
-            .getattr("universe")?
-            .getattr("register")?
-            .call(args, None)?;
-    } else {
-        for (u_name, u_expr) in &snap.field_univs {
-            trunc_lab
-                .getattr("universe")?
-                .call_method1("from_field", (u_name.as_str(), u_expr.as_str()))?;
-        }
-    }
-    if !snap.pipeline_universes.is_empty() {
-        let mut pu = Vec::with_capacity(snap.pipeline_universes.len());
-        for dto in &snap.pipeline_universes {
-            pu.push(universe_dto_to_py(py, dto)?);
-        }
-        let args = PyTuple::new(py, pu)?;
-        trunc_lab
-            .getattr("universe")?
-            .getattr("register")?
-            .call(args, None)?;
-    }
-    if let Some(ref dm) = snap.default_mask {
-        trunc_lab.call_method1("set_default_mask", (dm.as_str(),))?;
-    }
-
-    let trunc_univ = if let Some(ref mask_name) = snap.audit_mask_name {
-        Some(eval_universe_mask_raw_direct(py, trunc_lab, mask_name)?)
-    } else {
-        None
-    };
-
-    let mut extra_univs = BTreeMap::new();
-    for u_name in &snap.extra_universes {
-        extra_univs.insert(
-            u_name.clone(),
-            eval_universe_mask_raw_direct(py, trunc_lab, u_name)?,
-        );
-    }
-
-    let fit_py = match snap.norm_fit {
-        None => None,
-        Some((s, e)) => Some(PyTuple::new(
-            py,
-            [naive_date_to_py(py, s)?, naive_date_to_py(py, e)?],
-        )?),
-    };
-    let inf_py = match snap.norm_inf {
-        None => None,
-        Some((s, e)) => Some(PyTuple::new(
-            py,
-            [
-                naive_date_to_py(py, s)?,
-                naive_date_to_py(py, e.min(t_star))?,
-            ],
-        )?),
-    };
-
-    let run = run_pipeline_impl(
-        py,
-        trunc_lab,
-        snap.pipeline_py.bind(py).as_any(),
-        fit_py.as_ref().map(|t| t.as_any()),
-        inf_py.as_ref().map(|t| t.as_any()),
-        snap.max_threads,
-        false,
-        None,
-        None,
-        false,
-    )?;
-
-    let sig_mat = extract_matrix_with_axes(py, run.signal.bind(py))?;
-    let opt_mat = if !run.opt.is_none(py) {
-        Some(extract_matrix_with_axes(py, run.opt.bind(py))?)
-    } else {
-        None
-    };
-    Ok((sig_mat, opt_mat, trunc_univ, extra_univs))
-}
-
-fn run_one_trunc_branch(snap: &AuditSnapshot, t_star: NaiveDate) -> PyResult<BranchOutput> {
-    let t0 = Instant::now();
-
-    if let Some(data_spec) = snap.data_spec.as_ref() {
-        let (sig, opt, univ, extra_univs) = Python::attach(|py| -> PyResult<_> {
-            let ds = data_spec.bind(py);
-            let kw = PyDict::new(py);
-            kw.set_item("cutoff", naive_date_to_py(py, t_star)?)?;
-            kw.set_item("warmup_start", snap.warmup_start.bind(py))?;
-            kw.set_item("cache_dir", py.None())?;
-            kw.set_item("market", snap.market.as_str())?;
-            kw.set_item("scope", snap.scope.as_str())?;
-            let trunc_lab = snap
-                .lab_cls
-                .bind(py)
-                .getattr("from_data_spec")?
-                .call((ds,), Some(&kw))?;
-            let res = setup_and_run_trunc_lab(py, snap, &trunc_lab, t_star);
-            drop(trunc_lab.call_method0("close"));
-            res
-        })?;
-        return Ok(BranchOutput {
-            signal: sig,
-            opt,
-            univ_raw: univ,
-            extra_univs,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-
-    if let Some(ref mem_state) = snap.in_memory_state {
-        // Pure-Rust in-memory physical truncation (ZERO temp Parquet files, runs GIL-free!)
-        let trunc_py_lab = clone_truncated_in_memory_impl(mem_state, t_star)?;
-        let (sig, opt, univ, extra_univs) = Python::attach(|py| -> PyResult<_> {
-            let trunc_lab = Bound::new(py, trunc_py_lab)?.into_any();
-            let res = setup_and_run_trunc_lab(py, snap, &trunc_lab, t_star);
-            drop(trunc_lab.call_method0("close"));
-            res
-        })?;
-        return Ok(BranchOutput {
-            signal: sig,
-            opt,
-            univ_raw: univ,
-            extra_univs,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-
-    // Pure-Rust physical Parquet & calendar truncation (ZERO Polars, runs GIL-free!)
-    let tmp_dir = tempfile::Builder::new()
-        .prefix("alfars_trunc_audit_")
-        .tempdir()
-        .map_err(|e| PyRuntimeError::new_err(format!("failed to create temp dir: {e}")))?;
-    let trunc_pq = tmp_dir.path().join("panel_trunc.parquet");
-    let src_path_str = snap
-        .src_path
-        .as_deref()
-        .ok_or_else(|| PyRuntimeError::new_err("audit_truncation: source meta missing 'path'"))?;
-    filter_parquet_physically(
-        Path::new(src_path_str),
-        &snap.date_col,
-        t_star,
-        &trunc_pq,
-        &snap.partition_keys,
-    )
-    .map_err(map_data_error)?;
-
-    let trunc_cal_path = if let Some(ref cal_src) = snap.calendar_source
-        && Path::new(cal_src).is_file()
-    {
-        let out_cal = tmp_dir.path().join("trade_cal_trunc.parquet");
-        filter_calendar_parquet_physically(Path::new(cal_src), t_star, &out_cal)
-            .map_err(map_data_error)?;
-        Some(out_cal)
-    } else {
-        None
-    };
-
-    let (sig, opt, univ, extra_univs) = Python::attach(|py| -> PyResult<_> {
-        let kw = PyDict::new(py);
-        kw.set_item("symbols", py.None())?;
-        kw.set_item("fields", snap.fields.bind(py))?;
-        kw.set_item("rename", snap.rename.bind(py))?;
-        kw.set_item("aliases", snap.aliases.bind(py))?;
-        match &trunc_cal_path {
-            None => kw.set_item("calendar_source", py.None())?,
-            Some(p) => kw.set_item("calendar_source", p.to_string_lossy().as_ref())?,
-        }
-        kw.set_item("layout", "1d_panel")?;
-        kw.set_item("partition_keys", PyList::empty(py))?;
-        kw.set_item("custom_fields", snap.custom_fields.bind(py))?;
-        kw.set_item("allow_custom_fields", snap.allow_custom_fields)?;
-        kw.set_item("market", snap.market.as_str())?;
-        kw.set_item("scope", snap.scope.as_str())?;
-
-        let trunc_lab = snap
-            .lab_cls
-            .bind(py)
-            .getattr("from_parquet")?
-            .call((trunc_pq.to_string_lossy().as_ref(),), Some(&kw))?;
-        let res = setup_and_run_trunc_lab(py, snap, &trunc_lab, t_star);
-        drop(trunc_lab.call_method0("close"));
-        res
-    })?;
-
-    Ok(BranchOutput {
-        signal: sig,
-        opt,
-        univ_raw: univ,
-        extra_univs,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
-}
-
-fn run_full_branch(lab_py: &Py<PyAny>, snap: &AuditSnapshot) -> PyResult<BranchOutput> {
-    let t0 = Instant::now();
-    let (sig, opt, univ, extra_univs) = Python::attach(|py| -> PyResult<_> {
-        let lab = lab_py.bind(py);
-        let fit_py = match snap.norm_fit {
-            None => None,
-            Some((s, e)) => Some(PyTuple::new(
-                py,
-                [naive_date_to_py(py, s)?, naive_date_to_py(py, e)?],
-            )?),
-        };
-        let inf_py = match snap.norm_inf {
-            None => None,
-            Some((s, e)) => Some(PyTuple::new(
-                py,
-                [naive_date_to_py(py, s)?, naive_date_to_py(py, e)?],
-            )?),
-        };
-        let run = run_pipeline_impl(
-            py,
-            lab,
-            snap.pipeline_py.bind(py).as_any(),
-            fit_py.as_ref().map(|t| t.as_any()),
-            inf_py.as_ref().map(|t| t.as_any()),
-            snap.max_threads,
-            false,
-            None,
-            None,
-            false,
-        )?;
-        let univ_raw = if let Some(ref mask_name) = snap.audit_mask_name {
-            Some(eval_universe_mask_raw_direct(py, lab, mask_name)?)
-        } else {
-            None
-        };
-        let mut extra_univs = BTreeMap::new();
-        for u_name in &snap.extra_universes {
-            extra_univs.insert(
-                u_name.clone(),
-                eval_universe_mask_raw_direct(py, lab, u_name)?,
-            );
-        }
-        let sig_mat = extract_matrix_with_axes(py, run.signal.bind(py))?;
-        let opt_mat = if !run.opt.is_none(py) {
-            Some(extract_matrix_with_axes(py, run.opt.bind(py))?)
-        } else {
-            None
-        };
-        Ok((sig_mat, opt_mat, univ_raw, extra_univs))
-    })?;
-    Ok(BranchOutput {
-        signal: sig,
-        opt,
-        univ_raw: univ,
-        extra_univs,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
 }
 
 /// Extract single `Factor` or `Mapping[str, Factor]` (or `eval_many` envelope, `AF-139`)
@@ -4017,39 +3708,43 @@ fn audit_truncation_callback_or_universes_for_lab(
     };
 
     let py_lab_ref = lab_bound.borrow();
-    let (budget_max_bytes, budget_max_threads, lab_cutoff_date) = {
-        let g = checked_lab(&py_lab_ref.inner)?;
+    let inner_arc = Arc::clone(&py_lab_ref.inner);
+    let (budget_max_bytes, budget_max_threads, lab_cutoff_date, has_trunc_origin) = {
+        let g = checked_lab(&inner_arc)?;
         let lc = g.epoch_snapshot().and_then(|(ts, _)| {
             let last_micros = ts.micros().saturating_sub(1);
             chrono::DateTime::from_timestamp_micros(last_micros as i64).map(|dt| dt.date_naive())
         });
-        (g.budget_max_bytes(), g.budget_max_threads(), lc)
+        (
+            g.budget_max_bytes(),
+            g.budget_max_threads(),
+            lc,
+            g.in_memory_state().is_some(),
+        )
     };
-    let in_memory_state = py_lab_ref.clone_in_memory_state();
-    let (meta, data_spec, orig_start_opt, default_mask_snap, reg_specs_rust, field_univs) = {
+    if !has_trunc_origin {
+        return Err(PyRuntimeError::new_err(
+            "lab.audit_truncation() requires a Lab built via AlfarsLab.from_data_spec(...), \
+             AlfarsLab.from_parquet(...), or AlfarsLab.from_dataframe(...) so source rows can be physically truncated",
+        ));
+    }
+    let (orig_start_opt, default_mask_snap, reg_specs_rust, field_univs) = {
         let sess = py_lab_ref
             .session
             .lock()
             .map_err(|_| PyRuntimeError::new_err("session lock poisoned"))?;
-        let Some(meta) = sess.source_meta.clone() else {
-            return Err(PyRuntimeError::new_err(
-                "lab.audit_truncation() requires a Lab built via AlfarsLab.from_data_spec(...), \
-                 AlfarsLab.from_parquet(...), or AlfarsLab.from_dataframe(...) so source rows can be physically truncated",
-            ));
-        };
         let orig_start_opt = sess.data_range.map(|(s, _)| s);
         let dm = sess
             .default_mask
             .as_ref()
             .and_then(|m| m.bind(py).extract::<String>().ok());
-        let ds_py = sess.data_spec_py.as_ref().map(|d| d.clone_ref(py));
         let reg_specs: Vec<UniverseSpec> = sess.universe_specs.values().cloned().collect();
         let field_u: Vec<(String, String)> = sess
             .field_universes
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        (meta, ds_py, orig_start_opt, dm, reg_specs, field_u)
+        (orig_start_opt, dm, reg_specs, field_u)
     };
     drop(py_lab_ref);
 
@@ -4104,7 +3799,6 @@ fn audit_truncation_callback_or_universes_for_lab(
         ));
     }
 
-    let lab_cls = py.get_type::<PyLab>().into_any();
     let mut reg_specs: Vec<Py<PyAny>> = Vec::with_capacity(reg_specs_rust.len());
     for u in reg_specs_rust {
         reg_specs.push(
@@ -4113,58 +3807,6 @@ fn audit_truncation_callback_or_universes_for_lab(
                 .unbind(),
         );
     }
-
-    let warmup_start: Py<PyAny> = match meta.warmup_start {
-        Some(d) => naive_date_to_py(py, d)?.into_any().unbind(),
-        None => py.None(),
-    };
-    let market = if meta.market.is_empty() {
-        "CN".to_string()
-    } else {
-        meta.market
-    };
-    let scope = if meta.scope.is_empty() {
-        "research".to_string()
-    } else {
-        meta.scope
-    };
-    let src_path = meta.path;
-    let date_col = if meta.date_col.is_empty() {
-        "trade_date".to_string()
-    } else {
-        meta.date_col
-    };
-    let partition_keys = meta.partition_keys;
-    let calendar_source = meta.calendar_source;
-    let fields: Py<PyAny> = match meta.fields {
-        Some(v) => v.into_pyobject(py)?.into_any().unbind(),
-        None => py.None(),
-    };
-    let rename: Py<PyAny> = match meta.rename {
-        Some(m) => {
-            let d = PyDict::new(py);
-            for (k, v) in m {
-                d.set_item(k, v)?;
-            }
-            d.into_any().unbind()
-        }
-        None => py.None(),
-    };
-    let aliases: Py<PyAny> = match meta.aliases {
-        Some(m) => {
-            let d = PyDict::new(py);
-            for (k, v) in m {
-                d.set_item(k, v)?;
-            }
-            d.into_any().unbind()
-        }
-        None => py.None(),
-    };
-    let custom_fields: Py<PyAny> = match meta.custom_fields {
-        Some(v) => v.into_pyobject(py)?.into_any().unbind(),
-        None => py.None(),
-    };
-    let allow_custom_fields = meta.allow_custom_fields;
 
     let start_cmp_iso: Option<String> = norm_inf.map(|(s, _)| s.format("%Y-%m-%d").to_string());
     let univ_start_iso: String = orig_start_opt
@@ -4187,70 +3829,12 @@ fn audit_truncation_callback_or_universes_for_lab(
     for (&t_star, t_iso) in norm_trunc.iter().zip(trunc_isos.iter()) {
         let t0 = Instant::now();
 
-        // Construct physically truncated child lab using the exact 3-path engine.
-        let _tmp_dir_guard: Option<tempfile::TempDir>;
-        let trunc_lab: Bound<'_, PyAny> = if let Some(ref ds_py) = data_spec {
-            _tmp_dir_guard = None;
-            let ds = ds_py.bind(py);
-            let kw = PyDict::new(py);
-            kw.set_item("cutoff", naive_date_to_py(py, t_star)?)?;
-            kw.set_item("warmup_start", warmup_start.bind(py))?;
-            kw.set_item("cache_dir", py.None())?;
-            kw.set_item("market", market.as_str())?;
-            kw.set_item("scope", scope.as_str())?;
-            lab_cls.getattr("from_data_spec")?.call((ds,), Some(&kw))?
-        } else if let Some(ref mem_state) = in_memory_state {
-            _tmp_dir_guard = None;
-            let trunc_py_lab = clone_truncated_in_memory_impl(mem_state, t_star)?;
-            Bound::new(py, trunc_py_lab)?.into_any()
-        } else {
-            let tmp_dir = tempfile::Builder::new()
-                .prefix("alfars_trunc_audit_")
-                .tempdir()
-                .map_err(|e| PyRuntimeError::new_err(format!("failed to create temp dir: {e}")))?;
-            let trunc_pq = tmp_dir.path().join("panel_trunc.parquet");
-            let src_path_str = src_path.as_deref().ok_or_else(|| {
-                PyRuntimeError::new_err("audit_truncation: source meta missing 'path'")
-            })?;
-            filter_parquet_physically(
-                Path::new(src_path_str),
-                &date_col,
-                t_star,
-                &trunc_pq,
-                &partition_keys,
-            )
-            .map_err(map_data_error)?;
-            let trunc_cal_path = if let Some(ref cal_src) = calendar_source
-                && Path::new(cal_src).is_file()
-            {
-                let out_cal = tmp_dir.path().join("trade_cal_trunc.parquet");
-                filter_calendar_parquet_physically(Path::new(cal_src), t_star, &out_cal)
-                    .map_err(map_data_error)?;
-                Some(out_cal)
-            } else {
-                None
-            };
-            let kw = PyDict::new(py);
-            kw.set_item("symbols", py.None())?;
-            kw.set_item("fields", fields.bind(py))?;
-            kw.set_item("rename", rename.bind(py))?;
-            kw.set_item("aliases", aliases.bind(py))?;
-            match &trunc_cal_path {
-                None => kw.set_item("calendar_source", py.None())?,
-                Some(p) => kw.set_item("calendar_source", p.to_string_lossy().as_ref())?,
-            }
-            kw.set_item("layout", "1d_panel")?;
-            kw.set_item("partition_keys", PyList::empty(py))?;
-            kw.set_item("custom_fields", custom_fields.bind(py))?;
-            kw.set_item("allow_custom_fields", allow_custom_fields)?;
-            kw.set_item("market", market.as_str())?;
-            kw.set_item("scope", scope.as_str())?;
-            let child = lab_cls
-                .getattr("from_parquet")?
-                .call((trunc_pq.to_string_lossy().as_ref(),), Some(&kw))?;
-            _tmp_dir_guard = Some(tmp_dir);
-            child
+        // Construct physically truncated child lab via `AlfarsLab::clone_truncated_in_memory`.
+        let trunc_py_lab = {
+            let guard = checked_lab(&inner_arc)?;
+            clone_truncated_in_memory_impl(&guard, t_star)?
         };
+        let trunc_lab: Bound<'_, PyAny> = Bound::new(py, trunc_py_lab)?.into_any();
 
         // Configure child lab, invoke callback and/or universes, ALWAYS closing child lab.
         type NamedMatrices = Vec<(String, RawMatrix)>;
@@ -4501,8 +4085,7 @@ pub(crate) fn audit_truncation_for_lab(
             )));
         }
     };
-    let pipe_universes = pipe_ref.spec.universes.clone();
-    let pipe_mask = pipe_ref.spec.mask.clone();
+    let pipe_clone = pipe_ref.clone();
     let pipe_fp = pipe_ref.fingerprint(py)?;
     drop(pipe_ref);
 
@@ -4521,374 +4104,59 @@ pub(crate) fn audit_truncation_for_lab(
         )));
     }
 
-    let norm_fit = if let Some(fw) = fit_window
-        && !fw.is_none()
-    {
-        Some(parse_window_pair(fw, "fit_window")?)
-    } else {
-        None
-    };
+    let norm_fit = opt_window_to_naive_pair(fit_window, "fit_window")?;
+    let norm_inf = opt_window_to_naive_pair(inference_window, "inference_window")?;
 
-    let norm_inf = if let Some(iw) = inference_window
-        && !iw.is_none()
-    {
-        Some(parse_window_pair(iw, "inference_window")?)
-    } else {
-        None
-    };
-
-    // Snapshot immutable config & source lineage directly from Rust `PyLab`.
-    let py_lab_ref = lab_bound.borrow();
-    let (budget_max_bytes, budget_max_threads) = {
-        let g = checked_lab(&py_lab_ref.inner)?;
-        (g.budget_max_bytes(), g.budget_max_threads())
-    };
-    let in_memory_state = py_lab_ref.clone_in_memory_state();
-    let (meta, data_spec, orig_start, default_mask_snap, reg_specs_rust, field_univs) = {
-        let sess = py_lab_ref
-            .session
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("session lock poisoned"))?;
-        let Some(meta) = sess.source_meta.clone() else {
-            return Err(PyRuntimeError::new_err(
-                "lab.audit_truncation() requires a Lab built via AlfarsLab.from_parquet(...) or \
-                 AlfarsLab.from_dataframe(...) so source rows can be physically truncated",
-            ));
-        };
-        let Some((orig_start, _)) = sess.data_range else {
-            return Err(PyValueError::new_err(
-                "audit_truncation requires lab.set_data_range(...) to be configured",
-            ));
-        };
-        let dm = sess
-            .default_mask
-            .as_ref()
-            .and_then(|m| m.bind(py).extract::<String>().ok());
-        let ds_py = sess.data_spec_py.as_ref().map(|d| d.clone_ref(py));
-        let reg_specs: Vec<UniverseSpec> = sess.universe_specs.values().cloned().collect();
-        let field_u: Vec<(String, String)> = sess
-            .field_universes
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        (meta, ds_py, orig_start, dm, reg_specs, field_u)
-    };
-    drop(py_lab_ref);
-
-    // Validate all truncation dates up front before running any work.
-    for &t_star in &norm_trunc {
-        let t_iso = t_star.format("%Y-%m-%d").to_string();
-        if t_star < orig_start {
-            return Err(PyValueError::new_err(format!(
-                "trunc_date {t_iso} is before data_range start ({})",
-                orig_start.format("%Y-%m-%d")
-            )));
+    // Sync pipeline universes into Python wrapper session metadata.
+    if !pipe_clone.spec.universes.is_empty() {
+        let mut univ_args = Vec::with_capacity(pipe_clone.spec.universes.len());
+        for dto in &pipe_clone.spec.universes {
+            univ_args.push(universe_dto_to_py(py, dto)?);
         }
-        if let Some((_, fit_end)) = norm_fit
-            && t_star < fit_end
-        {
-            return Err(PyValueError::new_err(format!(
-                "trunc_date {t_iso} is before fit_window end ({})",
-                fit_end.format("%Y-%m-%d")
-            )));
-        }
-        if let Some((inf_start, _)) = norm_inf
-            && t_star < inf_start
-        {
-            return Err(PyValueError::new_err(format!(
-                "trunc_date {t_iso} is before inference_window start ({})",
-                inf_start.format("%Y-%m-%d")
-            )));
-        }
+        let args_tuple = PyTuple::new(py, univ_args)?;
+        lab_bound
+            .as_any()
+            .getattr("universe")?
+            .getattr("register")?
+            .call(args_tuple, None)?;
     }
 
-    let audit_mask_name = pipe_mask.or_else(|| default_mask_snap.clone());
-    // Deduplicate extra_universes against audit_mask_name so we don't evaluate the same universe twice.
-    let extra_universes: Vec<String> = audit_universes
-        .into_iter()
-        .filter(|u| audit_mask_name.as_deref() != Some(u.as_str()))
-        .collect();
+    let default_mask_py = lab_bound.as_any().getattr("default_mask")?;
+    let default_mask_str: Option<String> = default_mask_py
+        .extract::<String>()
+        .ok()
+        .filter(|s| !s.is_empty());
+    let opt_cfg = resolve_pipeline_book_config(py, &pipe_clone, &default_mask_py)?;
 
-    let mut reg_specs: Vec<Py<PyAny>> = Vec::with_capacity(reg_specs_rust.len());
-    for u in reg_specs_rust {
-        reg_specs.push(
-            Bound::new(py, PyUniverseSpec { inner: u })?
-                .into_any()
-                .unbind(),
-        );
-    }
-
-    let warmup_start: Py<PyAny> = match meta.warmup_start {
-        Some(d) => naive_date_to_py(py, d)?.into_any().unbind(),
-        None => py.None(),
-    };
-    let market = if meta.market.is_empty() {
-        "CN".to_string()
-    } else {
-        meta.market
-    };
-    let scope = if meta.scope.is_empty() {
-        "research".to_string()
-    } else {
-        meta.scope
-    };
-    let src_path = meta.path;
-    let date_col = if meta.date_col.is_empty() {
-        "trade_date".to_string()
-    } else {
-        meta.date_col
-    };
-    let partition_keys = meta.partition_keys;
-    let calendar_source = meta.calendar_source;
-    let fields: Py<PyAny> = match meta.fields {
-        Some(v) => v.into_pyobject(py)?.into_any().unbind(),
-        None => py.None(),
-    };
-    let rename: Py<PyAny> = match meta.rename {
-        Some(m) => {
-            let d = PyDict::new(py);
-            for (k, v) in m {
-                d.set_item(k, v)?;
-            }
-            d.into_any().unbind()
-        }
-        None => py.None(),
-    };
-    let aliases: Py<PyAny> = match meta.aliases {
-        Some(m) => {
-            let d = PyDict::new(py);
-            for (k, v) in m {
-                d.set_item(k, v)?;
-            }
-            d.into_any().unbind()
-        }
-        None => py.None(),
-    };
-    let custom_fields: Py<PyAny> = match meta.custom_fields {
-        Some(v) => v.into_pyobject(py)?.into_any().unbind(),
-        None => py.None(),
-    };
-    let allow_custom_fields = meta.allow_custom_fields;
-
-    let lab_cls = py.get_type::<PyLab>().into_any().unbind();
-    let pipeline_py: Py<PyPipeline> = target.cast::<PyPipeline>()?.clone().unbind();
-    let lab_py: Py<PyAny> = lab_bound.as_any().clone().unbind();
-
-    let snap = AuditSnapshot {
-        lab_cls,
-        pipeline_py,
-        pipeline_universes: pipe_universes,
-        audit_mask_name: audit_mask_name.clone(),
-        extra_universes: extra_universes.clone(),
-        orig_start,
-        norm_fit,
-        norm_inf,
+    let inner_arc = Arc::clone(&lab_bound.borrow().inner);
+    let audit_opts = TruncationTableAuditOptions {
+        fit_window: norm_fit,
+        inference_window: norm_inf,
+        optimizer: opt_cfg,
+        external_factors: external_factor_panels(&pipe_clone.external_factors),
+        default_mask: default_mask_str,
+        extra_universes: audit_universes,
         max_threads,
-        budget_max_bytes,
-        budget_max_threads,
-        reg_specs,
-        field_univs,
-        default_mask: default_mask_snap,
-        data_spec,
-        in_memory_state,
-        warmup_start,
-        market,
-        scope,
-        src_path,
-        date_col,
-        partition_keys,
-        calendar_source,
-        fields,
-        rename,
-        aliases,
-        custom_fields,
-        allow_custom_fields,
+        physical_date_col: None,
+        fingerprint_override: Some(pipe_fp),
     };
-
-    // Execute full_run and independent truncation labs concurrently (up to 3 workers)
-    let eff_parallel = max_threads.is_none_or(|t| t > 1) && !norm_trunc.is_empty();
-    let (full_out, trunc_outs): (BranchOutput, Vec<BranchOutput>) = if eff_parallel {
-        py.detach(|| -> PyResult<(BranchOutput, Vec<BranchOutput>)> {
-            let n_trunc = norm_trunc.len();
-            let queue = Mutex::new(
-                norm_trunc
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .collect::<VecDeque<(usize, NaiveDate)>>(),
-            );
-            let results: Mutex<Vec<Option<PyResult<BranchOutput>>>> =
-                Mutex::new((0..n_trunc).map(|_| None).collect());
-            let full_res: Mutex<Option<PyResult<BranchOutput>>> = Mutex::new(None);
-            let n_trunc_workers = n_trunc.min(2); // 1 full + up to 2 trunc = max 3 workers
-
-            std::thread::scope(|s| {
-                let full_handle = s.spawn(|| {
-                    let r = run_full_branch(&lab_py, &snap);
-                    if let Ok(mut guard) = full_res.lock() {
-                        *guard = Some(r);
-                    }
-                });
-                let mut trunc_handles = Vec::with_capacity(n_trunc_workers);
-                for _ in 0..n_trunc_workers {
-                    trunc_handles.push(s.spawn(|| {
-                        loop {
-                            let next = queue.lock().ok().and_then(|mut q| q.pop_front());
-                            let Some((idx, t_star)) = next else {
-                                break;
-                            };
-                            let r = run_one_trunc_branch(&snap, t_star);
-                            if let Ok(mut guard) = results.lock()
-                                && let Some(slot) = guard.get_mut(idx)
-                            {
-                                *slot = Some(r);
-                            }
-                        }
-                    }));
-                }
-                let _ = full_handle.join();
-                for h in trunc_handles {
-                    let _ = h.join();
-                }
-            });
-
-            let full = full_res
-                .into_inner()
-                .map_err(|_| PyRuntimeError::new_err("full branch lock poisoned"))?
-                .ok_or_else(|| PyRuntimeError::new_err("full branch panicked"))??;
-            let raw_truncs = results
-                .into_inner()
-                .map_err(|_| PyRuntimeError::new_err("truncation results lock poisoned"))?;
-            let mut outs = Vec::with_capacity(n_trunc);
-            for slot in raw_truncs {
-                outs.push(
-                    slot.ok_or_else(|| PyRuntimeError::new_err("truncation worker panicked"))??,
-                );
-            }
-            Ok((full, outs))
-        })?
-    } else {
-        py.detach(|| -> PyResult<(BranchOutput, Vec<BranchOutput>)> {
-            let full = run_full_branch(&lab_py, &snap)?;
-            let mut outs = Vec::with_capacity(norm_trunc.len());
-            for &t_star in &norm_trunc {
-                outs.push(run_one_trunc_branch(&snap, t_star)?);
-            }
-            Ok((full, outs))
-        })?
-    };
-
-    // Pure-Rust matrix & universe comparison across all truncation dates (GIL-free).
-    let orig_start_iso = orig_start.format("%Y-%m-%d").to_string();
-    let start_cmp_iso: Option<String> = norm_inf.map(|(s, _)| s.format("%Y-%m-%d").to_string());
-    let trunc_isos: Vec<String> = norm_trunc
-        .iter()
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .collect();
-
-    let mut per_date: Vec<TruncationAuditRow> = Vec::with_capacity(norm_trunc.len());
-    let mut per_key_max_diff: BTreeMap<String, f64> = BTreeMap::new();
-    let mut first_violation: Option<TruncationViolation> = None;
-
-    for (t_iso, trunc_out) in trunc_isos.iter().zip(trunc_outs.iter()) {
-        let mut univ_mismatches: usize = 0;
-        if let (Some(fu), Some(tu)) = (&full_out.univ_raw, &trunc_out.univ_raw) {
-            let u_key = match &audit_mask_name {
-                Some(nm) => format!("universe:{nm}"),
-                None => "universe".to_string(),
-            };
-            let u_cmp = compare_universe_matrices_detailed(fu, tu, &orig_start_iso, t_iso, &u_key);
-            univ_mismatches += u_cmp.mismatches;
-            update_per_key_max(&mut per_key_max_diff, &u_key, u_cmp.max_abs_diff);
-            if first_violation.is_none() {
-                first_violation = u_cmp.first_violation;
-            }
-        }
-        for u_name in &extra_universes {
-            if let (Some(fu), Some(tu)) = (
-                full_out.extra_univs.get(u_name),
-                trunc_out.extra_univs.get(u_name),
-            ) {
-                let u_key = format!("universe:{u_name}");
-                let u_cmp =
-                    compare_universe_matrices_detailed(fu, tu, &orig_start_iso, t_iso, &u_key);
-                univ_mismatches += u_cmp.mismatches;
-                update_per_key_max(&mut per_key_max_diff, &u_key, u_cmp.max_abs_diff);
-                if first_violation.is_none() {
-                    first_violation = u_cmp.first_violation;
-                }
-            }
-        }
-
-        let sig_cmp = compare_aligned_matrices_detailed(
-            &full_out.signal,
-            &trunc_out.signal,
-            start_cmp_iso.as_deref(),
-            t_iso,
-            false,
+    let spec_for_audit = pipe_clone.spec;
+    let outcome: TruncationAuditOutcome = py.detach(move || {
+        let mut guard = checked_lab(&inner_arc)?;
+        PipelineRunner::audit_truncation_for_lab(
+            &mut guard,
+            &spec_for_audit,
+            &norm_trunc,
             tol,
-            "signal",
-        );
-        update_per_key_max(&mut per_key_max_diff, "signal", sig_cmp.max_abs_diff);
-        if first_violation.is_none() {
-            first_violation = sig_cmp.first_violation;
-        }
-
-        let mut n_dates = sig_cmp.n_dates;
-        let mut n_symbols = sig_cmp.n_symbols;
-        let mut weight_diff: Option<f64> = None;
-        if let (Some(f_opt), Some(t_opt)) = (&full_out.opt, &trunc_out.opt) {
-            let w_cmp = compare_aligned_matrices_detailed(
-                f_opt,
-                t_opt,
-                start_cmp_iso.as_deref(),
-                t_iso,
-                true,
-                tol,
-                "weights",
-            );
-            update_per_key_max(&mut per_key_max_diff, "weights", w_cmp.max_abs_diff);
-            if first_violation.is_none() {
-                first_violation = w_cmp.first_violation;
-            }
-            weight_diff = Some(w_cmp.max_abs_diff);
-            n_dates = w_cmp.n_dates;
-            n_symbols = w_cmp.n_symbols;
-        }
-
-        let row_max = match weight_diff {
-            None => sig_cmp.max_abs_diff,
-            Some(wd) => {
-                if sig_cmp.max_abs_diff.is_nan() || wd.is_nan() {
-                    f64::NAN
-                } else {
-                    sig_cmp.max_abs_diff.max(wd)
-                }
-            }
-        };
-        let row_passed = row_max.is_finite() && row_max <= tol && univ_mismatches == 0;
-
-        per_date.push(TruncationAuditRow {
-            trunc_date: t_iso.clone(),
-            n_dates,
-            n_symbols,
-            universe_mismatch_cells: univ_mismatches,
-            signal_max_abs_diff: sig_cmp.max_abs_diff,
-            weight_max_abs_diff: weight_diff,
-            max_abs_diff: row_max,
-            passed: row_passed,
-            elapsed_ms: (trunc_out.elapsed_ms * 100.0).round() / 100.0,
-        });
-    }
-
-    let total_elapsed_ms = audit_t0.elapsed().as_secs_f64() * 1000.0;
-    let report =
-        TruncationAuditReport::from_rows(&pipe_fp, &trunc_isos, tol, per_date, total_elapsed_ms);
+            &audit_opts,
+        )
+        .map_err(pipeline_lab_err)
+    })?;
 
     Ok(PyTruncationAuditReport {
-        inner: report,
-        per_key_max_diff,
-        first_violation,
+        inner: outcome.report,
+        per_key_max_diff: outcome.per_key_max_diff,
+        first_violation: outcome.first_violation,
     })
 }
 
@@ -5483,33 +4751,7 @@ impl PyPseudoProdResult {
             )
             .map_err(lab_err)?;
 
-        let per_day = PyList::empty(py);
-        for row in &report.per_day {
-            let row_d = PyDict::new(py);
-            row_d.set_item("trade_date", row.trade_date.as_str())?;
-            row_d.set_item("signal_max_abs_diff", row.signal_max_abs_diff)?;
-            row_d.set_item("weight_max_abs_diff", row.weight_max_abs_diff)?;
-            row_d.set_item("pp_solver_status", row.pp_solver_status.as_str())?;
-            row_d.set_item("matrix_solver_status", row.matrix_solver_status.as_deref())?;
-            row_d.set_item("solver_status_match", row.solver_status_match)?;
-            row_d.set_item("pp_return", row.pp_return)?;
-            row_d.set_item("matrix_return", row.matrix_return)?;
-            row_d.set_item("return_diff", row.return_diff)?;
-            row_d.set_item("pp_nav_norm", row.pp_nav_norm)?;
-            row_d.set_item("matrix_nav_norm", row.matrix_nav_norm)?;
-            per_day.append(row_d)?;
-        }
-
-        let out = PyDict::new(py);
-        out.set_item("signal_max_abs_diff", report.signal_max_abs_diff)?;
-        out.set_item("weight_max_abs_diff", report.weight_max_abs_diff)?;
-        out.set_item("solver_status_match_rate", report.solver_status_match_rate)?;
-        out.set_item("nav_tracking_error", report.nav_tracking_error)?;
-        out.set_item("final_nav_diff", report.final_nav_diff)?;
-        out.set_item("n_days", report.n_days)?;
-        out.set_item("per_day", per_day)?;
-        out.set_item("passed", report.passed)?;
-        Ok(out.into_any().unbind())
+        parity_report_to_py_dict(py, &report)
     }
 
     fn __repr__(&self) -> String {
@@ -5842,11 +5084,43 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     Ok(PyPseudoProdResult { inner: outcome })
 }
 
-/// Matrix-vs-Pseudo-Prod parity auditor (`AF-102`).
+fn parity_report_to_py_dict(
+    py: Python<'_>,
+    report: &PseudoProdParityReport,
+) -> PyResult<Py<PyAny>> {
+    let per_day = PyList::empty(py);
+    for row in &report.per_day {
+        let row_d = PyDict::new(py);
+        row_d.set_item("trade_date", row.trade_date.as_str())?;
+        row_d.set_item("signal_max_abs_diff", row.signal_max_abs_diff)?;
+        row_d.set_item("weight_max_abs_diff", row.weight_max_abs_diff)?;
+        row_d.set_item("pp_solver_status", row.pp_solver_status.as_str())?;
+        row_d.set_item("matrix_solver_status", row.matrix_solver_status.as_deref())?;
+        row_d.set_item("solver_status_match", row.solver_status_match)?;
+        row_d.set_item("pp_return", row.pp_return)?;
+        row_d.set_item("matrix_return", row.matrix_return)?;
+        row_d.set_item("return_diff", row.return_diff)?;
+        row_d.set_item("pp_nav_norm", row.pp_nav_norm)?;
+        row_d.set_item("matrix_nav_norm", row.matrix_nav_norm)?;
+        per_day.append(row_d)?;
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("signal_max_abs_diff", report.signal_max_abs_diff)?;
+    out.set_item("weight_max_abs_diff", report.weight_max_abs_diff)?;
+    out.set_item("solver_status_match_rate", report.solver_status_match_rate)?;
+    out.set_item("nav_tracking_error", report.nav_tracking_error)?;
+    out.set_item("final_nav_diff", report.final_nav_diff)?;
+    out.set_item("n_days", report.n_days)?;
+    out.set_item("per_day", per_day)?;
+    out.set_item("passed", report.passed)?;
+    Ok(out.into_any().unbind())
+}
+
+/// Matrix-vs-Pseudo-Prod parity auditor (`AF-102`, `AF-152`).
 ///
-/// Runs `run_pipeline_for_lab` (Matrix) over `fit_window` + `window` and
-/// `run_pseudo_prod_for_lab` (`matching="bar"`) over the same windows, returning
-/// `pp.compare_matrix(matrix_run)`.
+/// Thin PyO3 bridge delegating Matrix + bar-mode Pseudo-Prod alignment and parity
+/// diagnostics to pure-Rust `PipelineRunner::audit_parity_for_lab`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn audit_parity_for_lab<'py>(
     py: Python<'py>,
@@ -5861,66 +5135,119 @@ pub(crate) fn audit_parity_for_lab<'py>(
     execution: Option<&Bound<'py, PyAny>>,
     max_threads: Option<usize>,
 ) -> PyResult<Py<PyAny>> {
-    // If an execution or lot_rounding override was supplied on a Pipeline, align Matrix run
-    // with the same ExecutionSpec / lot_rounding policy (`AF-152`).
-    if let Some(lr) = lot_rounding {
-        let _ = parse_lot_rounding(lr).map_err(lab_err)?;
-    }
-    let aligned_pipe_bound: Option<Bound<'py, PyPipeline>> = if let Ok(p_ref) =
-        pipeline.extract::<PyRef<'_, PyPipeline>>()
-        && (execution.is_some_and(|e| !e.is_none()) || lot_rounding.is_some())
+    let parsed_lot_rounding = lot_rounding
+        .map(|lr| parse_lot_rounding(lr).map_err(lab_err))
+        .transpose()?;
+    let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    let exec_override = if let Some(e_obj) = execution
+        && !e_obj.is_none()
     {
-        let mut p_clone = p_ref.clone();
-        if let Some(e_obj) = execution
-            && !e_obj.is_none()
-        {
-            let e_ref = e_obj.extract::<PyRef<'_, PyExecutionSpec>>().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "execution must be an ExecutionSpec or None (got {})",
-                    py_type_name(e_obj)
-                ))
-            })?;
-            p_clone.spec.execution = Some(e_ref.inner.clone());
-        }
-        if let Some(lr) = lot_rounding
-            && let Some(ref mut ex) = p_clone.spec.execution
-        {
-            ex.lot_rounding = lr.to_string();
-        }
-        Some(Bound::new(py, p_clone)?)
+        let e_ref = e_obj.extract::<PyRef<'_, PyExecutionSpec>>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "execution must be an ExecutionSpec or None (got {})",
+                py_type_name(e_obj)
+            ))
+        })?;
+        Some(e_ref.inner.clone())
     } else {
         None
     };
 
-    let matrix_pipe_obj: &Bound<'py, PyAny> = match &aligned_pipe_bound {
-        Some(b) => b.as_any(),
-        None => pipeline,
+    let pipe_ref = pipeline.extract::<PyRef<'_, PyPipeline>>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "pipeline must be a Pipeline (got {})",
+            py_type_name(pipeline)
+        ))
+    })?;
+    let pipe_clone = pipe_ref.clone();
+    drop(pipe_ref);
+
+    if !pipe_clone.spec.universes.is_empty() {
+        let mut univ_args = Vec::with_capacity(pipe_clone.spec.universes.len());
+        for dto in &pipe_clone.spec.universes {
+            univ_args.push(universe_dto_to_py(py, dto)?);
+        }
+        let args_tuple = PyTuple::new(py, univ_args)?;
+        lab.getattr("universe")?
+            .getattr("register")?
+            .call(args_tuple, None)?;
+    }
+
+    let fit_window_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
+    let window_nd = opt_window_to_naive_pair(window, "window")?;
+    let default_mask_py = lab.getattr("default_mask")?;
+    let opt_cfg = resolve_pipeline_book_config(py, &pipe_clone, &default_mask_py)?;
+    let ext_factors = external_factor_panels(&pipe_clone.external_factors);
+    let signal_opt_fp = pipe_clone.signal_opt_fingerprint(py).ok();
+
+    let py_lab = lab.extract::<PyRef<'_, PyLab>>()?;
+    let lab_instance_id = py_lab.instance_id;
+    let inner_arc = Arc::clone(&py_lab.inner);
+    let (record_ledger_active, mem_table_gen) = {
+        let g = checked_lab(&inner_arc)?;
+        (
+            g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record,
+            g.in_memory_state().map_or(0, |s| s.table_generation),
+        )
+    };
+    let (sess_data_range, sess_default_mask, univ_digest) = {
+        let sess = py_lab
+            .session
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("session lock poisoned"))?;
+        let dm = sess
+            .default_mask
+            .as_ref()
+            .and_then(|m| m.bind(py).extract::<String>().ok())
+            .filter(|s| !s.is_empty());
+        let mut u_parts: Vec<Value> = Vec::new();
+        for (k, u) in &sess.universe_specs {
+            u_parts.push(serde_json::json!([k, u.expr, u.parent]));
+        }
+        for (k, f) in &sess.field_universes {
+            u_parts.push(serde_json::json!(["field", k, f]));
+        }
+        let digest = canonical_sha256_prefix16(&Value::Array(u_parts));
+        (sess.data_range, dm, digest)
+    };
+    drop(py_lab);
+
+    let fingerprint_override = if record_ledger_active {
+        Some(pipe_clone.fingerprint(py)?)
+    } else {
+        pipe_clone.fingerprint(py).ok()
     };
 
-    let matrix_run = run_pipeline_for_lab(
-        py,
-        lab,
-        matrix_pipe_obj,
-        fit_window,
-        window,
-        max_threads,
-        true,
-    )?;
-    let pp = run_pseudo_prod_for_lab(
-        py,
-        lab,
-        pipeline,
-        fit_window,
-        window,
+    let parity_opts = ParityAuditOptions {
+        fit_window: fit_window_nd,
+        window: window_nd,
         initial_cash,
-        "bar",
-        None,
-        lot_rounding,
+        lot_rounding: parsed_lot_rounding,
         sell_before_buy,
-        refit_mode,
-        execution,
-        None,
-    )?;
-    let matrix_run_py = Bound::new(py, matrix_run)?;
-    pp.compare_matrix(py, matrix_run_py.as_any(), 1e-6, 1e-3, 0.05)
+        refit_mode: parsed_refit_mode,
+        execution_override: exec_override,
+        max_threads,
+        default_mask: sess_default_mask.clone(),
+        optimizer: opt_cfg,
+        external_factors: ext_factors,
+        cache_context: Some(PseudoProdCacheContext {
+            lab_instance_id,
+            mem_table_gen,
+            data_range: sess_data_range,
+            default_mask: sess_default_mask,
+            univ_digest,
+            signal_opt_fp,
+        }),
+        fingerprint_override,
+    };
+
+    let spec = pipe_clone.spec;
+    let ParityAuditOutcome { parity, .. } = py.detach(move || {
+        let mut guard = checked_lab(&inner_arc)?;
+        PipelineRunner::audit_parity_for_lab(&mut guard, &spec, &parity_opts)
+            .map_err(pipeline_lab_err)
+    })?;
+    parity_report_to_py_dict(py, &parity)
 }

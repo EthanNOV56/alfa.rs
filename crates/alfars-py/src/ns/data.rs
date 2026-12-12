@@ -234,7 +234,6 @@ impl PyDataNS {
         crate::lab_direct::attach_sidecar_direct_impl(
             py,
             &lab_ref.inner,
-            &lab_ref.in_memory_state,
             source,
             on,
             fields,
@@ -245,8 +244,11 @@ impl PyDataNS {
     /// Return the sorted list of exact string columns retained by the Lab's data environment (`AF-130`).
     fn string_columns(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let lab_ref = self.lab.borrow(py);
-        let _lab = checked_lab(&lab_ref.inner)?;
-        let Some(st) = lab_ref.clone_in_memory_state() else {
+        let st = {
+            let lab = checked_lab(&lab_ref.inner)?;
+            lab.in_memory_state().cloned()
+        };
+        let Some(st) = st else {
             return Ok(Vec::new());
         };
         let (env, _) = alfars_data::panel::dataspec::assemble_in_memory_env(
@@ -284,9 +286,10 @@ impl PyDataNS {
         }
 
         let lab_ref = self.lab.borrow(py);
-        let cutoff_date = {
+        let (cutoff_date, in_memory_state) = {
             let lab = checked_lab(&lab_ref.inner)?;
-            lab.research_as_of()
+            let cut = lab
+                .research_as_of()
                 .map_err(lab_err)?
                 .map(|as_of| {
                     as_of
@@ -296,7 +299,8 @@ impl PyDataNS {
                             PyValueError::new_err(format!("research cutoff out of range: {e}"))
                         })
                 })
-                .transpose()?
+                .transpose()?;
+            (cut, lab.in_memory_state().cloned())
         };
         let session_range = lab_ref
             .session
@@ -329,7 +333,7 @@ impl PyDataNS {
             return Err(PyValueError::new_err("start must be <= end"));
         }
 
-        let Some(st) = lab_ref.clone_in_memory_state() else {
+        let Some(st) = in_memory_state else {
             return Err(PyValueError::new_err(
                 "string_panel requires a Lab constructed via AlfarsLab.from_dataframe, from_parquet, or from_data_spec",
             ));

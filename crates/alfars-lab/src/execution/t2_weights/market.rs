@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use alfars_core::time::{Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, TradingDate};
+use alfars_core::time::{
+    Date, DateRange, Frequency, ResearchCtx, ResearchCutoff, Timestamp, TradingDate,
+};
 use alfars_data::PanelPriceBasis;
 use alfars_data::storage::sources::tushare::source::TushareProduct;
 use alfars_executor::{
@@ -13,6 +15,7 @@ use alfars_executor::{
     bar_availability_states, decode_tradable_state_u8, evaluate_panel_tradability,
     resolve_limit_rule_for_schedule,
 };
+use alfars_strat::StratError;
 
 use super::types::{
     ExplicitExecution, ExplicitWeightsRequest, MARKET_SCHEMA, MarketPanelRequest,
@@ -22,6 +25,7 @@ use crate::Sha256Hasher as Sha256;
 use crate::data::data_env::{LabDataEnv, date_to_ymd_i64, materialize_dataset_columns_on_demand};
 use crate::data::panel_lineage::factor_market_role;
 use crate::error::LabError;
+use crate::execution::reports::{ContractMultiplierSpec, resolve_contract_multipliers};
 use crate::factors::matrix::eval_lagged_expr_aligned;
 use crate::session::{AlfarsLab, CachedMarket, SessionCachedMarket};
 
@@ -1217,4 +1221,66 @@ pub fn load_market_panel(
         codes: caller_codes,
         fields: out_fields,
     })
+}
+
+impl AlfarsLab {
+    /// Resolve per-asset contract multipliers for a backtest request (`AF-119`).
+    /// For [`ContractMultiplierSpec::Field`], loads the unadjusted panel field over
+    /// `[dates.first(), dates.last()]` bounded by `research_cutoff` and delegates validation
+    /// to [`resolve_contract_multipliers`].
+    pub fn resolve_contract_multipliers_for_request(
+        &mut self,
+        spec: &Option<ContractMultiplierSpec>,
+        dates: &[TradingDate],
+        symbols: &[String],
+        research_cutoff: Timestamp,
+        max_bytes: u64,
+        max_threads: Option<usize>,
+    ) -> Result<Option<Vec<f64>>, LabError> {
+        let Some(spec_ref) = spec.as_ref() else {
+            return Ok(None);
+        };
+        let invalid = |detail: String| LabError::Strat(StratError::InvalidRequest { detail });
+        let field_values: Option<Vec<f64>> = match spec_ref {
+            ContractMultiplierSpec::Field(field_name) => {
+                let (Some(first_d), Some(last_d)) = (dates.first(), dates.last()) else {
+                    return Ok(Some(Vec::new()));
+                };
+                if symbols.is_empty() {
+                    return Ok(Some(Vec::new()));
+                }
+                let first_civil = Date::try_from(*first_d)
+                    .map_err(|e| invalid(format!("contract_multiplier start date invalid: {e}")))?;
+                let last_civil = Date::try_from(*last_d)
+                    .map_err(|e| invalid(format!("contract_multiplier end date invalid: {e}")))?;
+                let window = DateRange::new(first_civil, last_civil)
+                    .ok_or_else(|| invalid("contract_multiplier window invalid".into()))?;
+                let panel = load_market_panel(
+                    self,
+                    &MarketPanelRequest {
+                        symbols: Some(symbols.to_vec()),
+                        fields: vec![field_name.clone()],
+                        window: Some(window),
+                        research_cutoff: Some(research_cutoff),
+                        adjusted: false,
+                        max_task_allocation_bytes: max_bytes,
+                        max_threads,
+                    },
+                )?;
+                let vals = panel
+                    .fields
+                    .into_iter()
+                    .next()
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "contract_multiplier field {field_name:?} not found in panel"
+                        ))
+                    })?;
+                Some(vals)
+            }
+            _ => None,
+        };
+        resolve_contract_multipliers(spec, symbols, field_values.as_deref()).map_err(invalid)
+    }
 }

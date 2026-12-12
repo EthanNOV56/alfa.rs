@@ -11,13 +11,11 @@ use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyModule, PyString};
 
-use alfars_contracts::market::missing::MissingReason;
-use alfars_core::time::{MarketTz, TradingDate};
 use alfars_data::panel::dataspec::redact_sensitive;
 use alfars_lab::{
-    BundleTransform, DesensitizedExportRequest, LabError, export_desensitized_bundle,
-    import_desensitized_predictions, import_desensitized_predictions_npy,
-    import_desensitized_predictions_npy_bytes, verify_desensitized_bundle_dir,
+    BundleTransform, LabDesensitizedBundleRequest, LabError, import_desensitized_predictions,
+    import_desensitized_predictions_npy, import_desensitized_predictions_npy_bytes,
+    verify_desensitized_bundle_dir,
 };
 
 use crate::conversions::{
@@ -506,226 +504,23 @@ impl PyMlNS {
         let factor_refs: Vec<&alfars_lab::FactorValueRecord> = owned_records.iter().collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
 
-        let first = factor_refs.first().ok_or_else(|| {
-            PyValueError::new_err("ml.export_bundle requires at least one factor")
-        })?;
-        let dates = first.dates();
-        let instruments = first.instruments();
-        let n_dates = dates.len();
-        let n_assets = instruments.len();
-        let n_features = factor_refs.len();
-        if n_dates == 0 || n_assets == 0 {
-            return Err(PyValueError::new_err(
-                "ml.export_bundle requires non-empty factor axes",
-            ));
-        }
-        for (idx, rec) in factor_refs.iter().enumerate().skip(1) {
-            if rec.dates() != dates || rec.instruments() != instruments {
-                let fname = feature_names.get(idx).map(String::as_str).unwrap_or("");
-                return Err(PyValueError::new_err(format!(
-                    "ml.export_bundle: factor[{idx}] ({fname:?}) dates/instruments axis does not match factor[0]"
-                )));
-            }
-        }
-
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
-        let cutoff_as_of = lab.research_as_of().map_err(lab_err)?.ok_or_else(|| {
-            PyValueError::new_err(
-                "ml.export_bundle requires a research cutoff (call lab.set_cutoff(...) first)",
-            )
-        })?;
-        let cutoff_date = cutoff_as_of
-            .date_in(MarketTz::Utc)
-            .map_err(|e| PyValueError::new_err(format!("research cutoff out of range: {e}")))?;
-        let cutoff_td = TradingDate::from(cutoff_date);
-        if let Some(last_date) = dates.last()
-            && *last_date > cutoff_td
-        {
-            return Err(lab_err(LabError::Lookahead {
-                detail: format!(
-                    "ml.export_bundle: factor max date {} exceeds Lab research cutoff {}",
-                    crate::conversions::fmt_trading_day(last_date),
-                    alfars_lab::execution::t2_weights::format_ymd(cutoff_date),
-                ),
-            }));
-        }
-        let cutoff_str = alfars_lab::execution::t2_weights::format_ymd(cutoff_date);
-
-        let cap = lab.budget_max_bytes().unwrap_or(4 << 30);
-        let eff_threads = lab.budget_max_threads();
-        let resolved_mask = if mask_expr.is_some() || mask_factor.is_some() {
-            alfars_lab::factors::postprocess::resolve_strat_mask(
-                &mut lab,
-                first,
-                mask_expr.as_deref(),
-                mask_factor.as_ref(),
-                cap,
-                eff_threads,
-            )
-            .map_err(lab_err)?
-        } else {
-            None
-        };
-
-        let tn = n_dates
-            .checked_mul(n_assets)
-            .ok_or_else(|| PyMemoryError::new_err("ml.export_bundle: shape overflow"))?;
-        let mut active_raw = vec![true; tn];
-        for (cell, active_slot) in active_raw.iter_mut().enumerate() {
-            if let Some(ref m) = resolved_mask
-                && !m.get(cell).copied().unwrap_or(false)
-            {
-                *active_slot = false;
-                continue;
-            }
-            if factor_refs.iter().any(|f| {
-                matches!(
-                    f.panel().missing.get(cell).and_then(Option::as_ref),
-                    Some(MissingReason::NotInUniverse | MissingReason::NotTradable)
-                )
-            }) {
-                *active_slot = false;
-            }
-        }
-
-        let (labels_raw, effective_purge_gap): (Option<Vec<f64>>, usize) = match label {
-            Some(ref label_expr) => {
-                let evaluated: alfars_lab::modeling::label::EvaluatedResearchLabel =
-                    alfars_lab::modeling::label::evaluate_research_label(
-                        &mut lab,
-                        &factor_refs,
-                        Some(label_expr.as_str()),
-                        Some(&active_raw),
-                        None,
-                        cap,
-                    )
-                    .map_err(lab_err)?;
-                let min_purge = evaluated.required_purge_sessions.saturating_add(1).max(1);
-                let eff_purge = match purge_gap {
-                    Some(0) => {
-                        return Err(PyValueError::new_err(
-                            "ml.export_bundle: purge_gap must be >= 1",
-                        ));
-                    }
-                    Some(user_p) if user_p < min_purge => {
-                        return Err(lab_err(LabError::Lookahead {
-                            detail: format!(
-                                "ml.export_bundle: explicit purge_gap={user_p} is smaller than required purge_gap={min_purge} (label_horizon={} + 1) for label {:?}",
-                                evaluated.required_purge_sessions, evaluated.label_expr
-                            ),
-                        }));
-                    }
-                    Some(user_p) => user_p,
-                    None => min_purge,
-                };
-                let plane: Vec<f64> = evaluated
-                    .evidence
-                    .panel
-                    .values
-                    .iter()
-                    .map(|v| v.filter(|x| x.is_finite()).unwrap_or(f64::NAN))
-                    .collect();
-                (Some(plane), eff_purge)
-            }
-            None => {
-                let eff_purge = match purge_gap {
-                    Some(0) => {
-                        return Err(PyValueError::new_err(
-                            "ml.export_bundle: purge_gap must be >= 1",
-                        ));
-                    }
-                    Some(user_p) => user_p,
-                    None => 1,
-                };
-                (None, eff_purge)
-            }
-        };
-
-        let raw_codes = alfars_lab::execution::t2_weights::resolve_symbols(&lab, instruments)
-            .unwrap_or_else(|_| {
-                instruments
-                    .iter()
-                    .map(|id| id.as_u64().to_string())
-                    .collect()
-            });
-        let mut col_order: Vec<usize> = (0..n_assets).collect();
-        col_order.sort_by(|&a, &b| raw_codes.get(a).cmp(&raw_codes.get(b)));
-        let sorted_codes: Vec<String> = col_order
-            .iter()
-            .filter_map(|&c| raw_codes.get(c).cloned())
-            .collect();
-        let date_strs: Vec<String> = dates
-            .iter()
-            .map(crate::conversions::fmt_trading_day)
-            .collect();
-
-        let tnf = tn
-            .checked_mul(n_features)
-            .ok_or_else(|| PyMemoryError::new_err("ml.export_bundle: tensor shape overflow"))?;
-        let mut features_tensor = vec![f64::NAN; tnf];
-        let mut mask_sorted = vec![false; tn];
-        let mut labels_sorted = labels_raw.as_ref().map(|_| vec![f64::NAN; tn]);
-
-        for t in 0..n_dates {
-            let row_off = t * n_assets;
-            for (new_a, &orig_a) in col_order.iter().enumerate() {
-                let src_cell = row_off + orig_a;
-                let dst_cell = row_off + new_a;
-                let active = active_raw.get(src_cell).copied().unwrap_or(false);
-                if let Some(m_slot) = mask_sorted.get_mut(dst_cell) {
-                    *m_slot = active;
-                }
-                if let (Some(src_l), Some(dst_l)) = (&labels_raw, &mut labels_sorted)
-                    && let Some(l_slot) = dst_l.get_mut(dst_cell)
-                {
-                    *l_slot = if active {
-                        src_l.get(src_cell).copied().unwrap_or(f64::NAN)
-                    } else {
-                        f64::NAN
-                    };
-                }
-                let feat_dst = dst_cell * n_features;
-                for (f_idx, rec) in factor_refs.iter().enumerate() {
-                    let v = if active
-                        && rec
-                            .panel()
-                            .missing
-                            .get(src_cell)
-                            .and_then(Option::as_ref)
-                            .is_none()
-                    {
-                        rec.values()
-                            .get(src_cell)
-                            .copied()
-                            .flatten()
-                            .filter(|x| x.is_finite())
-                            .unwrap_or(f64::NAN)
-                    } else {
-                        f64::NAN
-                    };
-                    if let Some(f_slot) = features_tensor.get_mut(feat_dst + f_idx) {
-                        *f_slot = v;
-                    }
-                }
-            }
-        }
-
-        let req = DesensitizedExportRequest {
-            features: &features_tensor,
-            labels: labels_sorted.as_deref(),
-            mask: Some(&mask_sorted),
-            dates: &date_strs,
-            codes: &sorted_codes,
+        let req = LabDesensitizedBundleRequest {
+            factors: &factor_refs,
             feature_names: &feature_names,
-            cutoff: &cutoff_str,
-            purge_gap: effective_purge_gap,
+            mask_expr: mask_expr.as_deref(),
+            mask_factor: mask_factor.as_ref(),
+            label_expr: label.as_deref(),
+            purge_gap,
             transform: parsed_transform,
             seed,
             bundle_dir: &bundle_dir,
             key_path: &key_path,
         };
-        let res = export_desensitized_bundle(&req).map_err(map_ml_bundle_err)?;
+        let res = lab
+            .export_desensitized_bundle(&req)
+            .map_err(map_ml_bundle_err)?;
 
         let out = PyDict::new(py);
         out.set_item("bundle_id", res.bundle_id)?;

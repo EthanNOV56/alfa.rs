@@ -60,24 +60,8 @@ use super::trial_ledger::{
 };
 
 // ---------------------------------------------------------------------------
-// Session & Source Lineage State (previously held on Python `Lab`)
+// Session State (Python-side defaults & universe mirrors)
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Default)]
-pub(crate) struct LabSourceMeta {
-    pub(crate) path: Option<String>,
-    pub(crate) date_col: String,
-    pub(crate) fields: Option<Vec<String>>,
-    pub(crate) rename: Option<BTreeMap<String, String>>,
-    pub(crate) aliases: Option<BTreeMap<String, String>>,
-    pub(crate) calendar_source: Option<String>,
-    pub(crate) partition_keys: Vec<String>,
-    pub(crate) custom_fields: Option<Vec<String>>,
-    pub(crate) allow_custom_fields: bool,
-    pub(crate) market: String,
-    pub(crate) scope: String,
-    pub(crate) warmup_start: Option<NaiveDate>,
-}
 
 #[derive(Default)]
 pub(crate) struct LabSessionState {
@@ -86,8 +70,6 @@ pub(crate) struct LabSessionState {
     pub(crate) data_range: Option<(NaiveDate, NaiveDate)>,
     pub(crate) field_universes: BTreeMap<String, String>,
     pub(crate) universe_specs: BTreeMap<String, UniverseSpec>,
-    pub(crate) source_meta: Option<LabSourceMeta>,
-    pub(crate) data_spec_py: Option<Py<PyAny>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -106,7 +88,6 @@ pub struct PyLab {
     pub(crate) inner: Arc<Mutex<AlfarsLab>>,
     pub(crate) distributed: Arc<Mutex<Option<alfars_distributed::DistributedResearchCoordinator>>>,
     pub(crate) research_server: Arc<Mutex<Option<ResearchServer>>>,
-    pub(crate) in_memory_state: Arc<Mutex<Option<super::lab_direct::InMemoryLabState>>>,
     pub(crate) session: Arc<Mutex<LabSessionState>>,
 }
 
@@ -144,7 +125,6 @@ impl PyLab {
             inner: Arc::new(Mutex::new(inner)),
             distributed: Arc::new(Mutex::new(None)),
             research_server: Arc::new(Mutex::new(None)),
-            in_memory_state: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new(LabSessionState::default())),
         }
     }
@@ -158,28 +138,25 @@ impl PyLab {
             inner: Arc::new(Mutex::new(inner)),
             distributed: Arc::new(Mutex::new(Some(coordinator))),
             research_server: Arc::new(Mutex::new(None)),
-            in_memory_state: Arc::new(Mutex::new(None)),
             session: Arc::new(Mutex::new(LabSessionState::default())),
         }
     }
 
-    pub(crate) fn from_inner_with_mem_and_session(
-        inner: AlfarsLab,
-        state: super::lab_direct::InMemoryLabState,
-        session: LabSessionState,
-    ) -> Self {
+    pub(crate) fn from_inner_with_session(inner: AlfarsLab, session: LabSessionState) -> Self {
         Self {
             instance_id: Self::next_instance_id(),
             inner: Arc::new(Mutex::new(inner)),
             distributed: Arc::new(Mutex::new(None)),
             research_server: Arc::new(Mutex::new(None)),
-            in_memory_state: Arc::new(Mutex::new(Some(state))),
             session: Arc::new(Mutex::new(session)),
         }
     }
 
-    pub(crate) fn clone_in_memory_state(&self) -> Option<super::lab_direct::InMemoryLabState> {
-        self.in_memory_state.lock().ok().and_then(|g| g.clone())
+    pub(crate) fn clone_in_memory_state(&self) -> Option<alfars_lab::InMemoryLabState> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.in_memory_state().cloned())
     }
 
     pub(crate) fn clone_default_mask(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
@@ -367,12 +344,8 @@ impl PyLab {
             ));
         }
         *distributed = None;
-        if let Ok(mut st) = self.in_memory_state.try_lock() {
-            *st = None;
-        }
         if let Ok(mut sess) = self.session.try_lock() {
             sess.default_mask = None;
-            sess.data_spec_py = None;
         }
         lab.close().map_err(lab_err)
     }

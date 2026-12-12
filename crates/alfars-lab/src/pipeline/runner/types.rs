@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::NaiveDate;
 
 use alfars_contracts::market::missing::MissingReason;
-use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
-use alfars_data::panel::dataspec::{DataTable, naive_date_to_epoch_days};
+use alfars_core::time::{Timestamp, TradingDate};
 use alfars_strat::LiveRefitMode;
 
 use super::helpers::{
@@ -16,10 +15,7 @@ use super::helpers::{
 };
 use crate::data::factor_record::FactorValueRecord;
 use crate::error::LabError;
-use crate::execution::reports::{ContractMultiplierSpec, resolve_contract_multipliers};
-use crate::execution::t2_weights::{
-    ExplicitWeightsReport, MarketPanelRequest, load_market_panel, resolve_symbols,
-};
+use crate::execution::t2_weights::{ExplicitWeightsReport, resolve_symbols};
 use crate::modeling::research_opt::{ResearchOptResult, ResearchSignalInput};
 use crate::modeling::{
     OnlineExpertResearchResult, StratLgbmResearch, StratLinearResearch, StratPreview,
@@ -336,37 +332,7 @@ pub struct TruncationAuditOutcome {
     pub first_violation: Option<TruncationViolation>,
 }
 
-/// Physically filter an in-memory `DataTable` to rows with `warmup_start <= date <= cutoff`.
-pub fn filter_table_by_date_bounds(
-    table: DataTable,
-    date_col: &str,
-    warmup_start: Option<NaiveDate>,
-    cutoff: Option<NaiveDate>,
-) -> DataTable {
-    if table.is_empty() || (warmup_start.is_none() && cutoff.is_none()) {
-        return table;
-    }
-    let Some(col) = table.column(date_col) else {
-        return table;
-    };
-    let (days, valid) = col.to_date32();
-    let lo = warmup_start.map(naive_date_to_epoch_days);
-    let hi = cutoff.map(naive_date_to_epoch_days);
-    let mut all_keep = true;
-    let mut keep = Vec::with_capacity(days.len());
-    for (&day, &is_valid) in days.iter().zip(valid.iter()) {
-        let ok = is_valid != 0 && lo.is_none_or(|m| day >= m) && hi.is_none_or(|c| day <= c);
-        if !ok {
-            all_keep = false;
-        }
-        keep.push(ok);
-    }
-    if all_keep {
-        table
-    } else {
-        table.filter_mask(&keep)
-    }
-}
+pub use crate::session::state::filter_table_by_date_bounds;
 
 pub(super) fn resolve_backtest_window_pure(
     dates: &[TradingDate],
@@ -406,61 +372,6 @@ pub(super) fn resolve_backtest_window_pure(
             end_nd.format("%Y-%m-%d")
         ))),
     }
-}
-
-pub(super) fn resolve_req_contract_multipliers_pure(
-    lab: &mut AlfarsLab,
-    spec: &Option<ContractMultiplierSpec>,
-    dates: &[TradingDate],
-    symbols: &[String],
-    research_cutoff: Timestamp,
-    max_bytes: u64,
-    max_threads: Option<usize>,
-) -> Result<Option<Vec<f64>>, LabError> {
-    let Some(spec_ref) = spec.as_ref() else {
-        return Ok(None);
-    };
-    let field_values: Option<Vec<f64>> = match spec_ref {
-        ContractMultiplierSpec::Field(field_name) => {
-            let (Some(first_d), Some(last_d)) = (dates.first(), dates.last()) else {
-                return Ok(Some(Vec::new()));
-            };
-            if symbols.is_empty() {
-                return Ok(Some(Vec::new()));
-            }
-            let first_civil = Date::try_from(*first_d)
-                .map_err(|_| invalid_arg("contract_multiplier window start invalid"))?;
-            let last_civil = Date::try_from(*last_d)
-                .map_err(|_| invalid_arg("contract_multiplier window end invalid"))?;
-            let window = DateRange::new(first_civil, last_civil)
-                .ok_or_else(|| invalid_arg("contract_multiplier window invalid"))?;
-            let panel = load_market_panel(
-                lab,
-                &MarketPanelRequest {
-                    symbols: Some(symbols.to_vec()),
-                    fields: vec![field_name.clone()],
-                    window: Some(window),
-                    research_cutoff: Some(research_cutoff),
-                    adjusted: false,
-                    max_task_allocation_bytes: max_bytes,
-                    max_threads,
-                },
-            )?;
-            let vals = panel
-                .fields
-                .into_iter()
-                .next()
-                .map(|(_, v)| v)
-                .ok_or_else(|| {
-                    invalid_arg(format!(
-                        "contract_multiplier field {field_name:?} not found in panel"
-                    ))
-                })?;
-            Some(vals)
-        }
-        _ => None,
-    };
-    resolve_contract_multipliers(spec, symbols, field_values.as_deref()).map_err(invalid_arg)
 }
 
 pub(super) fn resolve_blend_weights_vec(

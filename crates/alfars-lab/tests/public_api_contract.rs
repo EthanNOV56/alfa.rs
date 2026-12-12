@@ -30,24 +30,28 @@ use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use alfars_audit::{AuditEngine, SignerHandle};
 use alfars_book::PortfolioMode;
 use alfars_core::ids::StorageHandle;
-use alfars_core::time::{Clock, Date, DateRange, FrozenClock, Timestamp};
+use alfars_core::time::{Clock, Date, DateRange, Frequency, FrozenClock, Timestamp, TradingDate};
 use alfars_data::panel::dataspec::{ColumnData, DataTable, InMemoryEnvOptions};
 use alfars_lab::data::{DirectLabOptions, cutoff_date_to_timestamp};
 use alfars_lab::execution::reports::ExecutionSpec;
 use alfars_lab::factors::library::DefinitionReadiness;
+use alfars_lab::factors::matrix::FactorMatrixCandidate;
 use alfars_lab::modeling::research_opt::{ResearchCovModel, ResearchOptSolver, ResearchOptSpec};
 use alfars_lab::pipeline::runner::{
-    PipelineBookConfig, PipelineRunOptions, PipelineRunner, naive_window_to_date_range,
+    ParityAuditOptions, PipelineBatchEntry, PipelineBatchOptions, PipelineBookConfig,
+    PipelineRunOptions, PipelineRunner, TruncationTableAuditOptions, naive_window_to_date_range,
 };
 use alfars_lab::pipeline::{LinearSpec, ModelSpec, PipelineSpec, UniverseSpecDto};
 use alfars_lab::{
-    AlfarsLab, BundleTransform, DeclarativeCandidateInput, DeclarativeFactorWarehouse,
-    DeclarativeWarehouseConfig, DesensitizedExportRequest, FactorBoardConfig, FactorBoardServer,
-    FactorTrialRecord, LabError, StrategyTrialRecord, TestUnsealRecord, TrialLedger,
+    AlfarsLab, BundleTransform, ChunkedFactorEvalOptions, ContractMultiplierSpec,
+    DeclarativeCandidateInput, DeclarativeFactorWarehouse, DeclarativeWarehouseConfig,
+    DesensitizedExportRequest, FactorBoardConfig, FactorBoardServer, FactorTrialRecord,
+    LabDesensitizedBundleRequest, LabError, StrategyTrialRecord, TestUnsealRecord, TrialLedger,
     TrialLedgerConfig, TrialLedgerMode, TrialScopeKey, TrialSplitRole, export_desensitized_bundle,
     import_desensitized_predictions_npy_bytes, verify_desensitized_bundle_dir,
 };
 use alfars_persistence::PersistenceStore;
+use alfars_portfolio::LotRoundingPolicy;
 
 fn synthetic_business_dates(start: NaiveDate, count: usize) -> Vec<NaiveDate> {
     let mut out = Vec::with_capacity(count);
@@ -680,4 +684,702 @@ fn pipeline_spec_fingerprint_and_runner_contract() {
     assert_eq!(outcome.signal_record.lag_sessions(), 1);
     let bt = outcome.backtest.as_ref().expect("backtest report");
     assert!(bt.summary.total_return.is_finite());
+}
+
+#[test]
+fn in_memory_sidecar_attach_and_zero_disk_truncation_clone_contract() {
+    let dates = synthetic_business_dates(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), 15);
+    let (mut table, mut env_opts) = synthetic_ohlcv_table(&dates, 4);
+    env_opts.cutoff = Some(*dates.last().unwrap());
+
+    // Add a late-IPO symbol appearing strictly after t_star = dates[9] to verify zero future-symbol leakage.
+    let t_star = dates[9];
+    let late_dates: Vec<String> = dates[11..]
+        .iter()
+        .map(|d| d.format("%Y%m%d").to_string())
+        .collect();
+    let late_rows = late_dates.len();
+    let late_tbl = DataTable::try_new(vec![
+        (
+            "trade_date".into(),
+            ColumnData::Str(StringArray::from(
+                late_dates.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+        ),
+        (
+            "ts_code".into(),
+            ColumnData::Str(StringArray::from(vec!["LATE99.SZ"; late_rows])),
+        ),
+        (
+            "open".into(),
+            ColumnData::f64_non_null(vec![20.0; late_rows]),
+        ),
+        (
+            "high".into(),
+            ColumnData::f64_non_null(vec![20.5; late_rows]),
+        ),
+        (
+            "low".into(),
+            ColumnData::f64_non_null(vec![19.5; late_rows]),
+        ),
+        (
+            "close".into(),
+            ColumnData::f64_non_null(vec![20.2; late_rows]),
+        ),
+        (
+            "vwap".into(),
+            ColumnData::f64_non_null(vec![20.1; late_rows]),
+        ),
+        (
+            "volume".into(),
+            ColumnData::f64_non_null(vec![50_000.0; late_rows]),
+        ),
+        (
+            "amount".into(),
+            ColumnData::f64_non_null(vec![1_005_000.0; late_rows]),
+        ),
+    ])
+    .expect("late IPO DataTable");
+    table = DataTable::concat_tables(vec![table, late_tbl]).expect("concat base + late IPO");
+
+    let mut built = AlfarsLab::from_data_table(
+        table,
+        DirectLabOptions {
+            env_opts,
+            data_range: None,
+        },
+    )
+    .expect("from_data_table");
+    assert!(built.lab.in_memory_state().is_some());
+    assert_eq!(built.lab.in_memory_state().unwrap().table_generation, 0);
+
+    // Attach a sidecar column in-memory and confirm table_generation increments and field is evaluable.
+    let n_side = dates.len() * 4;
+    let mut s_dates = Vec::with_capacity(n_side);
+    let mut s_syms = Vec::with_capacity(n_side);
+    let mut s_sig = Vec::with_capacity(n_side);
+    for si in 0..4usize {
+        let sym = format!("SYN{si:04}.SZ");
+        for (di, d) in dates.iter().enumerate() {
+            s_dates.push(d.format("%Y%m%d").to_string());
+            s_syms.push(sym.clone());
+            s_sig.push((si + 1) as f64 * 10.0 + (di as f64));
+        }
+    }
+    let side_table = DataTable::try_new(vec![
+        (
+            "trade_date".into(),
+            ColumnData::Str(StringArray::from(
+                s_dates.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+        ),
+        (
+            "ts_code".into(),
+            ColumnData::Str(StringArray::from(
+                s_syms.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+        ),
+        ("raw_alpha".into(), ColumnData::f64_non_null(s_sig)),
+    ])
+    .expect("sidecar DataTable");
+    let aliases = BTreeMap::from([("raw_alpha".to_string(), "attached_alpha".to_string())]);
+    let attached = built
+        .lab
+        .attach_sidecar_table(
+            &side_table,
+            &["ts_code".to_string(), "trade_date".to_string()],
+            Some(&["raw_alpha".to_string()]),
+            Some(&aliases),
+        )
+        .expect("attach_sidecar_table succeeds");
+    assert_eq!(attached, vec!["attached_alpha".to_string()]);
+    assert_eq!(built.lab.in_memory_state().unwrap().table_generation, 1);
+
+    // Evaluate an expression referencing the newly attached sidecar column.
+    let cand = FactorMatrixCandidate {
+        key: "side".into(),
+        aliases: Vec::new(),
+        name: "side".into(),
+        expression: "cs_rank(attached_alpha)".into(),
+        direction: "long".into(),
+        class: None,
+        factor_id: None,
+    };
+    let opts = ChunkedFactorEvalOptions {
+        universe: None,
+        mask: None,
+        market: "CN",
+        frequency: Frequency::D1,
+        max_bytes: 256 << 20,
+        max_threads: Some(2),
+        cache_dir: None,
+        batch_size: Some(4),
+        strict: true,
+    };
+    let mut side_records = Vec::new();
+    let eval_out = built
+        .lab
+        .eval_factors_chunked(&[cand], &opts, &mut |k, rec, syms| {
+            let b = rec.estimated_heap_bytes();
+            side_records.push((k, rec, syms));
+            Ok(b)
+        })
+        .expect("attached sidecar column evaluates cleanly");
+    assert_eq!(eval_out.succeeded, 1);
+    assert!(
+        side_records[0]
+            .2
+            .as_ref()
+            .unwrap()
+            .contains(&"LATE99.SZ".to_string())
+    );
+
+    // Physically clone truncated at t_star in-memory: LATE99.SZ must vanish and full_calendar_days preserved.
+    let full_cal_len = built
+        .lab
+        .full_trading_calendar_days()
+        .expect("full cal")
+        .len();
+    let (trunc_lab, eff_range) = built
+        .lab
+        .clone_truncated_in_memory(t_star)
+        .expect("clone_truncated_in_memory succeeds");
+    assert_eq!(eff_range, Some((dates[0], t_star)));
+    let trunc_syms = trunc_lab
+        .data_env()
+        .expect("trunc data_env")
+        .env
+        .symbols_ordered();
+    assert!(
+        !trunc_syms.contains(&"LATE99.SZ".to_string()),
+        "future IPO symbol must never leak into truncated lab"
+    );
+    assert_eq!(trunc_syms.len(), 4);
+    assert_eq!(
+        trunc_lab
+            .full_trading_calendar_days()
+            .expect("retained full cal")
+            .len(),
+        full_cal_len
+    );
+
+    // Truncating before the earliest data date fails closed.
+    let before_start = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    assert!(built.lab.clone_truncated_in_memory(before_start).is_err());
+}
+
+#[test]
+fn eval_factors_chunked_budget_and_fault_isolation_contract() {
+    let dates = synthetic_business_dates(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), 20);
+    let (table, mut env_opts) = synthetic_ohlcv_table(&dates, 6);
+    env_opts.cutoff = Some(*dates.last().unwrap());
+    let mut built = AlfarsLab::from_data_table(
+        table,
+        DirectLabOptions {
+            env_opts,
+            data_range: Some((dates[0], *dates.last().unwrap())),
+        },
+    )
+    .expect("from_data_table");
+
+    let mk = |key: &str, expr: &str| FactorMatrixCandidate {
+        key: key.into(),
+        aliases: Vec::new(),
+        name: key.into(),
+        expression: expr.into(),
+        direction: "long".into(),
+        class: None,
+        factor_id: None,
+    };
+    let candidates = vec![
+        mk("f1", "cs_rank(close)"),
+        mk("f2", "neg(ts_delta(close, 3))"),
+        mk("f3", "div(sub(high, low), close)"),
+        mk("bad_syntax", "nonexistent_op_xyz(close)"),
+    ];
+    let chunks = built
+        .lab
+        .plan_budgeted_factor_chunks(&candidates, 256 << 20, Some(2));
+    assert_eq!(chunks.len(), 2);
+
+    let non_strict_opts = ChunkedFactorEvalOptions {
+        universe: None,
+        mask: None,
+        market: "CN",
+        frequency: Frequency::D1,
+        max_bytes: 256 << 20,
+        max_threads: Some(2),
+        cache_dir: None,
+        batch_size: Some(2),
+        strict: false,
+    };
+    let mut produced_keys = Vec::new();
+    let out = built
+        .lab
+        .eval_factors_chunked(&candidates, &non_strict_opts, &mut |key, rec, syms| {
+            assert_eq!(syms.as_ref().map(Vec::len), Some(6));
+            let b = rec.estimated_heap_bytes();
+            assert!(b > 0);
+            produced_keys.push(key);
+            Ok(b)
+        })
+        .expect("non-strict eval_factors_chunked isolates bad candidate");
+    assert_eq!(out.n_batches, 2);
+    assert_eq!(out.succeeded, 3);
+    assert_eq!(out.failures.len(), 1);
+    assert_eq!(out.failures[0].0, "bad_syntax");
+    assert_eq!(produced_keys.len(), 3);
+
+    // Strict mode fails closed on the bad candidate.
+    let strict_opts = ChunkedFactorEvalOptions {
+        strict: true,
+        ..non_strict_opts
+    };
+    let strict_err = built
+        .lab
+        .eval_factors_chunked(&candidates, &strict_opts, &mut |_, _, _| Ok(0))
+        .expect_err("strict=true must fail closed");
+    assert!(strict_err.to_string().contains("bad_syntax"));
+
+    // Label-only operators are rejected up front even in non-strict mode.
+    let label_cand = vec![mk("leaky", "fwd_ret(close, 1)")];
+    assert!(
+        built
+            .lab
+            .eval_factors_chunked(&label_cand, &non_strict_opts, &mut |_, _, _| Ok(0))
+            .is_err()
+    );
+}
+
+#[test]
+fn session_export_desensitized_bundle_contract() {
+    let dates = synthetic_business_dates(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), 20);
+    let (table, mut env_opts) = synthetic_ohlcv_table(&dates, 6);
+    env_opts.cutoff = Some(*dates.last().unwrap());
+    let mut built = AlfarsLab::from_data_table(
+        table,
+        DirectLabOptions {
+            env_opts,
+            data_range: Some((dates[0], *dates.last().unwrap())),
+        },
+    )
+    .expect("from_data_table");
+
+    let cands = vec![
+        FactorMatrixCandidate {
+            key: "f1".into(),
+            aliases: Vec::new(),
+            name: "f1".into(),
+            expression: "cs_rank(close)".into(),
+            direction: "long".into(),
+            class: None,
+            factor_id: None,
+        },
+        FactorMatrixCandidate {
+            key: "f2".into(),
+            aliases: Vec::new(),
+            name: "f2".into(),
+            expression: "div(sub(high, low), close)".into(),
+            direction: "long".into(),
+            class: None,
+            factor_id: None,
+        },
+    ];
+    let eval_opts = ChunkedFactorEvalOptions {
+        universe: None,
+        mask: None,
+        market: "CN",
+        frequency: Frequency::D1,
+        max_bytes: 256 << 20,
+        max_threads: Some(2),
+        cache_dir: None,
+        batch_size: Some(4),
+        strict: true,
+    };
+    let mut records = Vec::new();
+    built
+        .lab
+        .eval_factors_chunked(&cands, &eval_opts, &mut |_, rec, _| {
+            let b = rec.estimated_heap_bytes();
+            records.push(rec);
+            Ok(b)
+        })
+        .expect("factor eval");
+    let refs: Vec<&_> = records.iter().collect();
+    let names = vec!["f1".to_string(), "f2".to_string()];
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bundle_dir = tmp.path().join("session_bundle");
+    let key_path = tmp.path().join("session_key.json");
+
+    // Explicit purge_gap < label_horizon + 1 fails closed with LabError::Lookahead.
+    let bad_purge_req = LabDesensitizedBundleRequest {
+        factors: &refs,
+        feature_names: &names,
+        mask_expr: None,
+        mask_factor: None,
+        label_expr: Some("fwd_ret(close, 2)"),
+        purge_gap: Some(2),
+        transform: BundleTransform::CsRankGauss,
+        seed: 7,
+        bundle_dir: &bundle_dir,
+        key_path: &key_path,
+    };
+    assert!(matches!(
+        built.lab.export_desensitized_bundle(&bad_purge_req),
+        Err(LabError::Lookahead { .. })
+    ));
+
+    // Omitting purge_gap derives required_purge_sessions + 1 = 3 and verifies cleanly.
+    let ok_req = LabDesensitizedBundleRequest {
+        purge_gap: None,
+        ..bad_purge_req
+    };
+    let exported = built
+        .lab
+        .export_desensitized_bundle(&ok_req)
+        .expect("session export_desensitized_bundle succeeds");
+    assert_eq!(exported.n_dates, dates.len());
+    assert_eq!(exported.n_assets, 6);
+    assert_eq!(exported.n_features, 2);
+    assert_eq!(exported.purge_gap, 3);
+    verify_desensitized_bundle_dir(&bundle_dir, Some(&exported.bundle_id))
+        .expect("exported session bundle verifies");
+
+    // Setting cutoff earlier than factor's max date fails closed with LabError::Lookahead.
+    built
+        .lab
+        .set_cutoff(cutoff_date_to_timestamp(dates[10]))
+        .expect("move cutoff earlier");
+    let bundle_dir_2 = tmp.path().join("session_bundle_2");
+    let key_path_2 = tmp.path().join("session_key_2.json");
+    let lookahead_req = LabDesensitizedBundleRequest {
+        bundle_dir: &bundle_dir_2,
+        key_path: &key_path_2,
+        ..ok_req
+    };
+    assert!(matches!(
+        built.lab.export_desensitized_bundle(&lookahead_req),
+        Err(LabError::Lookahead { .. })
+    ));
+}
+
+#[test]
+fn resolve_contract_multipliers_for_request_contract() {
+    let dates = synthetic_business_dates(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), 10);
+    let (base_table, mut env_opts) = synthetic_ohlcv_table(&dates, 3);
+    env_opts.cutoff = Some(*dates.last().unwrap());
+
+    // Add a synthetic numeric multiplier column via attach_sidecar_table.
+    let mut built = AlfarsLab::from_data_table(
+        base_table,
+        DirectLabOptions {
+            env_opts,
+            data_range: Some((dates[0], *dates.last().unwrap())),
+        },
+    )
+    .expect("from_data_table");
+    let mut s_dates = Vec::new();
+    let mut s_syms = Vec::new();
+    let mut s_mult = Vec::new();
+    for (si, mult) in [5.0_f64, 10.0, 20.0].into_iter().enumerate() {
+        let sym = format!("SYN{si:04}.SZ");
+        for d in &dates {
+            s_dates.push(d.format("%Y%m%d").to_string());
+            s_syms.push(sym.clone());
+            s_mult.push(mult);
+        }
+    }
+    let side = DataTable::try_new(vec![
+        (
+            "trade_date".into(),
+            ColumnData::Str(StringArray::from(
+                s_dates.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+        ),
+        (
+            "ts_code".into(),
+            ColumnData::Str(StringArray::from(
+                s_syms.iter().map(String::as_str).collect::<Vec<_>>(),
+            )),
+        ),
+        ("mult_field".into(), ColumnData::f64_non_null(s_mult)),
+    ])
+    .expect("multiplier sidecar");
+    built
+        .lab
+        .attach_sidecar_table(
+            &side,
+            &["ts_code".to_string(), "trade_date".to_string()],
+            None,
+            None,
+        )
+        .expect("attach multiplier field");
+
+    let syms = vec![
+        "SYN0000.SZ".to_string(),
+        "SYN0001.SZ".to_string(),
+        "SYN0002.SZ".to_string(),
+    ];
+    let tds: Vec<TradingDate> = dates
+        .iter()
+        .map(|d| TradingDate::from(Date::try_from(*d).expect("date")))
+        .collect();
+    let cutoff = cutoff_date_to_timestamp(*dates.last().unwrap());
+
+    assert_eq!(
+        built
+            .lab
+            .resolve_contract_multipliers_for_request(
+                &None,
+                &tds,
+                &syms,
+                cutoff,
+                128 << 20,
+                Some(2)
+            )
+            .expect("None spec"),
+        None
+    );
+    assert_eq!(
+        built
+            .lab
+            .resolve_contract_multipliers_for_request(
+                &Some(ContractMultiplierSpec::Scalar(5.0)),
+                &tds,
+                &syms,
+                cutoff,
+                128 << 20,
+                Some(2),
+            )
+            .expect("Scalar spec"),
+        Some(vec![5.0, 5.0, 5.0])
+    );
+    let map_spec = Some(ContractMultiplierSpec::Map(BTreeMap::from([
+        ("SYN0000.SZ".to_string(), 2.0),
+        ("SYN0001.SZ".to_string(), 4.0),
+        ("SYN0002.SZ".to_string(), 8.0),
+    ])));
+    assert_eq!(
+        built
+            .lab
+            .resolve_contract_multipliers_for_request(
+                &map_spec,
+                &tds,
+                &syms,
+                cutoff,
+                128 << 20,
+                Some(2),
+            )
+            .expect("Map spec"),
+        Some(vec![2.0, 4.0, 8.0])
+    );
+    assert_eq!(
+        built
+            .lab
+            .resolve_contract_multipliers_for_request(
+                &Some(ContractMultiplierSpec::Field("mult_field".into())),
+                &tds,
+                &syms,
+                cutoff,
+                128 << 20,
+                Some(2),
+            )
+            .expect("Field spec resolves unadjusted panel values"),
+        Some(vec![5.0, 10.0, 20.0])
+    );
+    assert!(
+        built
+            .lab
+            .resolve_contract_multipliers_for_request(
+                &Some(ContractMultiplierSpec::Scalar(0.0)),
+                &tds,
+                &syms,
+                cutoff,
+                128 << 20,
+                Some(2),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn pipeline_batch_parity_and_truncation_for_lab_contract() {
+    let dates = synthetic_business_dates(NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(), 45);
+    let (table, env_opts) = synthetic_ohlcv_table(&dates, 6);
+    let mut built = AlfarsLab::from_data_table(
+        table,
+        DirectLabOptions {
+            env_opts,
+            data_range: None,
+        },
+    )
+    .expect("from_data_table");
+    let first = *dates.first().unwrap();
+    let last = *dates.last().unwrap();
+    built
+        .lab
+        .set_cutoff(cutoff_date_to_timestamp(last))
+        .expect("set_cutoff");
+    built
+        .lab
+        .set_data_range(naive_window_to_date_range((first, last), "data_range").expect("range"))
+        .expect("set_data_range");
+    built
+        .lab
+        .define_field_universe("U_open", "gt(close, 1.0)")
+        .expect("define_field_universe");
+
+    let tmp_ledger = tempfile::tempdir().expect("ledger tempdir");
+    built
+        .lab
+        .set_trial_ledger(TrialLedgerConfig {
+            store_dir: tmp_ledger.path().to_path_buf(),
+            mode: TrialLedgerMode::Record,
+            asset_class: "cn_equity".into(),
+            is_val_max_date: Some(last.format("%Y-%m-%d").to_string()),
+        })
+        .expect("set_trial_ledger");
+
+    let exec_spec = ExecutionSpec {
+        tier: "t2".into(),
+        sizing: Some("nav".into()),
+        execution: "open".into(),
+        booksize: 1_000_000.0,
+        fee: Some(0.0005),
+        slippage: Some(0.0),
+        tradable: false,
+        ..ExecutionSpec::default()
+    };
+    let spec_a = PipelineSpec {
+        name: Some("pipe_a".into()),
+        mask: Some("U_open".into()),
+        universes: Vec::new(),
+        factors: vec![("rev5".into(), "neg(ts_delta(close, 5))".into())],
+        external_factor_hashes: BTreeMap::new(),
+        models: None,
+        blend: None,
+        optimizer_json: None,
+        execution: Some(exec_spec.clone()),
+    };
+    let spec_b = PipelineSpec {
+        name: Some("pipe_b".into()),
+        mask: Some("U_open".into()),
+        universes: Vec::new(),
+        factors: vec![
+            ("rev5".into(), "neg(ts_delta(close, 5))".into()),
+            ("hl".into(), "div(sub(high, low), close)".into()),
+        ],
+        external_factor_hashes: BTreeMap::new(),
+        models: Some(vec![(
+            "ridge".into(),
+            ModelSpec::Linear(LinearSpec {
+                model: "ridge".into(),
+                cadence_days: 5,
+                alpha: Some(1.0),
+                post_zscore: true,
+                ..LinearSpec::default()
+            }),
+        )]),
+        blend: None,
+        optimizer_json: None,
+        execution: Some(exec_spec),
+    };
+
+    // 1. Multi-pipeline shared-factor deduplication + TrialLedger accounting.
+    let batch = PipelineRunner::run_pipelines_batch(
+        &mut built.lab,
+        &[
+            PipelineBatchEntry {
+                name: "pipe_a".into(),
+                spec: &spec_a,
+                optimizer: None,
+                external_factors: BTreeMap::new(),
+                fingerprint_override: None,
+            },
+            PipelineBatchEntry {
+                name: "pipe_b".into(),
+                spec: &spec_b,
+                optimizer: None,
+                external_factors: BTreeMap::new(),
+                fingerprint_override: None,
+            },
+        ],
+        &PipelineBatchOptions {
+            fit_window: Some((dates[5], dates[24])),
+            inference_window: Some((dates[25], dates[44])),
+            default_mask: None,
+            max_threads: Some(2),
+            run_backtest: true,
+            record_trial_ledger: true,
+        },
+    )
+    .expect("run_pipelines_batch succeeds");
+    assert_eq!(batch.runs.len(), 2);
+    assert!(batch.n_eff.is_some());
+    assert!(batch.dsr_cum.contains_key("pipe_a"));
+    assert!(batch.dsr_cum.contains_key("pipe_b"));
+
+    // 2. Matrix-vs-Pseudo-Prod parity audit directly on AlfarsLab.
+    let opt_spec = ResearchOptSpec {
+        mode: PortfolioMode::LongOnly,
+        solver: ResearchOptSolver::Kkt,
+        covariance: ResearchCovModel::None,
+        rebalance_every: 1,
+        max_weight: 0.35,
+        target_sum: Some(1.0),
+        ..ResearchOptSpec::default()
+    };
+    let parity_out = PipelineRunner::audit_parity_for_lab(
+        &mut built.lab,
+        &spec_b,
+        &ParityAuditOptions {
+            fit_window: Some((dates[5], dates[24])),
+            window: Some((dates[25], dates[44])),
+            initial_cash: 1_000_000.0,
+            lot_rounding: Some(LotRoundingPolicy::Floor),
+            sell_before_buy: true,
+            optimizer: Some(PipelineBookConfig::new(opt_spec.clone())),
+            max_threads: Some(2),
+            ..ParityAuditOptions::default()
+        },
+    )
+    .expect("audit_parity_for_lab succeeds");
+    assert!(
+        parity_out.parity.passed,
+        "matrix-vs-pseudo-prod parity failed: {:?}",
+        parity_out.parity
+    );
+    assert!(parity_out.parity.n_days > 0);
+    assert!(parity_out.parity.signal_max_abs_diff <= 1e-6);
+
+    // 3. Direct in-memory physical future-truncation audit on AlfarsLab (tol = 0.0).
+    let trunc_out = PipelineRunner::audit_truncation_for_lab(
+        &mut built.lab,
+        &spec_b,
+        &[dates[30], dates[38]],
+        0.0,
+        &TruncationTableAuditOptions {
+            fit_window: Some((dates[5], dates[24])),
+            inference_window: Some((dates[25], dates[44])),
+            optimizer: Some(PipelineBookConfig::new(opt_spec)),
+            extra_universes: vec!["U_open".into()],
+            max_threads: Some(2),
+            ..TruncationTableAuditOptions::default()
+        },
+    )
+    .expect("audit_truncation_for_lab succeeds");
+    assert!(
+        trunc_out.report.passed,
+        "audit_truncation_for_lab failed: {:?}",
+        trunc_out.first_violation
+    );
+    assert_eq!(trunc_out.report.per_date.len(), 2);
+    assert!(
+        trunc_out
+            .report
+            .per_date
+            .iter()
+            .all(|r| r.passed && r.universe_mismatch_cells == 0)
+    );
 }

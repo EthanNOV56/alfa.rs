@@ -23,9 +23,10 @@ use alfars_warehouse::declarative::DeclarativeFactorWarehouse;
 
 use super::runtime::{TelemetryEvent, TelemetryKind};
 use super::state::{
-    CachedParticipationMask, DynamicUniverseDef, FactorRegistryValidatorFn,
-    FactorRegistryValidatorSlot, LabPersistence, LegacySessionSlots, SessionCachedMarket,
-    SessionCachedPostprocess, SessionSourceDigestCache, TushareHooksSlot, TushareLegacyHooks,
+    CachedParticipationMask, DataSpecOrigin, DynamicUniverseDef, FactorRegistryValidatorFn,
+    FactorRegistryValidatorSlot, InMemoryLabState, LabPersistence, LegacySessionSlots,
+    SessionCachedMarket, SessionCachedPostprocess, SessionSourceDigestCache, TushareHooksSlot,
+    TushareLegacyHooks, compute_effective_data_range,
 };
 use crate::data::data_env::{
     FactorDataRefs, FactorPoolInput, FactorUniverseMask, FactorUniverseSelection, LabDataEnv,
@@ -101,6 +102,8 @@ pub struct AlfarsLab {
     pub(super) trial_ledger: Option<TrialLedger>,
     pub(super) declarative_factor_warehouse: Option<DeclarativeFactorWarehouse>,
     pub(super) static_calendar_days: Option<Arc<[i32]>>,
+    pub(super) in_memory_state: Option<InMemoryLabState>,
+    pub(super) data_spec_origin: Option<DataSpecOrigin>,
     pub(super) legacy_slots: LegacySessionSlots,
 }
 
@@ -187,6 +190,8 @@ impl AlfarsLab {
         self.trial_ledger = None;
         self.declarative_factor_warehouse = None;
         self.static_calendar_days = None;
+        self.in_memory_state = None;
+        self.data_spec_origin = None;
         self.epoch_load_error = Some("Lab is closed".into());
         self.closed = true;
         Ok(())
@@ -224,6 +229,8 @@ impl AlfarsLab {
             trial_ledger: None,
             declarative_factor_warehouse: None,
             static_calendar_days: None,
+            in_memory_state: None,
+            data_spec_origin: None,
             legacy_slots: LegacySessionSlots::default(),
         }
     }
@@ -266,6 +273,8 @@ impl AlfarsLab {
             trial_ledger: None,
             declarative_factor_warehouse: None,
             static_calendar_days: None,
+            in_memory_state: None,
+            data_spec_origin: None,
             legacy_slots: LegacySessionSlots::default(),
         })
     }
@@ -306,51 +315,12 @@ impl AlfarsLab {
             lab.set_cutoff(cutoff_date_to_timestamp(c))?;
         }
 
-        let (first_avail, last_avail): (Option<NaiveDate>, Option<NaiveDate>) =
-            if let Some(date_col) = arc_table.column(&meta.physical_date_col) {
-                let (days, valid) = date_col.to_date32();
-                let cutoff_day = opts.env_opts.cutoff.map(naive_date_to_epoch_days);
-                let mut min_d: Option<i32> = None;
-                let mut max_d: Option<i32> = None;
-                for (&d, &m) in days.iter().zip(valid.iter()) {
-                    if m == 0 || d < 0 {
-                        continue;
-                    }
-                    if let Some(c) = cutoff_day
-                        && d > c
-                    {
-                        continue;
-                    }
-                    min_d = Some(min_d.map_or(d, |cur| cur.min(d)));
-                    max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
-                }
-                (
-                    min_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
-                    max_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
-                )
-            } else {
-                (None, None)
-            };
-
-        let effective_data_range = match opts.data_range {
-            Some((start, end)) => {
-                let clamped_end = if let Some(last) = last_avail {
-                    if opts.env_opts.cutoff.is_none_or(|c| end <= c) && end > last && start <= last
-                    {
-                        last
-                    } else {
-                        end
-                    }
-                } else {
-                    end
-                };
-                Some((start, clamped_end))
-            }
-            None => match (first_avail, last_avail) {
-                (Some(first), Some(last)) => Some((first, last)),
-                _ => None,
-            },
-        };
+        let effective_data_range = compute_effective_data_range(
+            &arc_table,
+            &meta.physical_date_col,
+            opts.data_range,
+            opts.env_opts.cutoff,
+        );
 
         if let Some((start, end)) = effective_data_range {
             let dr = DateRange::new(naive_date_to_core_date(start), naive_date_to_core_date(end))
@@ -359,6 +329,16 @@ impl AlfarsLab {
             })?;
             lab.set_data_range(dr)?;
         }
+
+        let full_calendar_days = lab.full_trading_calendar_days();
+        lab.set_in_memory_state(InMemoryLabState {
+            table: Arc::clone(&arc_table),
+            table_generation: 0,
+            env_opts: opts.env_opts,
+            physical_date_col: meta.physical_date_col.clone(),
+            physical_symbol_col: meta.physical_symbol_col.clone(),
+            full_calendar_days,
+        });
 
         Ok(DirectLabBuildResult {
             lab,
@@ -610,6 +590,18 @@ impl AlfarsLab {
                 .lab
                 .set_static_calendar_days(Some(Arc::from(days.into_boxed_slice())));
         }
+        let full_cal = built.lab.full_trading_calendar_days();
+        if let Some(st) = built.lab.in_memory_state.as_mut() {
+            st.env_opts.calendar_dates = None;
+            st.env_opts.precomputed_symbols = None;
+            st.full_calendar_days = full_cal;
+        }
+        built.lab.data_spec_origin = Some(DataSpecOrigin {
+            spec: spec.clone(),
+            warmup_start,
+            market: market.to_string(),
+            scope: scope.to_string(),
+        });
         if !spec.universes.is_empty() {
             register_universes_topological(&mut built.lab, &spec.universes)?;
         }
@@ -1016,7 +1008,7 @@ impl AlfarsLab {
         })
     }
 
-    pub(crate) fn data_range(&self) -> Option<DateRange> {
+    pub fn data_range(&self) -> Option<DateRange> {
         self.data_range
     }
 

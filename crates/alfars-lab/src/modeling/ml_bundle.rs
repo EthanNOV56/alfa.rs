@@ -20,8 +20,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Sha256Hasher;
-use crate::error::LabError;
+use alfars_contracts::market::missing::MissingReason;
+use alfars_core::time::{Date, MarketTz, TradingDate};
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes};
@@ -29,6 +29,15 @@ use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes
 use alfars_persistence::fs::unix::UnixDirectoryChain;
 #[cfg(windows)]
 use alfars_persistence::fs::windows::WindowsStableDirectory;
+use alfars_strat::StratError;
+
+use super::label::{EvaluatedResearchLabel, evaluate_research_label};
+use crate::Sha256Hasher;
+use crate::data::data_env::format_ymd;
+use crate::data::factor_record::FactorValueRecord;
+use crate::error::LabError;
+use crate::factors::postprocess::resolve_strat_mask;
+use crate::session::{AlfarsLab, resolve_symbols};
 
 const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
 const BUNDLE_ID_DOMAIN: &[u8] = b"alfars.desensitized-bundle.v1\0";
@@ -1209,6 +1218,263 @@ pub fn import_desensitized_predictions_npy(
         ))
     })?;
     import_desensitized_predictions_npy_bytes(&bytes, expected_bundle_id, key_path)
+}
+
+/// High-level session request for exporting a zero-PII desensitized ML bundle (`AF-146`).
+pub struct LabDesensitizedBundleRequest<'a> {
+    pub factors: &'a [&'a FactorValueRecord],
+    pub feature_names: &'a [String],
+    pub mask_expr: Option<&'a str>,
+    pub mask_factor: Option<&'a FactorValueRecord>,
+    pub label_expr: Option<&'a str>,
+    pub purge_gap: Option<usize>,
+    pub transform: BundleTransform,
+    pub seed: u64,
+    pub bundle_dir: &'a Path,
+    pub key_path: &'a Path,
+}
+
+fn format_trading_day(td: TradingDate) -> String {
+    Date::try_from(td)
+        .map(format_ymd)
+        .unwrap_or_else(|_| format!("day-{}", td.days()))
+}
+
+fn ml_invalid(detail: impl Into<String>) -> LabError {
+    LabError::Strat(StratError::InvalidRequest {
+        detail: detail.into(),
+    })
+}
+
+impl AlfarsLab {
+    /// Validate factor axes & PIT cutoff (`max_date <= cutoff`), resolve mask and optional
+    /// label (enforcing `purge_gap >= required_purge_sessions + 1` fail-closed with
+    /// `LabError::Lookahead`), canonically sort symbols, pack `(T, N, F)` tensors, and emit
+    /// the hardened zero-PII bundle via [`export_desensitized_bundle`].
+    pub fn export_desensitized_bundle(
+        &mut self,
+        req: &LabDesensitizedBundleRequest<'_>,
+    ) -> Result<DesensitizedExportResult, LabError> {
+        self.ensure_open()?;
+        let first = req
+            .factors
+            .first()
+            .ok_or_else(|| ml_invalid("ml.export_bundle requires at least one factor"))?;
+        let dates = first.dates();
+        let instruments = first.instruments();
+        let n_dates = dates.len();
+        let n_assets = instruments.len();
+        let n_features = req.factors.len();
+        if n_dates == 0 || n_assets == 0 {
+            return Err(ml_invalid(
+                "ml.export_bundle requires non-empty factor axes",
+            ));
+        }
+        if req.feature_names.len() != n_features {
+            return Err(ml_invalid(format!(
+                "ml.export_bundle: feature_names length ({}) does not match factors length ({n_features})",
+                req.feature_names.len()
+            )));
+        }
+        for (idx, rec) in req.factors.iter().enumerate().skip(1) {
+            if rec.dates() != dates || rec.instruments() != instruments {
+                let fname = req.feature_names.get(idx).map(String::as_str).unwrap_or("");
+                return Err(ml_invalid(format!(
+                    "ml.export_bundle: factor[{idx}] ({fname:?}) dates/instruments axis does not match factor[0]"
+                )));
+            }
+        }
+
+        let cutoff_as_of = self.research_as_of()?.ok_or_else(|| {
+            ml_invalid(
+                "ml.export_bundle requires a research cutoff (call lab.set_cutoff(...) first)",
+            )
+        })?;
+        let cutoff_date = cutoff_as_of
+            .date_in(MarketTz::Utc)
+            .map_err(|e| ml_invalid(format!("research cutoff out of range: {e}")))?;
+        let cutoff_td = TradingDate::from(cutoff_date);
+        if let Some(last_date) = dates.last()
+            && *last_date > cutoff_td
+        {
+            return Err(LabError::Lookahead {
+                detail: format!(
+                    "ml.export_bundle: factor max date {} exceeds Lab research cutoff {}",
+                    format_trading_day(*last_date),
+                    format_ymd(cutoff_date),
+                ),
+            });
+        }
+        let cutoff_str = format_ymd(cutoff_date);
+
+        let cap = self.budget_max_bytes().unwrap_or(4 << 30);
+        let eff_threads = self.budget_max_threads();
+        let resolved_mask = if req.mask_expr.is_some() || req.mask_factor.is_some() {
+            resolve_strat_mask(
+                self,
+                first,
+                req.mask_expr,
+                req.mask_factor,
+                cap,
+                eff_threads,
+            )?
+        } else {
+            None
+        };
+
+        let tn = n_dates
+            .checked_mul(n_assets)
+            .ok_or_else(|| LabError::ResourceLimit {
+                detail: "ml.export_bundle: shape overflow".into(),
+            })?;
+        let mut active_raw = vec![true; tn];
+        for (cell, active_slot) in active_raw.iter_mut().enumerate() {
+            if let Some(ref m) = resolved_mask
+                && !m.get(cell).copied().unwrap_or(false)
+            {
+                *active_slot = false;
+                continue;
+            }
+            if req.factors.iter().any(|f| {
+                matches!(
+                    f.panel().missing.get(cell).and_then(Option::as_ref),
+                    Some(MissingReason::NotInUniverse | MissingReason::NotTradable)
+                )
+            }) {
+                *active_slot = false;
+            }
+        }
+
+        let (labels_raw, effective_purge_gap): (Option<Vec<f64>>, usize) = match req.label_expr {
+            Some(label_expr) => {
+                let evaluated: EvaluatedResearchLabel = evaluate_research_label(
+                    self,
+                    req.factors,
+                    Some(label_expr),
+                    Some(&active_raw),
+                    None,
+                    cap,
+                )?;
+                let min_purge = evaluated.required_purge_sessions.saturating_add(1).max(1);
+                let eff_purge = match req.purge_gap {
+                    Some(0) => {
+                        return Err(ml_invalid("ml.export_bundle: purge_gap must be >= 1"));
+                    }
+                    Some(user_p) if user_p < min_purge => {
+                        return Err(LabError::Lookahead {
+                            detail: format!(
+                                "ml.export_bundle: explicit purge_gap={user_p} is smaller than required purge_gap={min_purge} (label_horizon={} + 1) for label {:?}",
+                                evaluated.required_purge_sessions, evaluated.label_expr
+                            ),
+                        });
+                    }
+                    Some(user_p) => user_p,
+                    None => min_purge,
+                };
+                let plane: Vec<f64> = evaluated
+                    .evidence
+                    .panel
+                    .values
+                    .iter()
+                    .map(|v| v.filter(|x| x.is_finite()).unwrap_or(f64::NAN))
+                    .collect();
+                (Some(plane), eff_purge)
+            }
+            None => {
+                let eff_purge = match req.purge_gap {
+                    Some(0) => {
+                        return Err(ml_invalid("ml.export_bundle: purge_gap must be >= 1"));
+                    }
+                    Some(user_p) => user_p,
+                    None => 1,
+                };
+                (None, eff_purge)
+            }
+        };
+
+        let raw_codes = resolve_symbols(self, instruments).unwrap_or_else(|_| {
+            instruments
+                .iter()
+                .map(|id| id.as_u64().to_string())
+                .collect()
+        });
+        let mut col_order: Vec<usize> = (0..n_assets).collect();
+        col_order.sort_by(|&a, &b| raw_codes.get(a).cmp(&raw_codes.get(b)));
+        let sorted_codes: Vec<String> = col_order
+            .iter()
+            .filter_map(|&c| raw_codes.get(c).cloned())
+            .collect();
+        let date_strs: Vec<String> = dates.iter().copied().map(format_trading_day).collect();
+
+        let tnf = tn
+            .checked_mul(n_features)
+            .ok_or_else(|| LabError::ResourceLimit {
+                detail: "ml.export_bundle: tensor shape overflow".into(),
+            })?;
+        let mut features_tensor = vec![f64::NAN; tnf];
+        let mut mask_sorted = vec![false; tn];
+        let mut labels_sorted = labels_raw.as_ref().map(|_| vec![f64::NAN; tn]);
+
+        for t in 0..n_dates {
+            let row_off = t * n_assets;
+            for (new_a, &orig_a) in col_order.iter().enumerate() {
+                let src_cell = row_off + orig_a;
+                let dst_cell = row_off + new_a;
+                let active = active_raw.get(src_cell).copied().unwrap_or(false);
+                if let Some(m_slot) = mask_sorted.get_mut(dst_cell) {
+                    *m_slot = active;
+                }
+                if let (Some(src_l), Some(dst_l)) = (&labels_raw, &mut labels_sorted)
+                    && let Some(l_slot) = dst_l.get_mut(dst_cell)
+                {
+                    *l_slot = if active {
+                        src_l.get(src_cell).copied().unwrap_or(f64::NAN)
+                    } else {
+                        f64::NAN
+                    };
+                }
+                let feat_dst = dst_cell * n_features;
+                for (f_idx, rec) in req.factors.iter().enumerate() {
+                    let v = if active
+                        && rec
+                            .panel()
+                            .missing
+                            .get(src_cell)
+                            .and_then(Option::as_ref)
+                            .is_none()
+                    {
+                        rec.values()
+                            .get(src_cell)
+                            .copied()
+                            .flatten()
+                            .filter(|x| x.is_finite())
+                            .unwrap_or(f64::NAN)
+                    } else {
+                        f64::NAN
+                    };
+                    if let Some(f_slot) = features_tensor.get_mut(feat_dst + f_idx) {
+                        *f_slot = v;
+                    }
+                }
+            }
+        }
+
+        let export_req = DesensitizedExportRequest {
+            features: &features_tensor,
+            labels: labels_sorted.as_deref(),
+            mask: Some(&mask_sorted),
+            dates: &date_strs,
+            codes: &sorted_codes,
+            feature_names: req.feature_names,
+            cutoff: &cutoff_str,
+            purge_gap: effective_purge_gap,
+            transform: req.transform,
+            seed: req.seed,
+            bundle_dir: req.bundle_dir,
+            key_path: req.key_path,
+        };
+        export_desensitized_bundle(&export_req)
+    }
 }
 
 #[cfg(test)]

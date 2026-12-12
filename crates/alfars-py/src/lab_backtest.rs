@@ -57,65 +57,6 @@ pub(crate) fn parse_execution(
     }
 }
 
-fn resolve_req_contract_multipliers(
-    lab: &mut alfars_lab::AlfarsLab,
-    spec: &Option<alfars_lab::ContractMultiplierSpec>,
-    dates: &[alfars_core::time::TradingDate],
-    symbols: &[String],
-    research_cutoff: Timestamp,
-    max_bytes: u64,
-    max_threads: Option<usize>,
-) -> PyResult<Option<Vec<f64>>> {
-    let Some(spec_ref) = spec.as_ref() else {
-        return Ok(None);
-    };
-    let field_values: Option<Vec<f64>> = match spec_ref {
-        alfars_lab::ContractMultiplierSpec::Field(field_name) => {
-            let (Some(first_d), Some(last_d)) = (dates.first(), dates.last()) else {
-                return Ok(Some(Vec::new()));
-            };
-            if symbols.is_empty() {
-                return Ok(Some(Vec::new()));
-            }
-            let first_civil = alfars_core::time::Date::try_from(*first_d).map_err(|e| {
-                PyValueError::new_err(format!("contract_multiplier start date invalid: {e}"))
-            })?;
-            let last_civil = alfars_core::time::Date::try_from(*last_d).map_err(|e| {
-                PyValueError::new_err(format!("contract_multiplier end date invalid: {e}"))
-            })?;
-            let window = DateRange::new(first_civil, last_civil)
-                .ok_or_else(|| PyValueError::new_err("contract_multiplier window invalid"))?;
-            let panel = alfars_lab::execution::t2_weights::load_market_panel(
-                lab,
-                &alfars_lab::execution::t2_weights::MarketPanelRequest {
-                    symbols: Some(symbols.to_vec()),
-                    fields: vec![field_name.clone()],
-                    window: Some(window),
-                    research_cutoff: Some(research_cutoff),
-                    adjusted: false,
-                    max_task_allocation_bytes: max_bytes,
-                    max_threads,
-                },
-            )
-            .map_err(lab_err)?;
-            let vals = panel
-                .fields
-                .into_iter()
-                .next()
-                .map(|(_, v)| v)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "contract_multiplier field {field_name:?} not found in panel"
-                    ))
-                })?;
-            Some(vals)
-        }
-        _ => None,
-    };
-    alfars_lab::resolve_contract_multipliers(spec, symbols, field_values.as_deref())
-        .map_err(PyValueError::new_err)
-}
-
 fn parse_tier(tier: &str) -> PyResult<alfars_lab::execution::t2_weights::ExplicitTier> {
     match tier {
         "t1" | "T1" => Ok(alfars_lab::execution::t2_weights::ExplicitTier::T1),
@@ -282,15 +223,16 @@ fn run_closed_loop_opt_dict(
     } else {
         dates.clone()
     };
-    let contract_multipliers = resolve_req_contract_multipliers(
-        &mut lab,
-        &contract_multiplier,
-        &mult_dates,
-        &symbols,
-        research_cutoff,
-        eff_bytes,
-        eff_threads,
-    )?;
+    let contract_multipliers = lab
+        .resolve_contract_multipliers_for_request(
+            &contract_multiplier,
+            &mult_dates,
+            &symbols,
+            research_cutoff,
+            eff_bytes,
+            eff_threads,
+        )
+        .map_err(lab_err)?;
     let base_request = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
         dates: Vec::new(),
         instruments: Vec::new(),
@@ -452,15 +394,16 @@ fn run_signal_backtest_dict(
     let limit_rule_val = parse_limit_rule(limit_rule)?;
     let lot_rounding_val = parse_lot_rounding(lot_rounding)?;
     let slippage_val = parse_slippage_model(slippage_model, impact_bps, adv_floor)?;
-    let contract_multipliers = resolve_req_contract_multipliers(
-        &mut lab,
-        &contract_multiplier,
-        &dates,
-        &symbols,
-        research_cutoff,
-        eff_bytes,
-        eff_threads,
-    )?;
+    let contract_multipliers = lab
+        .resolve_contract_multipliers_for_request(
+            &contract_multiplier,
+            &dates,
+            &symbols,
+            research_cutoff,
+            eff_bytes,
+            eff_threads,
+        )
+        .map_err(lab_err)?;
     let base_request = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
         dates: Vec::new(),
         instruments: Vec::new(),
@@ -699,15 +642,16 @@ fn run_explicit_weights_dict(
     let limit_rule_val = parse_limit_rule(limit_rule)?;
     let lot_rounding_val = parse_lot_rounding(lot_rounding)?;
     let slippage_val = parse_slippage_model(slippage_model, impact_bps, adv_floor)?;
-    let contract_multipliers = resolve_req_contract_multipliers(
-        &mut lab,
-        &contract_multiplier,
-        &parsed_dates,
-        &symbols,
-        research_cutoff,
-        eff_bytes,
-        eff_threads,
-    )?;
+    let contract_multipliers = lab
+        .resolve_contract_multipliers_for_request(
+            &contract_multiplier,
+            &parsed_dates,
+            &symbols,
+            research_cutoff,
+            eff_bytes,
+            eff_threads,
+        )
+        .map_err(lab_err)?;
     let request = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
         dates: parsed_dates,
         instruments,

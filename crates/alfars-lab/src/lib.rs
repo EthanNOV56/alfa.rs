@@ -47,6 +47,7 @@ pub use execution::t2_weights::{
 pub use factors::corr::{
     FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix,
 };
+pub use factors::matrix::{ChunkedFactorEvalOptions, ChunkedFactorEvalOutcome};
 pub use governance::declarative_warehouse::{
     DeclarativeAliasRecord, DeclarativeBatchOptions, DeclarativeCandidateInput,
     DeclarativeDisposition, DeclarativeFactorBatchReport, DeclarativeFactorHistory,
@@ -65,7 +66,7 @@ pub use governance::trial_ledger::{
 };
 pub use modeling::ml_bundle::{
     BundleTransform, DesensitizedExportRequest, DesensitizedExportResult, DesensitizedImportResult,
-    export_desensitized_bundle, import_desensitized_predictions,
+    LabDesensitizedBundleRequest, export_desensitized_bundle, import_desensitized_predictions,
     import_desensitized_predictions_npy, import_desensitized_predictions_npy_bytes,
     verify_desensitized_bundle_dir,
 };
@@ -82,8 +83,9 @@ pub use session::runtime::{
     ReleaseStepKind, RollbackPlan, StepStatus, TelemetryEvent, TelemetryKind, WatchdogReport,
 };
 pub use session::{
-    AlfarsLab, CachedPostprocessContext, DirectLabBuildResult, DynamicUniverseDef, IndustrySpec,
-    SessionCachedMarket, SessionCachedPostprocess, SessionSourceDigestCache,
+    AlfarsLab, CachedPostprocessContext, DirectLabBuildResult, DynamicUniverseDef,
+    InMemoryLabState, IndustrySpec, SessionCachedMarket, SessionCachedPostprocess,
+    SessionSourceDigestCache,
 };
 
 /// Crate-internal streaming SHA-256 wrapper delegating strictly to L0a `Sha256Sink`

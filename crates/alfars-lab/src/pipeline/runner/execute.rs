@@ -24,7 +24,7 @@ use super::helpers::{
 use super::types::{
     PipelineModelOutput, PipelineRunOptions, PipelineRunOutcome, PipelineSignalOutput,
     funnel_row_from_report, now_rfc3339_utc, resolve_backtest_window_pure,
-    resolve_blend_weights_vec, resolve_req_contract_multipliers_pure,
+    resolve_blend_weights_vec,
 };
 use crate::data::factor_record::FactorValueRecord;
 use crate::error::LabError;
@@ -596,8 +596,7 @@ impl PipelineRunner {
                     book_cfg.clone()
                 };
                 let sig_input = signal.to_research_signal_input(lab, &models_ordered)?;
-                let contract_multipliers = resolve_req_contract_multipliers_pure(
-                    lab,
+                let contract_multipliers = lab.resolve_contract_multipliers_for_request(
                     &exec_spec.contract_multiplier,
                     &sig_input.dates,
                     &sig_input.symbols,
@@ -734,8 +733,7 @@ impl PipelineRunner {
                     skip_rebalance =
                         skip_rebalance.map(|v| v.get(i0..=i1).unwrap_or_default().to_vec());
                 }
-                let contract_multipliers = resolve_req_contract_multipliers_pure(
-                    lab,
+                let contract_multipliers = lab.resolve_contract_multipliers_for_request(
                     &exec_spec.contract_multiplier,
                     &dates,
                     &symbols,
@@ -834,8 +832,7 @@ impl PipelineRunner {
                     },
                 );
                 let sizing_val = parse_explicit_sizing(eff_sizing_str)?;
-                let contract_multipliers = resolve_req_contract_multipliers_pure(
-                    lab,
+                let contract_multipliers = lab.resolve_contract_multipliers_for_request(
                     &exec_spec.contract_multiplier,
                     &dates,
                     &sig.symbols,

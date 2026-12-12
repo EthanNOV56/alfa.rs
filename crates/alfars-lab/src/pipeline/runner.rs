@@ -3,6 +3,7 @@
 //! (`ADR-020`).
 
 mod audit;
+mod batch;
 mod execute;
 mod helpers;
 mod live;
@@ -11,6 +12,10 @@ mod pseudo_prod;
 mod pseudo_types;
 mod types;
 
+pub use batch::{
+    ParityAuditOptions, ParityAuditOutcome, PipelineBatchEntry, PipelineBatchOptions,
+    PipelineBatchOutcome,
+};
 pub use execute::{PipelineRunner, pipeline_signal_opt_fingerprint};
 pub use helpers::{
     DetailedMatrixCompare, DetailedUniverseCompare, ExternalFactorPanel, FunnelRow,

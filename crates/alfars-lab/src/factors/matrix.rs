@@ -1,11 +1,13 @@
 //! Parallel multi-factor matrix evaluation, dynamic PIT universe masks, and
 //! raw expression parity evaluation (`ADR-020`).
 
+mod chunked;
 mod eval;
 mod raw;
 mod types;
 mod universe;
 
+pub use chunked::{ChunkedFactorEvalOptions, ChunkedFactorEvalOutcome};
 pub use eval::run_factor_matrix;
 pub(crate) use raw::eval_lagged_expr_aligned;
 pub use raw::{

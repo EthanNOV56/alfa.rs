@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, Timestamp, TradingDate};
+use alfars_data::panel::dataspec::{
+    DataSpec, DataTable, InMemoryEnvOptions, epoch_days_to_naive_date, naive_date_to_epoch_days,
+};
 use alfars_persistence::{CheckpointStore, PersistenceStore, ResearchLocalPersistenceStore};
 use alfars_risk::{DailyStyleDeclaration, DailyStyleReport, PureStylePortfolioReport};
+use chrono::NaiveDate;
 
 use crate::data::data_env::LabDataEnv;
 use crate::data::panel_lineage::MarketRolePanel;
@@ -41,6 +45,116 @@ pub struct DynamicUniverseDef {
     pub name: String,
     pub expr: String,
     pub parent: Option<String>,
+}
+
+/// Retained in-memory `DataTable` + environment options owned by direct-booted
+/// `AlfarsLab` sessions (`from_parquet_direct`, `from_data_table`, `from_data_spec_direct`).
+#[derive(Clone)]
+pub struct InMemoryLabState {
+    pub table: Arc<DataTable>,
+    pub table_generation: u64,
+    pub env_opts: InMemoryEnvOptions,
+    pub physical_date_col: String,
+    pub physical_symbol_col: Option<String>,
+    /// Full static exchange trading calendar (sorted epoch-days) retained across
+    /// truncation so `cal_trading_days_between` resolves post-cutoff maturity dates (`AF-066`).
+    pub full_calendar_days: Option<Arc<[i32]>>,
+}
+
+/// Pure-Rust `DataSpec` origin metadata retained by `AlfarsLab::from_data_spec_direct`
+/// so physical truncation re-materializes PIT joins cleanly from scratch at `t_star`.
+#[derive(Clone)]
+pub(crate) struct DataSpecOrigin {
+    pub(crate) spec: DataSpec,
+    pub(crate) warmup_start: Option<NaiveDate>,
+    pub(crate) market: String,
+    pub(crate) scope: String,
+}
+
+/// Physically filter an in-memory `DataTable` to rows with `warmup_start <= date <= cutoff`.
+pub fn filter_table_by_date_bounds(
+    table: DataTable,
+    date_col: &str,
+    warmup_start: Option<NaiveDate>,
+    cutoff: Option<NaiveDate>,
+) -> DataTable {
+    if table.is_empty() || (warmup_start.is_none() && cutoff.is_none()) {
+        return table;
+    }
+    let Some(col) = table.column(date_col) else {
+        return table;
+    };
+    let (days, valid) = col.to_date32();
+    let lo = warmup_start.map(naive_date_to_epoch_days);
+    let hi = cutoff.map(naive_date_to_epoch_days);
+    let mut all_keep = true;
+    let mut keep = Vec::with_capacity(days.len());
+    for (&day, &is_valid) in days.iter().zip(valid.iter()) {
+        let ok = is_valid != 0 && lo.is_none_or(|m| day >= m) && hi.is_none_or(|c| day <= c);
+        if !ok {
+            all_keep = false;
+        }
+        keep.push(ok);
+    }
+    if all_keep {
+        table
+    } else {
+        table.filter_mask(&keep)
+    }
+}
+
+/// Compute the effective/clamped `(start, end)` data range for an in-memory `DataTable`
+/// (`AF-140` / `AF-141`).
+pub(crate) fn compute_effective_data_range(
+    table: &DataTable,
+    physical_date_col: &str,
+    requested: Option<(NaiveDate, NaiveDate)>,
+    cutoff: Option<NaiveDate>,
+) -> Option<(NaiveDate, NaiveDate)> {
+    let (first_avail, last_avail): (Option<NaiveDate>, Option<NaiveDate>) =
+        if let Some(date_col) = table.column(physical_date_col) {
+            let (days, valid) = date_col.to_date32();
+            let cutoff_day = cutoff.map(naive_date_to_epoch_days);
+            let mut min_d: Option<i32> = None;
+            let mut max_d: Option<i32> = None;
+            for (&d, &m) in days.iter().zip(valid.iter()) {
+                if m == 0 || d < 0 {
+                    continue;
+                }
+                if let Some(c) = cutoff_day
+                    && d > c
+                {
+                    continue;
+                }
+                min_d = Some(min_d.map_or(d, |cur| cur.min(d)));
+                max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
+            }
+            (
+                min_d.and_then(epoch_days_to_naive_date),
+                max_d.and_then(epoch_days_to_naive_date),
+            )
+        } else {
+            (None, None)
+        };
+
+    match requested {
+        Some((start, end)) => {
+            let clamped_end = if let Some(last) = last_avail {
+                if cutoff.is_none_or(|c| end <= c) && end > last && start <= last {
+                    last
+                } else {
+                    end
+                }
+            } else {
+                end
+            };
+            Some((start, clamped_end))
+        }
+        None => match (first_avail, last_avail) {
+            (Some(first), Some(last)) => Some((first, last)),
+            _ => None,
+        },
+    }
 }
 
 /// Industry neutralization level shared across `factor_cache`, `factor_postprocess`,

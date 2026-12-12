@@ -624,6 +624,38 @@ impl AlfarsLab {
         Some(chain)
     }
 
+    /// Return all registered dynamic field universes in parent-before-child topological order.
+    pub(crate) fn field_universes_topo_ordered(&self) -> Vec<DynamicUniverseDef> {
+        let mut pending: Vec<&DynamicUniverseDef> = self.field_universes.values().collect();
+        let mut emitted: HashSet<&str> = HashSet::with_capacity(pending.len());
+        let mut ordered = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let mut progressed = false;
+            let mut next_pending = Vec::new();
+            for def in pending {
+                let ready = def
+                    .parent
+                    .as_deref()
+                    .is_none_or(|p| emitted.contains(p) || !self.field_universes.contains_key(p));
+                if ready {
+                    emitted.insert(def.name.as_str());
+                    ordered.push(def.clone());
+                    progressed = true;
+                } else {
+                    next_pending.push(def);
+                }
+            }
+            if !progressed {
+                for def in next_pending {
+                    ordered.push(def.clone());
+                }
+                break;
+            }
+            pending = next_pending;
+        }
+        ordered
+    }
+
     pub fn estimated_panel_dims(&self) -> (usize, usize) {
         let Some(env) = self.data_env.as_ref() else {
             return (0, 0);

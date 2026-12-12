@@ -19,27 +19,21 @@ use alfars_data::panel::dataspec::{
     DataTable, InMemoryEnvOptions, TableSource, left_join_sidecar_table, load_calendar_dates,
     load_table_raw, naive_date_to_epoch_days, normalize_path,
 };
-use alfars_lab::AlfarsLab;
 use alfars_lab::data::{DirectLabOptions, SidecarJoinInput};
+use alfars_lab::pipeline::runner::filter_table_by_date_bounds;
+use alfars_lab::{AlfarsLab, InMemoryLabState};
 
 use super::arrow_bridge::py_to_record_batch;
 use super::conversions::{lab_err, normalize_naive_date};
 use super::dataspec::PyDataSpec;
-use super::lab::{LabSessionState, LabSourceMeta, PyLab, checked_lab};
+use super::lab::{LabSessionState, PyLab, checked_lab};
 
-/// Retained in-memory table + environment options for direct-booted Labs.
-///
-/// Enables zero-disk `lab.data.attach(...)` and zero-disk `lab.audit_truncation(...)`.
-#[derive(Clone)]
-pub(super) struct InMemoryLabState {
-    pub(super) table: Arc<DataTable>,
-    pub(super) table_generation: u64,
-    pub(super) env_opts: InMemoryEnvOptions,
-    pub(super) physical_date_col: String,
-    pub(super) physical_symbol_col: Option<String>,
-    /// Full static exchange trading calendar (sorted epoch-days) retained across
-    /// truncation so `cal_trading_days_between` resolves post-cutoff maturity dates (AF-066).
-    pub(super) full_calendar_days: Option<Arc<[i32]>>,
+fn lab_data_range_naive(lab: &AlfarsLab) -> Option<(NaiveDate, NaiveDate)> {
+    lab.data_range().and_then(|dr| {
+        let s = NaiveDate::try_from(dr.start()).ok()?;
+        let e = NaiveDate::try_from(dr.end()).ok()?;
+        Some((s, e))
+    })
 }
 
 fn naive_dates_to_epoch_arc(dates: &[NaiveDate]) -> Option<Arc<[i32]>> {
@@ -279,37 +273,6 @@ fn extract_sidecars(
     Ok(out)
 }
 
-fn filter_table_by_date_bounds(
-    table: DataTable,
-    date_col: &str,
-    warmup_start: Option<NaiveDate>,
-    cutoff: Option<NaiveDate>,
-) -> DataTable {
-    if table.is_empty() || (warmup_start.is_none() && cutoff.is_none()) {
-        return table;
-    }
-    let Some(col) = table.column(date_col) else {
-        return table;
-    };
-    let (days, valid) = col.to_date32();
-    let lo = warmup_start.map(naive_date_to_epoch_days);
-    let hi = cutoff.map(naive_date_to_epoch_days);
-    let mut all_keep = true;
-    let mut keep = Vec::with_capacity(days.len());
-    for (&day, &is_valid) in days.iter().zip(valid.iter()) {
-        let ok = is_valid != 0 && lo.is_none_or(|m| day >= m) && hi.is_none_or(|c| day <= c);
-        if !ok {
-            all_keep = false;
-        }
-        keep.push(ok);
-    }
-    if all_keep {
-        table
-    } else {
-        table.filter_mask(&keep)
-    }
-}
-
 fn detect_physical_date_col(
     table: &DataTable,
     rename: Option<&BTreeMap<String, String>>,
@@ -331,61 +294,6 @@ fn detect_physical_date_col(
         Some("date".to_string())
     } else {
         None
-    }
-}
-
-/// Compute the exact effective/clamped `data_range` applied by `AlfarsLab::from_data_table`
-/// (`AF-140` / `AF-141`) so `LabSessionState.data_range`, `lab.data_range`, `audit_truncation`,
-/// and `FactorRun` always stay synchronized.
-fn compute_effective_data_range(
-    table: &DataTable,
-    physical_date_col: &str,
-    requested: Option<(NaiveDate, NaiveDate)>,
-    cutoff: Option<NaiveDate>,
-) -> Option<(NaiveDate, NaiveDate)> {
-    let (first_avail, last_avail): (Option<NaiveDate>, Option<NaiveDate>) =
-        if let Some(date_col) = table.column(physical_date_col) {
-            let (days, valid) = date_col.to_date32();
-            let cutoff_day = cutoff.map(naive_date_to_epoch_days);
-            let mut min_d: Option<i32> = None;
-            let mut max_d: Option<i32> = None;
-            for (&d, &m) in days.iter().zip(valid.iter()) {
-                if m == 0 || d < 0 {
-                    continue;
-                }
-                if let Some(c) = cutoff_day
-                    && d > c
-                {
-                    continue;
-                }
-                min_d = Some(min_d.map_or(d, |cur| cur.min(d)));
-                max_d = Some(max_d.map_or(d, |cur| cur.max(d)));
-            }
-            (
-                min_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
-                max_d.and_then(alfars_data::panel::dataspec::epoch_days_to_naive_date),
-            )
-        } else {
-            (None, None)
-        };
-
-    match requested {
-        Some((start, end)) => {
-            let clamped_end = if let Some(last) = last_avail {
-                if cutoff.is_none_or(|c| end <= c) && end > last && start <= last {
-                    last
-                } else {
-                    end
-                }
-            } else {
-                end
-            };
-            Some((start, clamped_end))
-        }
-        None => match (first_avail, last_avail) {
-            (Some(first), Some(last)) => Some((first, last)),
-            _ => None,
-        },
     }
 }
 
@@ -446,16 +354,16 @@ pub(super) fn from_parquet_direct_impl(
     let sidecar_inputs = extract_sidecars(py, sidecars)?;
 
     let env_opts = InMemoryEnvOptions {
-        symbols: sym_vec.clone(),
-        fields: field_vec.clone(),
-        rename: rename_map.clone(),
-        aliases: aliases_map.clone(),
+        symbols: sym_vec,
+        fields: field_vec,
+        rename: rename_map,
+        aliases: aliases_map,
         calendar_source: cal_path.clone(),
         calendar_dates: None,
-        custom_fields: custom_vec.clone(),
+        custom_fields: custom_vec,
         allow_custom_fields,
-        market: market.clone(),
-        scope: scope.clone(),
+        market,
+        scope,
         precomputed_symbols: None,
         cutoff: norm_cutoff,
     };
@@ -463,7 +371,6 @@ pub(super) fn from_parquet_direct_impl(
         env_opts: env_opts.clone(),
         data_range: norm_range,
     };
-    let pkeys_for_meta = pkeys_vec.clone().unwrap_or_default();
 
     let mut built = py
         .detach(|| {
@@ -489,38 +396,20 @@ pub(super) fn from_parquet_direct_impl(
         built.lab.full_trading_calendar_days()
     };
 
-    let date_col = built.meta.physical_date_col.clone();
-    let eff_session_range =
-        compute_effective_data_range(&built.table, &date_col, norm_range, norm_cutoff);
-    let state = InMemoryLabState {
+    let eff_session_range = lab_data_range_naive(&built.lab);
+    built.lab.set_in_memory_state(InMemoryLabState {
         table: built.table,
         table_generation: 0,
         env_opts,
-        physical_date_col: date_col.clone(),
-        physical_symbol_col: built.meta.physical_symbol_col.clone(),
+        physical_date_col: built.meta.physical_date_col,
+        physical_symbol_col: built.meta.physical_symbol_col,
         full_calendar_days,
-    };
+    });
     let session = LabSessionState {
         data_range: eff_session_range,
-        source_meta: Some(LabSourceMeta {
-            path: Some(resolved_path.to_string_lossy().to_string()),
-            date_col,
-            fields: field_vec,
-            rename: rename_map,
-            aliases: aliases_map,
-            calendar_source: cal_path.map(|p| p.to_string_lossy().to_string()),
-            partition_keys: pkeys_for_meta,
-            custom_fields: custom_vec,
-            allow_custom_fields,
-            market,
-            scope,
-            warmup_start: norm_warmup,
-        }),
         ..LabSessionState::default()
     };
-    Ok(PyLab::from_inner_with_mem_and_session(
-        built.lab, state, session,
-    ))
+    Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,16 +466,16 @@ pub(super) fn from_dataframe_direct_impl(
     let sidecar_inputs = extract_sidecars(py, sidecars)?;
 
     let env_opts = InMemoryEnvOptions {
-        symbols: sym_vec.clone(),
+        symbols: sym_vec,
         fields: None,
         rename: rename_map.clone(),
         aliases: aliases_map.clone(),
         calendar_source: None,
         calendar_dates: cal_dates,
-        custom_fields: custom_vec.clone(),
+        custom_fields: custom_vec,
         allow_custom_fields,
-        market: market.clone(),
-        scope: scope.clone(),
+        market,
+        scope,
         precomputed_symbols: None,
         cutoff: norm_cutoff,
     };
@@ -594,8 +483,8 @@ pub(super) fn from_dataframe_direct_impl(
         env_opts: env_opts.clone(),
         data_range: norm_range,
     };
-    let rename_for_thread = rename_map.clone();
-    let aliases_for_thread = aliases_map.clone();
+    let rename_for_thread = rename_map;
+    let aliases_for_thread = aliases_map;
 
     let mut built = py
         .detach(move || {
@@ -637,39 +526,20 @@ pub(super) fn from_dataframe_direct_impl(
             .set_static_calendar_days(full_calendar_days.clone());
     }
     let eff_full_cal = full_calendar_days.or_else(|| built.lab.full_trading_calendar_days());
-
-    let date_col = built.meta.physical_date_col.clone();
-    let eff_session_range =
-        compute_effective_data_range(&built.table, &date_col, norm_range, norm_cutoff);
-    let state = InMemoryLabState {
+    let eff_session_range = lab_data_range_naive(&built.lab);
+    built.lab.set_in_memory_state(InMemoryLabState {
         table: built.table,
         table_generation: 0,
         env_opts,
-        physical_date_col: date_col.clone(),
-        physical_symbol_col: built.meta.physical_symbol_col.clone(),
+        physical_date_col: built.meta.physical_date_col,
+        physical_symbol_col: built.meta.physical_symbol_col,
         full_calendar_days: eff_full_cal,
-    };
+    });
     let session = LabSessionState {
         data_range: eff_session_range,
-        source_meta: Some(LabSourceMeta {
-            path: None,
-            date_col,
-            fields: None,
-            rename: rename_map,
-            aliases: aliases_map,
-            calendar_source: None,
-            partition_keys: Vec::new(),
-            custom_fields: custom_vec,
-            allow_custom_fields,
-            market,
-            scope,
-            warmup_start: norm_warmup,
-        }),
         ..LabSessionState::default()
     };
-    Ok(PyLab::from_inner_with_mem_and_session(
-        built.lab, state, session,
-    ))
+    Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -701,7 +571,7 @@ pub(super) fn from_data_spec_direct_impl(
         Some(v) => Some(normalize_path(&v.extract::<PathBuf>()?)),
     };
 
-    let (built, avail_dates, _avail_syms, _cache_hit) = py
+    let (built, _avail_dates, _avail_syms, _cache_hit) = py
         .detach(|| {
             AlfarsLab::from_data_spec_direct(
                 &rust_spec,
@@ -715,105 +585,7 @@ pub(super) fn from_data_spec_direct_impl(
         })
         .map_err(map_direct_lab_err)?;
 
-    // AF-041: keep session.data_range synchronized with the clamped/defaulted range set on built.lab
-    let first_avail = avail_dates
-        .first()
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-    let last_avail = avail_dates
-        .last()
-        .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
-    let eff_session_range = match norm_range {
-        Some((start, end)) => {
-            let clamped_end = if let Some(last) = last_avail {
-                if norm_cutoff.is_none_or(|c| end <= c) && end > last && start <= last {
-                    last
-                } else {
-                    end
-                }
-            } else {
-                end
-            };
-            Some((start, clamped_end))
-        }
-        None => match (first_avail, last_avail) {
-            (Some(first), Some(last)) => Some((first, last)),
-            _ => None,
-        },
-    };
-
-    let date_col = built.meta.physical_date_col.clone();
-
-    let mut rename_opt = if rust_spec.rename.is_empty() {
-        None
-    } else {
-        Some(rust_spec.rename.clone())
-    };
-    let mut aliases_opt = if rust_spec.aliases.is_empty() {
-        None
-    } else {
-        Some(rust_spec.aliases.clone())
-    };
-    let has_key_rename = rename_opt
-        .as_ref()
-        .is_some_and(|m| m.values().any(|v| v.as_str() == "symbol"));
-    let has_date_rename = rename_opt
-        .as_ref()
-        .is_some_and(|m| m.values().any(|v| v.as_str() == "trade_date"));
-    if let Some(ref mut rm) = rename_opt {
-        if !has_key_rename
-            && !matches!(
-                rust_spec.primary.key.as_str(),
-                "ts_code" | "symbol" | "code"
-            )
-        {
-            rm.entry(rust_spec.primary.key.clone())
-                .or_insert_with(|| "symbol".to_string());
-        }
-        if !has_date_rename && !matches!(rust_spec.primary.date_col.as_str(), "trade_date" | "date")
-        {
-            rm.entry(rust_spec.primary.date_col.clone())
-                .or_insert_with(|| "trade_date".to_string());
-        }
-    } else {
-        if !matches!(
-            rust_spec.primary.key.as_str(),
-            "ts_code" | "symbol" | "code"
-        ) {
-            aliases_opt
-                .get_or_insert_with(BTreeMap::new)
-                .entry(rust_spec.primary.key.clone())
-                .or_insert_with(|| "symbol".to_string());
-        }
-        if !matches!(rust_spec.primary.date_col.as_str(), "trade_date" | "date") {
-            aliases_opt
-                .get_or_insert_with(BTreeMap::new)
-                .entry(rust_spec.primary.date_col.clone())
-                .or_insert_with(|| "trade_date".to_string());
-        }
-    }
-    let env_opts = InMemoryEnvOptions {
-        symbols: rust_spec.symbols.clone(),
-        fields: None,
-        rename: rename_opt,
-        aliases: aliases_opt,
-        calendar_source: None,
-        calendar_dates: None,
-        custom_fields: rust_spec.custom_fields.clone(),
-        allow_custom_fields: rust_spec.allow_custom_fields,
-        market: market.clone(),
-        scope: scope.clone(),
-        precomputed_symbols: None,
-        cutoff: norm_cutoff,
-    };
-    let full_calendar_days = built.lab.full_trading_calendar_days();
-    let state = InMemoryLabState {
-        table: built.table,
-        table_generation: 0,
-        env_opts,
-        physical_date_col: date_col.clone(),
-        physical_symbol_col: built.meta.physical_symbol_col.clone(),
-        full_calendar_days,
-    };
+    let eff_session_range = lab_data_range_naive(&built.lab);
     let mut field_universes = BTreeMap::new();
     let mut universe_specs = BTreeMap::new();
     for u in &rust_spec.universes {
@@ -824,32 +596,14 @@ pub(super) fn from_data_spec_direct_impl(
         data_range: eff_session_range,
         field_universes,
         universe_specs,
-        source_meta: Some(LabSourceMeta {
-            path: None,
-            date_col,
-            fields: None,
-            rename: None,
-            aliases: None,
-            calendar_source: None,
-            partition_keys: Vec::new(),
-            custom_fields: None,
-            allow_custom_fields: rust_spec.allow_custom_fields,
-            market,
-            scope,
-            warmup_start: norm_warmup,
-        }),
-        data_spec_py: Some(spec.clone().unbind()),
         ..LabSessionState::default()
     };
-    Ok(PyLab::from_inner_with_mem_and_session(
-        built.lab, state, session,
-    ))
+    Ok(PyLab::from_inner_with_session(built.lab, session))
 }
 
 pub(super) fn attach_sidecar_direct_impl(
     py: Python<'_>,
     lab_mutex: &Mutex<AlfarsLab>,
-    state_mutex: &Mutex<Option<InMemoryLabState>>,
     source: &Bound<'_, PyAny>,
     on: Option<&Bound<'_, PyAny>>,
     fields: Option<&Bound<'_, PyAny>>,
@@ -868,134 +622,30 @@ pub(super) fn attach_sidecar_direct_impl(
     };
     let fields_vec = extract_opt_str_vec(fields, "fields")?;
     let aliases_map = extract_opt_str_map(aliases, "aliases")?;
-
     let side_table = coerce_py_source_to_table(py, source)?;
 
-    let mut state_guard = state_mutex
-        .lock()
-        .map_err(|_| PyRuntimeError::new_err("in-memory state lock poisoned"))?;
-    let Some(ref mut st) = *state_guard else {
-        return Err(PyRuntimeError::new_err(
-            "lab.data.attach() requires a Lab built via AlfarsLab.from_parquet(...) or AlfarsLab.from_dataframe(...)",
-        ));
-    };
-
-    let (joined, attached_cols) = left_join_sidecar_table(
-        &st.table,
+    let mut lab = checked_lab(lab_mutex)?;
+    lab.attach_sidecar_table(
         &side_table,
         &on_vec,
         fields_vec.as_deref(),
         aliases_map.as_ref(),
     )
-    .map_err(map_data_err)?;
-
-    let mut new_opts = st.env_opts.clone();
-    if !new_opts.allow_custom_fields {
-        let mut merged = new_opts.custom_fields.clone().unwrap_or_default();
-        for c in &attached_cols {
-            if !merged.contains(c) {
-                merged.push(c.clone());
-            }
-        }
-        new_opts.custom_fields = Some(merged);
-    }
-    if let Some(ref mut flds) = new_opts.fields {
-        for c in &attached_cols {
-            if !flds.contains(c) {
-                flds.push(c.clone());
-            }
-        }
-    }
-    if let Some(ref mut ren) = new_opts.rename {
-        for c in &attached_cols {
-            ren.entry(c.clone()).or_insert_with(|| c.clone());
-        }
-    }
-    if new_opts.custom_fields.is_none() {
-        new_opts.allow_custom_fields = true;
-    }
-
-    let joined_arc = Arc::new(joined);
-    let mut lab = checked_lab(lab_mutex)?;
-    lab.rebind_data_table(Arc::clone(&joined_arc), &new_opts)
-        .map_err(map_direct_lab_err)?;
-
-    st.table = joined_arc;
-    st.table_generation = st.table_generation.wrapping_add(1);
-    st.env_opts = new_opts;
-    Ok(attached_cols)
+    .map_err(map_direct_lab_err)
 }
 
 /// Clone an in-memory direct-booted Lab physically truncated at `date <= t_star`
-/// (with `symbols` re-discovered solely from `<= t_star` rows and calendar truncated to `<= t_star`),
-/// completely in memory with ZERO temporary Parquet files!
+/// completely in memory via `AlfarsLab::clone_truncated_in_memory`.
 pub(super) fn clone_truncated_in_memory_impl(
-    state: &InMemoryLabState,
+    lab: &AlfarsLab,
     t_star: NaiveDate,
 ) -> Result<PyLab, PyErr> {
-    let trunc_table = filter_table_by_date_bounds(
-        (*state.table).clone(),
-        &state.physical_date_col,
-        None,
-        Some(t_star),
-    );
-    if trunc_table.is_empty() {
-        return Err(PyValueError::new_err(format!(
-            "physical truncation at {t_star} produced 0 rows"
-        )));
-    }
-
-    let mut trunc_opts = state.env_opts.clone();
-    // Re-discover symbols solely from rows <= t_star (zero future-symbol leakage!)
-    trunc_opts.symbols = None;
-    trunc_opts.precomputed_symbols = None;
-    trunc_opts.cutoff = Some(t_star);
-
-    // Physically truncate calendar to <= t_star too
-    if let Some(ref cal_path) = trunc_opts.calendar_source {
-        let cal_src = TableSource::new(cal_path);
-        let cal_dates = load_calendar_dates(&cal_src, Some(t_star)).map_err(map_data_err)?;
-        trunc_opts.calendar_source = None;
-        trunc_opts.calendar_dates = Some(cal_dates);
-    } else if let Some(ref cal_dates) = trunc_opts.calendar_dates {
-        trunc_opts.calendar_dates =
-            Some(cal_dates.iter().copied().filter(|&d| d <= t_star).collect());
-    }
-
-    let mut built = AlfarsLab::from_data_table(
-        trunc_table,
-        DirectLabOptions {
-            env_opts: trunc_opts.clone(),
-            data_range: None,
-        },
-    )
-    .map_err(map_direct_lab_err)?;
-
-    if state.full_calendar_days.is_some() {
-        built
-            .lab
-            .set_static_calendar_days(state.full_calendar_days.clone());
-    }
-
-    let eff_session_range = compute_effective_data_range(
-        &built.table,
-        &built.meta.physical_date_col,
-        None,
-        Some(t_star),
-    );
-    let new_state = InMemoryLabState {
-        table: built.table,
-        table_generation: 0,
-        env_opts: trunc_opts,
-        physical_date_col: built.meta.physical_date_col,
-        physical_symbol_col: built.meta.physical_symbol_col,
-        full_calendar_days: state.full_calendar_days.clone(),
-    };
+    let (trunc_lab, eff_session_range) = lab
+        .clone_truncated_in_memory(t_star)
+        .map_err(map_direct_lab_err)?;
     let session = LabSessionState {
         data_range: eff_session_range,
         ..LabSessionState::default()
     };
-    Ok(PyLab::from_inner_with_mem_and_session(
-        built.lab, new_state, session,
-    ))
+    Ok(PyLab::from_inner_with_session(trunc_lab, session))
 }

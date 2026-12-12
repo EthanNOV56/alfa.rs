@@ -552,16 +552,25 @@ def test_repo_policy_covers_all_21_crates() -> None:
     lab_forbid = set(
         cfg["architecture"]["legacy_forbid_inherent_impls"]["crates/alfars-lab/src/legacy"]
     )
-    assert len(lab_forbid) == 201
+    assert len(lab_forbid) == 210
     assert {
         "AlfarsLab",
+        "ChunkedFactorEvalOptions",
+        "ChunkedFactorEvalOutcome",
         "EvaluatedResearchLabel",
         "FactorValueRecord",
         "FactorPanelLineage",
+        "InMemoryLabState",
         "LabDataEnv",
+        "LabDesensitizedBundleRequest",
         "LabError",
         "LabelMissingKind",
         "LabelPanelEvidence",
+        "ParityAuditOptions",
+        "ParityAuditOutcome",
+        "PipelineBatchEntry",
+        "PipelineBatchOptions",
+        "PipelineBatchOutcome",
         "PipelineRunner",
         "ResearchBundleError",
         "StratLgbmResearch",

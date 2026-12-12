@@ -82,36 +82,8 @@ pub(crate) fn eval_factor_inner(
     }
 }
 
-/// Return `true` when `err` is a Lab-level configuration, precondition, or causality
-/// failure that applies to the entire `eval_many` call rather than a single candidate's
-/// expression, so it must be raised immediately even when `strict == false` (`AF-138`).
-fn is_lab_precondition_error(err: &LabError) -> bool {
-    match err {
-        LabError::Lookahead { .. }
-        | LabError::Universe { .. }
-        | LabError::GateBlocked { .. }
-        | LabError::RecoveryRequired { .. }
-        | LabError::ResourceLimit { .. } => true,
-        LabError::Internal(msg) => {
-            msg.contains("set_cutoff")
-                || msg.contains("research cutoff")
-                || msg.contains("research epoch")
-                || msg.contains("set_data_range")
-                || msg.contains("data_range")
-                || msg.contains("N-16")
-                || msg.contains("configured data environment")
-                || msg.contains("Lab is closed")
-                || msg.contains("factor matrix market must be")
-                || msg.contains("factor matrix frequency")
-                || msg.contains("duplicate candidate key")
-                || msg.contains("candidate key must be non-empty")
-                || msg.contains("has an empty name")
-                || msg.contains("mask expression")
-                || msg.contains("window start > end")
-        }
-        _ => false,
-    }
-}
+type ChunkedEvalRecord = (String, alfars_lab::FactorValueRecord, Option<Vec<String>>);
+type ChunkedEvalBatch = (alfars_lab::ChunkedFactorEvalOutcome, Vec<ChunkedEvalRecord>);
 
 fn map_factor_matrix_err(err: LabError) -> PyErr {
     match err {
@@ -120,19 +92,9 @@ fn map_factor_matrix_err(err: LabError) -> PyErr {
     }
 }
 
-fn strict_eval_many_err(errs: &[(String, String)]) -> PyErr {
-    let detail = errs
-        .iter()
-        .map(|(k, msg)| format!("{k:?}: {msg}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    PyValueError::new_err(format!(
-        "eval_many(strict=True) failed for {} expression(s): {detail}",
-        errs.len()
-    ))
-}
-
-/// Shared internal helper: evaluate many Expr DSL expressions in field-subset chunks.
+/// Shared internal helper: evaluate many Expr DSL expressions in field-subset chunks,
+/// delegating budget-aware chunk planning & fault-isolation retry to
+/// `AlfarsLab::eval_factors_chunked`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_factors_inner(
     py: Python<'_>,
@@ -164,14 +126,13 @@ pub(crate) fn eval_factors_inner(
     for (_, expr) in &items {
         alfars_lab::factors::matrix::reject_label_only_ops(expr).map_err(lab_err)?;
     }
-    let (eff_bytes, eff_threads, est_dims) = {
+    let (eff_bytes, eff_threads) = {
         let lab = checked_lab(&inner_arc)?;
         (
             max_bytes
                 .or_else(|| lab.budget_max_bytes())
                 .unwrap_or(8_589_934_592),
             max_threads.or_else(|| lab.budget_max_threads()),
-            lab.estimated_panel_dims(),
         )
     };
     let candidates: Vec<alfars_lab::factors::matrix::FactorMatrixCandidate> = items
@@ -188,256 +149,117 @@ pub(crate) fn eval_factors_inner(
             },
         )
         .collect();
-    let est_cells = (est_dims.0 as u64).saturating_mul(est_dims.1 as u64);
-    let max_union_fields = if est_cells > 0 {
-        let bytes_per_field = est_cells.saturating_mul(24).max(1);
-        let affordable = ((eff_bytes / 4) / bytes_per_field) as usize;
-        affordable.clamp(5, 64)
-    } else if eff_bytes >= 8_589_934_592 {
-        5
-    } else {
-        3
-    };
-    let default_chunk = if est_cells > 0 && est_cells <= 1_500_000 {
-        128
-    } else {
-        8
-    };
-    let chunk_size = batch_size.unwrap_or(default_chunk).clamp(1, 256);
-    let chunks =
-        alfars_lab::factors::matrix::plan_field_chunks(&candidates, max_union_fields, chunk_size);
-    let n_batches = chunks.len();
-    let factors_dict = if on_result.is_none() {
-        Some(PyDict::new(py))
-    } else {
-        None
-    };
-    let failures_dict = PyDict::new(py);
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
-    let mut retained_in_python_bytes: u64 = 0;
 
-    for chunk in chunks {
-        let inner = Arc::clone(&inner_arc);
-        let u_ref = universe.as_deref();
-        let m_ref = mask.as_deref();
-        let c_ref = cache_dir.as_deref();
-        type FactorChunkPair = (
-            Vec<(String, alfars_lab::FactorValueRecord)>,
-            Vec<(String, String)>,
-        );
-        let chunk_outcome: Result<FactorChunkPair, LabError> =
-            py.detach(|| -> PyResult<Result<FactorChunkPair, LabError>> {
-                let mut lab = checked_lab(&inner)?;
-                let request = alfars_lab::factors::matrix::FactorMatrixRequest {
-                    universe: u_ref,
-                    mask: m_ref,
-                    frequency: alfars_core::time::Frequency::D1,
-                    market,
-                    candidates: &chunk,
-                    max_task_allocation_bytes: eff_bytes,
-                    max_threads: eff_threads,
-                    cache_dir: c_ref,
-                    caller_retained_bytes: retained_in_python_bytes,
-                };
-                let mut produced = Vec::with_capacity(chunk.len());
-                match alfars_lab::factors::matrix::run_factor_matrix(
-                    &mut lab,
-                    &request,
-                    &mut |value| {
-                        produced.push((value.meta.key, value.record));
-                        Ok(())
-                    },
-                ) {
-                    Ok(outcome) => {
-                        let errs = outcome
-                            .failures
-                            .into_iter()
-                            .map(|f| (f.key, format!("[{}] {}", f.stage, f.message)))
-                            .collect();
-                        Ok(Ok((produced, errs)))
-                    }
-                    Err(err) => Ok(Err(err)),
-                }
-            })?;
-
-        let (produced, errs) = match chunk_outcome {
-            Ok(pair) => pair,
-            Err(err) if is_lab_precondition_error(&err) => {
-                return Err(map_factor_matrix_err(err));
-            }
-            Err(batch_err) if chunk.len() > 1 => {
-                let mut single_ok = Vec::new();
-                let mut single_err = Vec::new();
-                let mut single_ok_bytes: u64 = 0;
-                for cand in chunk {
-                    let single = [cand];
-                    let res = {
-                        let mut lab = checked_lab(&inner_arc)?;
-                        let request = alfars_lab::factors::matrix::FactorMatrixRequest {
-                            universe: universe.as_deref(),
-                            mask: mask.as_deref(),
-                            frequency: alfars_core::time::Frequency::D1,
-                            market,
-                            candidates: &single,
-                            max_task_allocation_bytes: eff_bytes,
-                            max_threads: eff_threads,
-                            cache_dir: cache_dir.as_deref(),
-                            caller_retained_bytes: retained_in_python_bytes
-                                .saturating_add(single_ok_bytes),
-                        };
-                        let mut out = Vec::with_capacity(1);
-                        match alfars_lab::factors::matrix::run_factor_matrix(
-                            &mut lab,
-                            &request,
-                            &mut |value| {
-                                out.push((value.meta.key, value.record));
-                                Ok(())
-                            },
-                        ) {
-                            Ok(outcome) => {
-                                let resolved: Vec<(
-                                    String,
-                                    alfars_lab::FactorValueRecord,
-                                    Option<Vec<String>>,
-                                )> = out
-                                    .into_iter()
-                                    .map(|(k, rec)| {
-                                        let syms =
-                                            alfars_lab::execution::t2_weights::resolve_symbols(
-                                                &lab,
-                                                rec.instruments(),
-                                            )
-                                            .ok();
-                                        (k, rec, syms)
-                                    })
-                                    .collect();
-                                Ok((resolved, outcome.failures))
-                            }
-                            Err(e) => Err(e),
-                        }
-                    };
-                    match res {
-                        Ok((mut out, fails)) => {
-                            if strict && !fails.is_empty() {
-                                let mapped: Vec<(String, String)> = fails
-                                    .into_iter()
-                                    .map(|f| (f.key, format!("[{}] {}", f.stage, f.message)))
-                                    .collect();
-                                return Err(strict_eval_many_err(&mapped));
-                            }
-                            if let Some(cb) = &on_result {
-                                for (key, record, syms) in out.drain(..) {
-                                    succeeded += 1;
-                                    let py_fac = Py::new(
-                                        py,
-                                        PyFactor {
-                                            inner: record,
-                                            symbols: syms,
-                                        },
-                                    )?;
-                                    cb.call1(py, (key, py_fac, py.None()))?;
-                                }
-                            } else {
-                                for (_, rec, _) in &out {
-                                    single_ok_bytes =
-                                        single_ok_bytes.saturating_add(rec.estimated_heap_bytes());
-                                }
-                                single_ok.extend(out.into_iter().map(|(k, r, _)| (k, r)));
-                            }
-                            for f in fails {
-                                single_err.push((f.key, format!("[{}] {}", f.stage, f.message)));
-                            }
-                        }
-                        Err(e) if is_lab_precondition_error(&e) => {
-                            return Err(map_factor_matrix_err(e));
-                        }
-                        Err(e) => {
-                            let key = single.first().map(|c| c.key.clone()).unwrap_or_default();
-                            let pair = (key, format!("{e:?}"));
-                            if strict {
-                                return Err(strict_eval_many_err(&[pair]));
-                            }
-                            single_err.push(pair);
-                        }
-                    }
-                }
-                let _ = batch_err;
-                (single_ok, single_err)
-            }
-            Err(e) => {
-                let errs: Vec<(String, String)> = chunk
-                    .into_iter()
-                    .map(|c| (c.key, format!("{e:?}")))
-                    .collect();
-                if strict {
-                    return Err(strict_eval_many_err(&errs));
-                }
-                (Vec::new(), errs)
-            }
+    if let Some(cb) = on_result {
+        // Streaming callback path: evaluate one budgeted chunk per lock acquisition so
+        // `cb` may safely re-enter `lab` (e.g. `lab.backtest_quantiles`) without deadlocking.
+        let chunks = {
+            let lab = checked_lab(&inner_arc)?;
+            lab.plan_budgeted_factor_chunks(&candidates, eff_bytes, batch_size)
         };
+        let n_batches = chunks.len();
+        let failures_dict = PyDict::new(py);
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
 
-        if strict && !errs.is_empty() {
-            return Err(strict_eval_many_err(&errs));
-        }
-
-        let resolved_symbols_list: Vec<Option<Vec<String>>> =
-            if let Some(first_prod) = produced.first() {
-                let lab = checked_lab(&inner_arc)?;
-                let first_insts = first_prod.1.instruments();
-                let shared_syms =
-                    alfars_lab::execution::t2_weights::resolve_symbols(&lab, first_insts).ok();
-                produced
-                    .iter()
-                    .map(|(_, record)| {
-                        if record.instruments() == first_insts {
-                            shared_syms.clone()
-                        } else {
-                            alfars_lab::execution::t2_weights::resolve_symbols(
-                                &lab,
-                                record.instruments(),
-                            )
-                            .ok()
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+        for chunk in chunks {
+            let chunk_opts = alfars_lab::ChunkedFactorEvalOptions {
+                universe: universe.as_deref(),
+                mask: mask.as_deref(),
+                market,
+                frequency: alfars_core::time::Frequency::D1,
+                max_bytes: eff_bytes,
+                max_threads: eff_threads,
+                cache_dir: cache_dir.as_deref(),
+                batch_size: Some(chunk.len()),
+                strict,
             };
-        for ((key, record), syms) in produced.into_iter().zip(resolved_symbols_list) {
-            succeeded += 1;
-            let rec_bytes = record.estimated_heap_bytes();
-            let py_fac = Py::new(
-                py,
-                PyFactor {
-                    inner: record,
-                    symbols: syms,
-                },
-            )?;
-            if let Some(cb) = &on_result {
+            let inner = Arc::clone(&inner_arc);
+            let (chunk_out, produced): ChunkedEvalBatch = py.detach(|| -> PyResult<_> {
+                let mut lab = checked_lab(&inner)?;
+                let mut records = Vec::with_capacity(chunk.len());
+                let out = lab
+                    .eval_factors_chunked(&chunk, &chunk_opts, &mut |key, record, syms| {
+                        let bytes = record.estimated_heap_bytes();
+                        records.push((key, record, syms));
+                        Ok(bytes)
+                    })
+                    .map_err(map_factor_matrix_err)?;
+                Ok((out, records))
+            })?;
+            for (key, record, syms) in produced {
+                succeeded += 1;
+                let py_fac = Py::new(
+                    py,
+                    PyFactor {
+                        inner: record,
+                        symbols: syms,
+                    },
+                )?;
                 cb.call1(py, (key, py_fac, py.None()))?;
-            } else if let Some(ref dict) = factors_dict {
-                retained_in_python_bytes = retained_in_python_bytes.saturating_add(rec_bytes);
-                dict.set_item(key, py_fac)?;
             }
-        }
-        for (key, err_msg) in errs {
-            failed += 1;
-            failures_dict.set_item(&key, &err_msg)?;
-            if let Some(cb) = &on_result {
+            for (key, err_msg) in chunk_out.failures {
+                failed += 1;
+                failures_dict.set_item(&key, &err_msg)?;
                 cb.call1(py, (key, py.None(), err_msg))?;
             }
         }
+
+        let out = PyDict::new(py);
+        out.set_item("failures", failures_dict)?;
+        out.set_item("succeeded", succeeded)?;
+        out.set_item("failed", failed)?;
+        out.set_item("batches", n_batches)?;
+        return Ok(out.into_any().unbind());
+    }
+
+    let opts = alfars_lab::ChunkedFactorEvalOptions {
+        universe: universe.as_deref(),
+        mask: mask.as_deref(),
+        market,
+        frequency: alfars_core::time::Frequency::D1,
+        max_bytes: eff_bytes,
+        max_threads: eff_threads,
+        cache_dir: cache_dir.as_deref(),
+        batch_size,
+        strict,
+    };
+    let (outcome, produced): ChunkedEvalBatch = py.detach(|| -> PyResult<_> {
+        let mut lab = checked_lab(&inner_arc)?;
+        let mut records = Vec::with_capacity(candidates.len());
+        let out = lab
+            .eval_factors_chunked(&candidates, &opts, &mut |key, record, syms| {
+                let bytes = record.estimated_heap_bytes();
+                records.push((key, record, syms));
+                Ok(bytes)
+            })
+            .map_err(map_factor_matrix_err)?;
+        Ok((out, records))
+    })?;
+
+    let factors_dict = PyDict::new(py);
+    for (key, record, syms) in produced {
+        let py_fac = Py::new(
+            py,
+            PyFactor {
+                inner: record,
+                symbols: syms,
+            },
+        )?;
+        factors_dict.set_item(key, py_fac)?;
+    }
+    let failures_dict = PyDict::new(py);
+    let failed = outcome.failures.len();
+    for (key, err_msg) in outcome.failures {
+        failures_dict.set_item(key, err_msg)?;
     }
 
     let out = PyDict::new(py);
-    if let Some(dict) = factors_dict {
-        out.set_item("factors", dict)?;
-    }
+    out.set_item("factors", factors_dict)?;
     out.set_item("failures", failures_dict)?;
-    out.set_item("succeeded", succeeded)?;
+    out.set_item("succeeded", outcome.succeeded)?;
     out.set_item("failed", failed)?;
-    out.set_item("batches", n_batches)?;
+    out.set_item("batches", outcome.n_batches)?;
     Ok(out.into_any().unbind())
 }
 
