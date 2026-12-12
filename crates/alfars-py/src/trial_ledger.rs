@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -19,6 +20,10 @@ use alfars_lab::governance::trial_ledger::{
 };
 
 use super::conversions::{expand_tilde, lab_err, normalize_naive_date};
+use super::reports::{
+    mapping_bool, mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter,
+    mapping_keys, mapping_len, mapping_richcmp, mapping_to_dict, mapping_values,
+};
 
 pub(crate) fn mode_to_str(mode: TrialLedgerMode) -> &'static str {
     match mode {
@@ -224,34 +229,98 @@ pub(crate) fn build_factor_trial_record(
     }
 }
 
-/// Typed Factor Ledger query report (dict-compatible subclass with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
-#[pyclass(name = "FactorLedgerReport", extends = PyDict)]
-pub struct PyFactorLedgerReport;
+/// Typed Factor Ledger query report (read-only `Mapping` with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
+#[pyclass(name = "FactorLedgerReport", mapping)]
+pub struct PyFactorLedgerReport {
+    data: Py<PyDict>,
+}
+
+impl PyFactorLedgerReport {
+    pub(crate) fn as_dict<'py>(&self, py: Python<'py>) -> &Bound<'py, PyDict> {
+        self.data.bind(py)
+    }
+}
 
 #[pymethods]
 impl PyFactorLedgerReport {
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        mapping_getitem(self.as_dict(py), key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self.as_dict(py), key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        mapping_len(self.as_dict(py))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        mapping_bool(self.as_dict(py))
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_iter(self.as_dict(py))
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_richcmp(self.as_dict(py), other, op)
+    }
+
+    /// Return a dynamic view of the ledger report's keys.
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_keys(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the ledger report's values.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_values(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the ledger report's `(key, value)` pairs.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_items(self.as_dict(py))
+    }
+
+    /// Return the value for `key` if present, else `default`.
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_get(self.as_dict(py), key, default)
+    }
+
+    /// Return a shallow `dict` copy of this ledger report's entries.
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        mapping_to_dict(self.as_dict(py))
+    }
+
     /// Convert recorded factor trials into a Polars DataFrame.
-    fn to_polars(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        ledger_entries_to_df(slf.cast::<PyDict>()?, py, true, true)
+    fn to_polars(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        ledger_entries_to_df(self.as_dict(py), py, true, true)
     }
 
     /// Convert recorded factor trials into a Pandas DataFrame.
-    fn to_pandas(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        ledger_entries_to_df(slf.cast::<PyDict>()?, py, false, true)
+    fn to_pandas(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        ledger_entries_to_df(self.as_dict(py), py, false, true)
     }
 
     /// Return a summary DataFrame (`as_polars=True` returns Polars, `False` returns Pandas).
     #[pyo3(signature = (*, as_polars=true))]
-    fn summary_table(
-        slf: &Bound<'_, Self>,
-        py: Python<'_>,
-        as_polars: bool,
-    ) -> PyResult<Py<PyAny>> {
-        ledger_entries_to_df(slf.cast::<PyDict>()?, py, as_polars, true)
+    fn summary_table(&self, py: Python<'_>, as_polars: bool) -> PyResult<Py<PyAny>> {
+        ledger_entries_to_df(self.as_dict(py), py, as_polars, true)
     }
 
-    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let dict = slf.cast::<PyDict>()?;
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let dict = self.as_dict(py);
         let m_cum = dict
             .get_item("m_cum")?
             .and_then(|v| v.extract::<usize>().ok())
@@ -266,34 +335,98 @@ impl PyFactorLedgerReport {
     }
 }
 
-/// Typed Strategy Ledger query report (dict-compatible subclass with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
-#[pyclass(name = "StrategyLedgerReport", extends = PyDict)]
-pub struct PyStrategyLedgerReport;
+/// Typed Strategy Ledger query report (read-only `Mapping` with `.to_polars()`, `.to_pandas()`, `.summary_table()`, `AF-099`).
+#[pyclass(name = "StrategyLedgerReport", mapping)]
+pub struct PyStrategyLedgerReport {
+    data: Py<PyDict>,
+}
+
+impl PyStrategyLedgerReport {
+    pub(crate) fn as_dict<'py>(&self, py: Python<'py>) -> &Bound<'py, PyDict> {
+        self.data.bind(py)
+    }
+}
 
 #[pymethods]
 impl PyStrategyLedgerReport {
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        mapping_getitem(self.as_dict(py), key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self.as_dict(py), key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        mapping_len(self.as_dict(py))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        mapping_bool(self.as_dict(py))
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_iter(self.as_dict(py))
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_richcmp(self.as_dict(py), other, op)
+    }
+
+    /// Return a dynamic view of the ledger report's keys.
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_keys(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the ledger report's values.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_values(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the ledger report's `(key, value)` pairs.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_items(self.as_dict(py))
+    }
+
+    /// Return the value for `key` if present, else `default`.
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_get(self.as_dict(py), key, default)
+    }
+
+    /// Return a shallow `dict` copy of this ledger report's entries.
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        mapping_to_dict(self.as_dict(py))
+    }
+
     /// Convert recorded strategy trials into a Polars DataFrame.
-    fn to_polars(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        ledger_entries_to_df(slf.cast::<PyDict>()?, py, true, false)
+    fn to_polars(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        ledger_entries_to_df(self.as_dict(py), py, true, false)
     }
 
     /// Convert recorded strategy trials into a Pandas DataFrame.
-    fn to_pandas(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        ledger_entries_to_df(slf.cast::<PyDict>()?, py, false, false)
+    fn to_pandas(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        ledger_entries_to_df(self.as_dict(py), py, false, false)
     }
 
     /// Return a summary DataFrame (`as_polars=True` returns Polars, `False` returns Pandas).
     #[pyo3(signature = (*, as_polars=true))]
-    fn summary_table(
-        slf: &Bound<'_, Self>,
-        py: Python<'_>,
-        as_polars: bool,
-    ) -> PyResult<Py<PyAny>> {
-        ledger_entries_to_df(slf.cast::<PyDict>()?, py, as_polars, false)
+    fn summary_table(&self, py: Python<'_>, as_polars: bool) -> PyResult<Py<PyAny>> {
+        ledger_entries_to_df(self.as_dict(py), py, as_polars, false)
     }
 
-    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let dict = slf.cast::<PyDict>()?;
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let dict = self.as_dict(py);
         let k_trials = dict
             .get_item("k_trials")?
             .and_then(|v| v.extract::<usize>().ok())
@@ -403,11 +536,15 @@ pub(crate) fn factor_summary_to_py<'py>(
         d.set_item("by_q", entry.by_q)?;
         entries.append(d)?;
     }
-    let out = Bound::new(py, PyClassInitializer::from(PyFactorLedgerReport))?;
-    let dict = out.cast::<PyDict>()?;
+    let dict = PyDict::new(py);
     dict.set_item("m_cum", summary.m_cum)?;
     dict.set_item("entries", entries)?;
-    Ok(out)
+    Bound::new(
+        py,
+        PyFactorLedgerReport {
+            data: dict.unbind(),
+        },
+    )
 }
 
 #[allow(
@@ -497,8 +634,7 @@ pub(crate) fn strategy_summary_to_py<'py>(
         entries.append(d)?;
     }
 
-    let out = Bound::new(py, PyClassInitializer::from(PyStrategyLedgerReport))?;
-    let dict = out.cast::<PyDict>()?;
+    let dict = PyDict::new(py);
     dict.set_item("k_trials", summary.n_strategies)?;
     dict.set_item("n_strategies", summary.n_strategies)?;
     dict.set_item("n_eff", summary.n_eff)?;
@@ -507,7 +643,12 @@ pub(crate) fn strategy_summary_to_py<'py>(
     dict.set_item("sr_trials_std_ann", summary.sr_trials_std_ann)?;
     dict.set_item("corr_matrix", corr_rows)?;
     dict.set_item("entries", entries)?;
-    Ok(out)
+    Bound::new(
+        py,
+        PyStrategyLedgerReport {
+            data: dict.unbind(),
+        },
+    )
 }
 
 pub(crate) fn build_test_unseal_record(

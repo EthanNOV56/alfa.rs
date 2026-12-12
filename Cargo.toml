@@ -110,7 +110,7 @@ cudarc = { version = "=0.19.9", default-features = false, features = [
 
 # Server & Python bindings
 axum = "0.7"
-pyo3 = { version = "0.28", features = ["extension-module"] }
+pyo3 = { version = "0.28", features = ["extension-module", "abi3-py311"] }
 numpy = "0.28"
 
 # Windows-only FS bindings

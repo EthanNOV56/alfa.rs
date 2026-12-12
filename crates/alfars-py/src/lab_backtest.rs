@@ -1487,7 +1487,8 @@ pub(crate) fn backtest_many_impl<'py>(
         let mut unique_windows: BTreeSet<(String, String)> = BTreeSet::new();
 
         for ((name, res), exec_fp) in results.iter().zip(exec_fps.iter()) {
-            let dict = res.cast::<PyDict>()?;
+            let res_ref = res.borrow();
+            let dict = res_ref.as_dict(py);
             let dates = extract_string_vec(dict, "dates")?;
             let returns = extract_f64_vec(dict, "returns")?;
             if dates.is_empty() || dates.len() != returns.len() {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping as _Mapping
+
 from ._core import (
     AlfarsError,
     AlfarsLab,
@@ -179,6 +181,17 @@ from ._core import (
     verify_audit_wal,
 )
 from ._core import __version__ as __version__
+
+for _mapping_cls in (
+    BacktestComparison,
+    BacktestResult,
+    FactorLedgerReport,
+    QuantileReport,
+    QuantileReportCollection,
+    StrategyLedgerReport,
+):
+    _Mapping.register(_mapping_cls)
+del _mapping_cls, _Mapping
 
 __all__ = [
     "AlfarsError", "AlfarsLab", "AsofJoin", "BacktestComparison", "BacktestConfig",

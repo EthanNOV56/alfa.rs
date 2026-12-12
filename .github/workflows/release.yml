@@ -14,7 +14,7 @@ env:
 
 jobs:
   build-linux:
-    name: Wheels (Linux x86_64 manylinux_2_28, py3.11-3.14)
+    name: Wheel (Linux x86_64 manylinux_2_28, cp311-abi3)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -22,40 +22,48 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Build manylinux_2_28 wheels for Python 3.11-3.14
+      - name: Build single manylinux_2_28 cp311-abi3 wheel (Python 3.11+)
         uses: PyO3/maturin-action@v1
         with:
           working-directory: py-alfars
           target: x86_64
           manylinux: 2_28
           before-script-linux: "dnf install -y cmake clang clang-devel openssl-devel"
-          args: --release -j 4 --out dist -i python3.11 python3.12 python3.13 python3.14
+          args: --release -j 4 --out dist -i python3.11
           sccache: false
 
-      - name: Upload Linux wheels
+      - name: Verify single cp311-abi3 Linux wheel
+        run: |
+          shopt -s nullglob
+          wheels=(py-alfars/dist/*-cp311-abi3-manylinux_2_28_x86_64.whl)
+          all_wheels=(py-alfars/dist/*.whl)
+          echo "Built Linux wheels: ${all_wheels[*]}"
+          test "${#wheels[@]}" -eq 1
+          test "${#all_wheels[@]}" -eq 1
+
+      - name: Upload Linux wheel
         uses: actions/upload-artifact@v7
         with:
           name: wheels-linux-x86_64
           path: py-alfars/dist/*.whl
 
   build-macos:
-    name: Wheel (macOS arm64, py${{ matrix.python-version }})
+    name: Wheel & Smoke-test (macOS arm64, cp311-abi3, py3.11-3.14)
     runs-on: macos-15
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "2"
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Python ${{ matrix.python-version }}
+      - name: Install Python 3.11 for abi3-py311 wheel build
         id: setup-python
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.11"
+
+      - name: Set up uv for multi-version smoke testing
+        uses: astral-sh/setup-uv@v10.4.2
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -63,27 +71,42 @@ jobs:
       - name: Ensure cmake is installed
         run: which cmake >/dev/null 2>&1 || brew install cmake
 
-      - name: Build macOS wheel
+      - name: Build single macOS arm64 cp311-abi3 wheel
         uses: PyO3/maturin-action@v1
         with:
           working-directory: py-alfars
           target: aarch64-apple-darwin
           args: --release --out dist -i "${{ steps.setup-python.outputs.python-path }}"
 
-      - name: Smoke-test wheel import
+      - name: Verify single cp311-abi3 macOS wheel
         run: |
-          python -m venv .smoke-venv
-          .smoke-venv/bin/pip install --pre --find-links py-alfars/dist alfars
-          .smoke-venv/bin/python -c "import alfars; print('alfars', alfars.__version__)"
+          shopt -s nullglob
+          wheels=(py-alfars/dist/*-cp311-abi3-macosx_*_arm64.whl)
+          all_wheels=(py-alfars/dist/*.whl)
+          echo "Built macOS wheels: ${all_wheels[*]}"
+          test "${#wheels[@]}" -eq 1
+          test "${#all_wheels[@]}" -eq 1
+
+      - name: Smoke-test cp311-abi3 wheel across Python 3.11-3.14
+        run: |
+          set -euo pipefail
+          wheel=(py-alfars/dist/*-cp311-abi3-macosx_*_arm64.whl)
+          for pyver in 3.11 3.12 3.13 3.14; do
+            echo "=== Smoke-testing macOS arm64 wheel on Python ${pyver} ==="
+            uv venv --python "${pyver}" ".smoke-venv-${pyver}"
+            uv pip install --python ".smoke-venv-${pyver}/bin/python" --prerelease=allow --find-links py-alfars/dist "${wheel[0]}"
+            ".smoke-venv-${pyver}/bin/python" -c "import collections.abc, alfars, alfars._core as c; assert c.__file__.endswith('.abi3.so'), c.__file__; assert isinstance(alfars.BacktestResult(), collections.abc.Mapping); print('OK', alfars.__version__, c.__file__)"
+            rm -rf ".smoke-venv-${pyver}"
+          done
 
       - name: Upload macOS wheel
         uses: actions/upload-artifact@v7
         with:
-          name: wheels-macos-arm64-py${{ matrix.python-version }}
+          name: wheels-macos-arm64
           path: py-alfars/dist/*.whl
 
   smoke-test-linux:
-    name: Smoke-test Linux wheels (py${{ matrix.python-version }})
+    name: Smoke-test Linux cp311-abi3 wheel (py${{ matrix.python-version }})
     needs: [build-linux]
     runs-on: ubuntu-latest
     strategy:
@@ -99,10 +122,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install wheel and verify import
+      - name: Install wheel and verify abi3 & Mapping contract
         run: |
           pip install --pre --find-links dist alfars
-          python -c "import alfars; print('alfars', alfars.__version__)"
+          python -c "import collections.abc, alfars, alfars._core as c; assert c.__file__.endswith('.abi3.so'), c.__file__; assert isinstance(alfars.BacktestResult(), collections.abc.Mapping); print('OK', alfars.__version__, c.__file__)"
 
   publish:
     name: Publish to PyPI & GitHub Release
@@ -120,6 +143,15 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Verify exactly 2 cp311-abi3 wheels before publish
+        run: |
+          shopt -s nullglob
+          wheels=(dist/*-cp311-abi3-*.whl)
+          all_wheels=(dist/*.whl)
+          echo "Publishing wheels: ${all_wheels[*]}"
+          test "${#wheels[@]}" -eq 2
+          test "${#all_wheels[@]}" -eq 2
 
       - name: Publish wheels to PyPI (Trusted Publishing / OIDC)
         uses: pypa/gh-action-pypi-publish@release/v1

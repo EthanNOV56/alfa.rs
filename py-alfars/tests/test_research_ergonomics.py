@@ -7,6 +7,9 @@ truncation invariance, PIT lookahead enforcement, and native Rust SVG rendering.
 from __future__ import annotations
 
 import datetime as dt
+import sys
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -189,7 +192,8 @@ def test_af027_quantile_report_collection_scoreboard():
             return_series=True,
         )
         assert isinstance(qr, alfars.QuantileReportCollection)
-        assert isinstance(qr, dict)
+        assert isinstance(qr, Mapping)
+        assert not isinstance(qr, dict)
         tbl = qr.summary_table(sort_by="ann_icir")
         assert isinstance(tbl, pd.DataFrame)
         assert len(tbl) == 2
@@ -478,3 +482,143 @@ def test_af030_declarative_pipeline_and_physical_truncation_audit():
         assert audit.per_date[1]["n_symbols"] == 15
         assert audit.to_polars().height == 2
         assert "PASSED" in audit._repr_html_()
+
+
+def _assert_readonly_mapping_contract(obj: Mapping, *, expected_nonempty: bool = True) -> None:
+    """Verify full read-only `collections.abc.Mapping` protocol on a native report object."""
+    assert isinstance(obj, Mapping)
+    assert not isinstance(obj, dict)
+
+    as_dict = obj.to_dict()
+    assert type(as_dict) is dict
+    assert dict(obj) == as_dict
+    assert {**obj} == as_dict
+    assert len(obj) == len(as_dict)
+    assert bool(obj) is (len(as_dict) > 0)
+    if expected_nonempty:
+        assert len(obj) > 0
+        assert bool(obj) is True
+
+    assert list(obj) == list(as_dict.keys())
+    assert list(obj.keys()) == list(as_dict.keys())
+    assert list(obj.values()) == list(as_dict.values())
+    assert list(obj.items()) == list(as_dict.items())
+
+    # View set-operations on dict_keys view
+    assert (obj.keys() & set(as_dict.keys())) == set(as_dict.keys())
+
+    # Lookup, containment, get(k), get(missing, sentinel), KeyError, unhashable TypeError
+    sentinel = object()
+    for k, v in as_dict.items():
+        assert k in obj
+        got = obj[k]
+        assert got is v or got == v
+        got_def = obj.get(k, sentinel)
+        assert got_def is v or got_def == v
+    assert "__missing_adr023_key__" not in obj
+    assert obj.get("__missing_adr023_key__") is None
+    assert obj.get("__missing_adr023_key__", sentinel) is sentinel
+    with pytest.raises(KeyError) as exc_info:
+        _ = obj["__missing_adr023_key__"]
+    assert exc_info.value.args == ("__missing_adr023_key__",)
+    with pytest.raises(TypeError):
+        _ = [] in obj
+    with pytest.raises(TypeError):
+        _ = obj[[]]  # type: ignore[index]
+
+    # Equality / inequality with self, plain dict, MappingProxyType, different dict, non-Mapping
+    same = obj
+    assert (obj == same) is True
+    assert (obj != same) is False
+    assert (obj == as_dict) is True
+    assert (as_dict == obj) is True
+    assert (obj == MappingProxyType(as_dict)) is True
+    assert (MappingProxyType(as_dict) == obj) is True
+    assert (obj != as_dict) is False
+    assert (obj != {"__different_key__": 123}) is True
+    assert (obj != 42) is True
+    assert (obj == 42) is False
+    with pytest.raises(TypeError):
+        _ = obj < as_dict  # type: ignore[operator]
+
+    # Read-only enforcement & shallow copy isolation
+    with pytest.raises(TypeError):
+        obj["__mut__"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del obj[next(iter(as_dict))]  # type: ignore[attr-defined]
+    as_dict["__copy_only__"] = 999
+    assert "__copy_only__" not in obj
+
+
+def test_adr023_abi3_extension_and_six_readonly_mapping_reports(tmp_path):
+    """ADR-023 Stage 1: verify `abi3-py311` binary extension & read-only Mapping contract on all 6 report classes."""
+    import alfars._core as core
+
+    ext_file = core.__file__
+    assert ext_file is not None
+    if sys.platform == "win32":
+        assert ext_file.endswith(".pyd"), f"unexpected Windows extension path: {ext_file}"
+    else:
+        assert ext_file.endswith(".abi3.so"), f"expected abi3-py311 .abi3.so, got: {ext_file}"
+
+    # Direct constructor round-trips for the 4 constructible report classes
+    empty_qr = alfars.QuantileReport()
+    assert isinstance(empty_qr, Mapping) and not isinstance(empty_qr, dict)
+    assert len(empty_qr) == 0 and not bool(empty_qr) and empty_qr == {}
+    qr_direct = alfars.QuantileReport({"execution": "vwap", "alpha": 1.5}, oos_start="2024-01-15")
+    assert alfars.QuantileReport(qr_direct) == qr_direct
+    _assert_readonly_mapping_contract(qr_direct)
+
+    empty_qrc = alfars.QuantileReportCollection()
+    assert isinstance(empty_qrc, Mapping) and len(empty_qrc) == 0 and not bool(empty_qrc)
+    qrc_direct = alfars.QuantileReportCollection({"f1": qr_direct})
+    assert alfars.QuantileReportCollection(qrc_direct) == qrc_direct
+    _assert_readonly_mapping_contract(qrc_direct)
+
+    empty_bt = alfars.BacktestResult()
+    assert isinstance(empty_bt, Mapping) and len(empty_bt) == 0 and not bool(empty_bt)
+    bt_direct = alfars.BacktestResult({"dates": ["2024-01-02"], "nav": [1.0]}, name="demo")
+    assert alfars.BacktestResult(bt_direct) == bt_direct
+    _assert_readonly_mapping_contract(bt_direct)
+
+    empty_cmp = alfars.BacktestComparison()
+    assert isinstance(empty_cmp, Mapping) and len(empty_cmp) == 0 and not bool(empty_cmp)
+    cmp_direct = alfars.BacktestComparison({"s1": bt_direct})
+    _assert_readonly_mapping_contract(cmp_direct)
+
+    # End-to-end live synthetic fixture covering all 6 report types (including both ledger reports)
+    df = _make_panel_df(n_days=22, n_syms=4)
+    aliases = {
+        "cb_open": "open",
+        "cb_high": "high",
+        "cb_low": "low",
+        "cb_close": "close",
+        "cb_volume": "volume",
+        "cb_amount": "amount",
+    }
+    dates = sorted(df["trade_date"].unique().to_list())
+    with alfars.AlfarsLab.from_dataframe(df, aliases=aliases) as lab:
+        lab.set_cutoff(dates[-1])
+        lab.set_data_range(dates[0], dates[-1])
+        lab.configure_trial_ledger(
+            alfars.TrialLedgerConfig(tmp_path / "ledger", mode="record", asset_class="test_adr023")
+        )
+
+        fs = lab.factor.eval_many({"f1": "neg(close)", "f2": "ts_mean(close, 3)"})["factors"]
+        qrc = lab.backtest_quantiles_many(fs, groups=2, return_series=True)
+        qr = qrc["f1"]
+        bt = lab.backtest(fs["f1"], top_k=2)
+        cmp = lab.backtest_many({"f1": fs["f1"], "f2": fs["f2"]}, top_k=2)
+        fl = lab.query_factor_ledger()
+        sl = lab.query_strategy_ledger()
+
+        assert isinstance(qr, alfars.QuantileReport)
+        assert isinstance(qrc, alfars.QuantileReportCollection)
+        assert isinstance(bt, alfars.BacktestResult)
+        assert isinstance(cmp, alfars.BacktestComparison)
+        assert isinstance(fl, alfars.FactorLedgerReport)
+        assert isinstance(sl, alfars.StrategyLedgerReport)
+
+        for report in (qr, qrc, bt, cmp, fl, sl):
+            _assert_readonly_mapping_contract(report)
+

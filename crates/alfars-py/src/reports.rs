@@ -9,9 +9,9 @@ use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyModule, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyModule, PyString, PyType};
 
 use alfars_diag::compute_drawdown;
 use alfars_lab::execution::reports::{
@@ -62,7 +62,10 @@ fn update_dict_from_mapping(target: &Bound<'_, PyDict>, source: &Bound<'_, PyAny
     Ok(())
 }
 
-fn mapping_get<'py>(obj: &Bound<'py, PyAny>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+fn py_mapping_get_str<'py>(
+    obj: &Bound<'py, PyAny>,
+    key: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
     if obj.is_none() {
         return Ok(None);
     }
@@ -76,6 +79,106 @@ fn mapping_get<'py>(obj: &Bound<'py, PyAny>, key: &str) -> PyResult<Option<Bound
         return Ok(Some(val));
     }
     Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Shared read-only Python `collections.abc.Mapping` protocol helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) fn mapping_getitem(
+    dict: &Bound<'_, PyDict>,
+    key: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    match dict.get_item(key)? {
+        Some(val) => Ok(val.unbind()),
+        None => Err(PyKeyError::new_err((key.clone().unbind(),))),
+    }
+}
+
+pub(crate) fn mapping_contains(dict: &Bound<'_, PyDict>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+    dict.contains(key)
+}
+
+pub(crate) fn mapping_len(dict: &Bound<'_, PyDict>) -> usize {
+    dict.len()
+}
+
+pub(crate) fn mapping_bool(dict: &Bound<'_, PyDict>) -> bool {
+    !dict.is_empty()
+}
+
+pub(crate) fn mapping_iter(dict: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+    Ok(dict.as_any().call_method0("__iter__")?.unbind())
+}
+
+pub(crate) fn mapping_richcmp(
+    dict: &Bound<'_, PyDict>,
+    other: &Bound<'_, PyAny>,
+    op: CompareOp,
+) -> PyResult<Py<PyAny>> {
+    let py = dict.py();
+    let want_eq = match op {
+        CompareOp::Eq => true,
+        CompareOp::Ne => false,
+        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+            return Ok(py.NotImplemented());
+        }
+    };
+    let is_eq = if other.cast::<PyDict>().is_ok() {
+        dict.as_any().eq(other)?
+    } else {
+        let abc = PyModule::import(py, "collections.abc")?;
+        let mapping_abc = abc.getattr("Mapping")?;
+        if !other.is_instance(&mapping_abc)? {
+            return Ok(py.NotImplemented());
+        }
+        if other.len()? != dict.len() {
+            false
+        } else {
+            let mut all_match = true;
+            for (k, v) in dict.iter() {
+                if !other.contains(&k)? {
+                    all_match = false;
+                    break;
+                }
+                let other_val = other.get_item(&k)?;
+                if !other_val.is(&v) && !other_val.eq(&v)? {
+                    all_match = false;
+                    break;
+                }
+            }
+            all_match
+        }
+    };
+    let res = if want_eq { is_eq } else { !is_eq };
+    Ok(res.into_pyobject(py)?.to_owned().into_any().unbind())
+}
+
+pub(crate) fn mapping_keys(dict: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+    Ok(dict.as_any().call_method0("keys")?.unbind())
+}
+
+pub(crate) fn mapping_values(dict: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+    Ok(dict.as_any().call_method0("values")?.unbind())
+}
+
+pub(crate) fn mapping_items(dict: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
+    Ok(dict.as_any().call_method0("items")?.unbind())
+}
+
+pub(crate) fn mapping_get(
+    dict: &Bound<'_, PyDict>,
+    key: &Bound<'_, PyAny>,
+    default: Option<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    match dict.get_item(key)? {
+        Some(val) => Ok(val.unbind()),
+        None => Ok(default.unwrap_or_else(|| dict.py().None())),
+    }
+}
+
+pub(crate) fn mapping_to_dict(dict: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
+    Ok(dict.copy()?.unbind())
 }
 
 pub(crate) fn extract_string_vec(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<String>> {
@@ -952,10 +1055,10 @@ impl PyTearsheet {
 }
 
 // ---------------------------------------------------------------------------
-// 4. QuantileReport (dict subclass)
+// 4. QuantileReport (read-only Mapping)
 // ---------------------------------------------------------------------------
 
-/// Dict-compatible quantile backtest report returned by `lab.backtest_quantiles(...)`.
+/// Read-only `Mapping` quantile backtest report returned by `lab.backtest_quantiles(...)`.
 ///
 /// Key fields:
 /// - `rank_ic_open`, `rank_ic_vwap`, `rank_ic_close`: cross-sectional RankIC summaries
@@ -965,35 +1068,96 @@ impl PyTearsheet {
 /// - `top_minus_bottom_net`, `top_minus_bottom_gross`, `decile_geometry`, `rank_autocorr`.
 /// - `execution`: execution basis (`"open"` | `"vwap"` | `"close"`).
 /// - `.plot(...)`: zero-dependency Rust SVG/HTML 3-panel factor tearsheet.
-#[pyclass(name = "QuantileReport", extends = PyDict)]
+#[pyclass(name = "QuantileReport", mapping)]
 pub struct PyQuantileReport {
+    data: Py<PyDict>,
     #[pyo3(get, set)]
     _oos_start: Option<String>,
+}
+
+impl PyQuantileReport {
+    pub(crate) fn as_dict<'py>(&self, py: Python<'py>) -> &Bound<'py, PyDict> {
+        self.data.bind(py)
+    }
 }
 
 #[pymethods]
 impl PyQuantileReport {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
-    fn py_new(
-        _args: &Bound<'_, PyTuple>,
-        _kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyClassInitializer<Self> {
-        PyClassInitializer::from(Self { _oos_start: None })
-    }
-
     #[pyo3(signature = (data=None, *, oos_start=None))]
-    fn __init__(
-        slf: &Bound<'_, Self>,
+    fn new(
+        py: Python<'_>,
         data: Option<&Bound<'_, PyAny>>,
         oos_start: Option<String>,
-    ) -> PyResult<()> {
-        slf.borrow_mut()._oos_start = oos_start;
-        let dict = slf.cast::<PyDict>()?;
+    ) -> PyResult<Self> {
+        let dict = PyDict::new(py);
         if let Some(src) = data {
-            update_dict_from_mapping(dict, src)?;
+            update_dict_from_mapping(&dict, src)?;
         }
-        Ok(())
+        Ok(Self {
+            data: dict.unbind(),
+            _oos_start: oos_start,
+        })
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        mapping_getitem(self.as_dict(py), key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self.as_dict(py), key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        mapping_len(self.as_dict(py))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        mapping_bool(self.as_dict(py))
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_iter(self.as_dict(py))
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_richcmp(self.as_dict(py), other, op)
+    }
+
+    /// Return a dynamic view of the report's keys.
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_keys(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the report's values.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_values(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the report's `(key, value)` pairs.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_items(self.as_dict(py))
+    }
+
+    /// Return the value for `key` if present, else `default`.
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_get(self.as_dict(py), key, default)
+    }
+
+    /// Return a shallow `dict` copy of this report's entries.
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        mapping_to_dict(self.as_dict(py))
     }
 
     /// Render a zero-dependency Rust SVG/HTML 3-panel factor tearsheet (`AF-098`).
@@ -1018,7 +1182,7 @@ impl PyQuantileReport {
         reason = "PyO3 QuantileReport.plot mirrors TearsheetOptions rendering kwargs"
     )]
     fn plot(
-        slf: &Bound<'_, Self>,
+        &self,
         py: Python<'_>,
         title: Option<String>,
         ic_source: &str,
@@ -1029,7 +1193,7 @@ impl PyQuantileReport {
         width: u32,
         height: u32,
     ) -> PyResult<PyTearsheet> {
-        let dict = slf.cast::<PyDict>()?;
+        let dict = self.as_dict(py);
         if !dict.contains("series_dates")? {
             return Err(PyValueError::new_err(
                 "QuantileReport.plot() requires time-series output; \
@@ -1083,7 +1247,7 @@ impl PyQuantileReport {
 
         let eff_oos = match oos_start {
             Some(v) => Some(normalize_date_iso(v, "oos_start")?),
-            None => slf.borrow()._oos_start.clone(),
+            None => self._oos_start.clone(),
         };
 
         let data = extract_tearsheet_data(dict, eff_ic_source)?;
@@ -1117,13 +1281,13 @@ impl PyQuantileReport {
         Ok(sheet)
     }
 
-    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let dict = slf.cast::<PyDict>()?;
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let dict = self.as_dict(py);
         let exec = dict
             .get_item("execution")?
             .and_then(|v| v.extract::<String>().ok())
             .unwrap_or_else(|| "unknown".to_string());
-        let oos = slf.borrow()._oos_start.clone();
+        let oos = self._oos_start.clone();
         Ok(format!(
             "QuantileReport(execution={exec:?}, keys={}, oos_start={oos:?})",
             dict.len()
@@ -1132,7 +1296,7 @@ impl PyQuantileReport {
 }
 
 // ---------------------------------------------------------------------------
-// 5. QuantileReportCollection (dict subclass)
+// 5. QuantileReportCollection (read-only Mapping)
 // ---------------------------------------------------------------------------
 
 fn extract_quantile_inputs(
@@ -1161,25 +1325,25 @@ fn extract_quantile_inputs(
             _ => "rank_ic_vwap",
         };
 
-        let ic_block = mapping_get(&rep, ic_key)?;
+        let ic_block = py_mapping_get_str(&rep, ic_key)?;
         let (mean_ic, ann_icir, hac_t, win_rate, has_oos, is_ic, oos_ic) = match &ic_block {
             Some(b) => {
-                let is_s = mapping_get(b, "is_summary")?;
-                let oos_s = mapping_get(b, "oos_summary")?;
+                let is_s = py_mapping_get_str(b, "is_summary")?;
+                let oos_s = py_mapping_get_str(b, "oos_summary")?;
                 let has_oos = is_s.is_some() || oos_s.is_some();
                 let is_ic = match &is_s {
-                    Some(s) => safe_float(mapping_get(s, "mean_rank_ic")?),
+                    Some(s) => safe_float(py_mapping_get_str(s, "mean_rank_ic")?),
                     None => None,
                 };
                 let oos_ic = match &oos_s {
-                    Some(s) => safe_float(mapping_get(s, "mean_rank_ic")?),
+                    Some(s) => safe_float(py_mapping_get_str(s, "mean_rank_ic")?),
                     None => None,
                 };
                 (
-                    safe_float(mapping_get(b, "mean_rank_ic")?),
-                    safe_float(mapping_get(b, "ann_icir")?),
-                    safe_float(mapping_get(b, "t_stat_hac")?),
-                    safe_float(mapping_get(b, "positive_ic_rate")?),
+                    safe_float(py_mapping_get_str(b, "mean_rank_ic")?),
+                    safe_float(py_mapping_get_str(b, "ann_icir")?),
+                    safe_float(py_mapping_get_str(b, "t_stat_hac")?),
+                    safe_float(py_mapping_get_str(b, "positive_ic_rate")?),
                     has_oos,
                     is_ic,
                     oos_ic,
@@ -1189,7 +1353,7 @@ fn extract_quantile_inputs(
         };
 
         let mut ic_decay = BTreeMap::new();
-        if let Some(decay) = mapping_get(&rep, "ic_decay")?
+        if let Some(decay) = py_mapping_get_str(&rep, "ic_decay")?
             && let Ok(items) = decay.call_method0("items")
         {
             for entry in items.try_iter()? {
@@ -1201,9 +1365,9 @@ fn extract_quantile_inputs(
                         .and_then(|s| s.parse::<i64>().ok())
                 });
                 if let Some(h) = horizon {
-                    let src_entry = mapping_get(&hv, eff_src)?;
+                    let src_entry = py_mapping_get_str(&hv, eff_src)?;
                     let val = match &src_entry {
-                        Some(se) => safe_float(mapping_get(se, "mean_rank_ic")?),
+                        Some(se) => safe_float(py_mapping_get_str(se, "mean_rank_ic")?),
                         None => None,
                     };
                     ic_decay.insert(h, val);
@@ -1211,21 +1375,21 @@ fn extract_quantile_inputs(
             }
         }
 
-        let ls = mapping_get(&rep, "top_minus_bottom_net")?;
+        let ls = py_mapping_get_str(&rep, "top_minus_bottom_net")?;
         let (ls_ann_ret, ls_sharpe, ls_mdd) = match &ls {
             Some(l) => (
-                safe_float(mapping_get(l, "ann_return")?),
-                safe_float(mapping_get(l, "sharpe")?),
-                safe_float(mapping_get(l, "max_drawdown")?),
+                safe_float(py_mapping_get_str(l, "ann_return")?),
+                safe_float(py_mapping_get_str(l, "sharpe")?),
+                safe_float(py_mapping_get_str(l, "max_drawdown")?),
             ),
             None => (None, None, None),
         };
 
         // AF-045 / AF-098: extract top-quantile (long leg, highest Q{k}) stats for long-only QRs
         let (top_ann_ret, top_sharpe, top_mdd) = {
-            let decs = mapping_get(&rep, "deciles")?
-                .or(mapping_get(&rep, "quantiles")?)
-                .or(mapping_get(&rep, "groups")?);
+            let decs = py_mapping_get_str(&rep, "deciles")?
+                .or(py_mapping_get_str(&rep, "quantiles")?)
+                .or(py_mapping_get_str(&rep, "groups")?);
             let mut best_q: Option<(i64, Bound<'_, PyAny>)> = None;
             if let Some(d_obj) = decs
                 && let Ok(items) = d_obj.call_method0("items")
@@ -1243,27 +1407,27 @@ fn extract_quantile_inputs(
             }
             match best_q {
                 Some((_, top_v)) => {
-                    let src = mapping_get(&top_v, "net")?.unwrap_or(top_v);
+                    let src = py_mapping_get_str(&top_v, "net")?.unwrap_or(top_v);
                     (
-                        safe_float(mapping_get(&src, "ann_return")?),
-                        safe_float(mapping_get(&src, "sharpe")?),
-                        safe_float(mapping_get(&src, "max_drawdown")?),
+                        safe_float(py_mapping_get_str(&src, "ann_return")?),
+                        safe_float(py_mapping_get_str(&src, "sharpe")?),
+                        safe_float(py_mapping_get_str(&src, "max_drawdown")?),
                     )
                 }
                 None => (None, None, None),
             }
         };
 
-        let geom_full = match mapping_get(&rep, "decile_geometry")? {
-            Some(g) => mapping_get(&g, "full")?,
+        let geom_full = match py_mapping_get_str(&rep, "decile_geometry")? {
+            Some(g) => py_mapping_get_str(&g, "full")?,
             None => None,
         };
         let (mono, has_mr, mr_pvalue) = match &geom_full {
             Some(gf) => {
-                let mr_raw = mapping_get(gf, "mr_pvalue")?;
+                let mr_raw = py_mapping_get_str(gf, "mr_pvalue")?;
                 let has_mr = mr_raw.is_some();
                 (
-                    safe_float(mapping_get(gf, "spearman_mono")?),
+                    safe_float(py_mapping_get_str(gf, "spearman_mono")?),
                     has_mr,
                     safe_float(mr_raw),
                 )
@@ -1271,14 +1435,14 @@ fn extract_quantile_inputs(
             None => (None, false, None),
         };
 
-        let ac = mapping_get(&rep, "rank_autocorr")?;
+        let ac = py_mapping_get_str(&rep, "rank_autocorr")?;
         let rank_autocorr = match &ac {
             Some(a) => {
-                let m = mapping_get(a, "mean")?;
+                let m = py_mapping_get_str(a, "mean")?;
                 if m.is_some() {
                     safe_float(m)
                 } else {
-                    safe_float(mapping_get(a, "lag_1_mean")?)
+                    safe_float(py_mapping_get_str(a, "lag_1_mean")?)
                 }
             }
             None => None,
@@ -1339,7 +1503,7 @@ fn quantile_table_to_record_batch(table: &QuantileScoreboardTable) -> PyResult<R
         .map_err(|e| PyValueError::new_err(format!("failed to build scoreboard RecordBatch: {e}")))
 }
 
-/// Dict-compatible collection of `QuantileReport` objects returned by `lab.backtest_quantiles_many(...)`.
+/// Read-only `Mapping` collection of `QuantileReport` objects returned by `lab.backtest_quantiles_many(...)`.
 ///
 /// Key surfaces:
 /// - `.summary_table(...)`, `.to_polars(...)`, `.to_pandas(...)`: RankIC/ICIR/HAC-t/p-value/BH-FDR
@@ -1348,24 +1512,93 @@ fn quantile_table_to_record_batch(table: &QuantileScoreboardTable) -> PyResult<R
 /// - `alternative`: `"two-sided"` (default) | `"greater"` (one-sided directional BH-FDR, `AF-098`).
 /// - `.top(k=1, ...)`: select top-`k` factors by scoreboard metric.
 /// - `.failures`: `dict[str, str]` of isolated per-factor errors when `ignore_failures=True` (`AF-097`).
-#[pyclass(name = "QuantileReportCollection", extends = PyDict)]
+#[pyclass(name = "QuantileReportCollection", mapping)]
 pub struct PyQuantileReportCollection {
+    data: Py<PyDict>,
     failures: BTreeMap<String, String>,
     cum_fdr: BTreeMap<String, (f64, f64)>,
+}
+
+impl PyQuantileReportCollection {
+    pub(crate) fn as_dict<'py>(&self, py: Python<'py>) -> &Bound<'py, PyDict> {
+        self.data.bind(py)
+    }
 }
 
 #[pymethods]
 impl PyQuantileReportCollection {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
-    fn py_new(
-        _args: &Bound<'_, PyTuple>,
-        _kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyClassInitializer<Self> {
-        PyClassInitializer::from(Self {
+    #[pyo3(signature = (data=None))]
+    fn new(py: Python<'_>, data: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let dict = PyDict::new(py);
+        if let Some(src) = data {
+            update_dict_from_mapping(&dict, src)?;
+        }
+        Ok(Self {
+            data: dict.unbind(),
             failures: BTreeMap::new(),
             cum_fdr: BTreeMap::new(),
         })
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        mapping_getitem(self.as_dict(py), key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self.as_dict(py), key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        mapping_len(self.as_dict(py))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        mapping_bool(self.as_dict(py))
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_iter(self.as_dict(py))
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_richcmp(self.as_dict(py), other, op)
+    }
+
+    /// Return a dynamic view of the collection's factor names.
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_keys(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the collection's `QuantileReport` values.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_values(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the collection's `(name, report)` pairs.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_items(self.as_dict(py))
+    }
+
+    /// Return the report for `key` if present, else `default`.
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_get(self.as_dict(py), key, default)
+    }
+
+    /// Return a shallow `dict` copy of this collection's entries.
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        mapping_to_dict(self.as_dict(py))
     }
 
     /// Per-factor error messages isolated when `ignore_failures=True` (`AF-097`).
@@ -1387,7 +1620,7 @@ impl PyQuantileReportCollection {
         reason = "PyO3 QuantileReportCollection.summary_table mirrors scoreboard filter/sort kwargs"
     )]
     fn summary_table<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         ic_source: &str,
         sort_by: &str,
@@ -1396,8 +1629,7 @@ impl PyQuantileReportCollection {
         alternative: &str,
         as_polars: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let cum_fdr = slf.borrow().cum_fdr.clone();
-        let inputs = extract_quantile_inputs(slf.cast::<PyDict>()?, ic_source, &cum_fdr)?;
+        let inputs = extract_quantile_inputs(self.as_dict(py), ic_source, &self.cum_fdr)?;
         let table = build_quantile_scoreboard_ext(&inputs, sort_by, ascending, by_abs, alternative)
             .map_err(PyValueError::new_err)?;
         let batch = quantile_table_to_record_batch(&table)?;
@@ -1411,7 +1643,7 @@ impl PyQuantileReportCollection {
     /// Export the factor scoreboard as a `polars.DataFrame`.
     #[pyo3(signature = (*, ic_source="auto", sort_by="ann_icir", ascending=false, by_abs=false, alternative="two-sided"))]
     fn to_polars<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         ic_source: &str,
         sort_by: &str,
@@ -1419,22 +1651,13 @@ impl PyQuantileReportCollection {
         by_abs: bool,
         alternative: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        Self::summary_table(
-            slf,
-            py,
-            ic_source,
-            sort_by,
-            ascending,
-            by_abs,
-            alternative,
-            true,
-        )
+        self.summary_table(py, ic_source, sort_by, ascending, by_abs, alternative, true)
     }
 
     /// Export the factor scoreboard as a `pandas.DataFrame`.
     #[pyo3(signature = (*, ic_source="auto", sort_by="ann_icir", ascending=false, by_abs=false, alternative="two-sided"))]
     fn to_pandas<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         ic_source: &str,
         sort_by: &str,
@@ -1442,8 +1665,7 @@ impl PyQuantileReportCollection {
         by_abs: bool,
         alternative: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        Self::summary_table(
-            slf,
+        self.summary_table(
             py,
             ic_source,
             sort_by,
@@ -1461,7 +1683,7 @@ impl PyQuantileReportCollection {
         reason = "PyO3 QuantileReportCollection.top mirrors scoreboard ranking kwargs"
     )]
     fn top<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         k: isize,
         by: &str,
@@ -1473,12 +1695,11 @@ impl PyQuantileReportCollection {
         if k < 1 {
             return Err(PyValueError::new_err(format!("k must be >= 1 (got {k})")));
         }
-        let dict = slf.cast::<PyDict>()?;
+        let dict = self.as_dict(py);
         if dict.is_empty() {
             return Err(PyValueError::new_err("QuantileReportCollection is empty"));
         }
-        let cum_fdr = slf.borrow().cum_fdr.clone();
-        let inputs = extract_quantile_inputs(dict, ic_source, &cum_fdr)?;
+        let inputs = extract_quantile_inputs(dict, ic_source, &self.cum_fdr)?;
         let table = build_quantile_scoreboard_ext(&inputs, by, ascending, by_abs, alternative)
             .map_err(PyValueError::new_err)?;
         if k == 1 {
@@ -1489,37 +1710,37 @@ impl PyQuantileReportCollection {
         }
         let mut sub_cum = BTreeMap::new();
         for row in table.rows.iter().take(k as usize) {
-            if let Some(&pair) = cum_fdr.get(&row.factor) {
+            if let Some(&pair) = self.cum_fdr.get(&row.factor) {
                 sub_cum.insert(row.factor.clone(), pair);
             }
         }
-        let out = Bound::new(
-            py,
-            PyClassInitializer::from(PyQuantileReportCollection {
-                failures: BTreeMap::new(),
-                cum_fdr: sub_cum,
-            }),
-        )?;
-        let out_dict = out.cast::<PyDict>()?;
+        let out_dict = PyDict::new(py);
         for row in table.rows.iter().take(k as usize) {
             if let Some(val) = dict.get_item(&row.factor)? {
                 out_dict.set_item(&row.factor, val)?;
             }
         }
+        let out = Bound::new(
+            py,
+            PyQuantileReportCollection {
+                data: out_dict.unbind(),
+                failures: BTreeMap::new(),
+                cum_fdr: sub_cum,
+            },
+        )?;
         Ok(out.into_any())
     }
 
-    fn _repr_html_(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let cum_fdr = slf.borrow().cum_fdr.clone();
-        let inputs = extract_quantile_inputs(slf.cast::<PyDict>()?, "auto", &cum_fdr)?;
+    fn _repr_html_(&self, py: Python<'_>) -> PyResult<String> {
+        let inputs = extract_quantile_inputs(self.as_dict(py), "auto", &self.cum_fdr)?;
         let table = build_quantile_scoreboard_ext(&inputs, "ann_icir", false, false, "two-sided")
             .map_err(PyValueError::new_err)?;
         Ok(render_quantile_scoreboard_html(&table))
     }
 
-    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let dict = slf.cast::<PyDict>()?;
-        let n_fail = slf.borrow().failures.len();
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let dict = self.as_dict(py);
+        let n_fail = self.failures.len();
         Ok(format!(
             "QuantileReportCollection(n_factors={}, n_failures={n_fail})",
             dict.len()
@@ -1528,7 +1749,7 @@ impl PyQuantileReportCollection {
 }
 
 // ---------------------------------------------------------------------------
-// 6. BacktestResult (dict subclass)
+// 6. BacktestResult (read-only Mapping)
 // ---------------------------------------------------------------------------
 
 fn normalize_summary_in_dict(py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -1559,9 +1780,9 @@ fn backtest_curve_from_dict(
     let summary = dict.get_item("summary")?;
     let (sharpe, ann_return, max_drawdown) = match &summary {
         Some(s) => (
-            safe_float(mapping_get(s, "sharpe")?),
-            safe_float(mapping_get(s, "ann_return")?),
-            safe_float(mapping_get(s, "max_drawdown")?),
+            safe_float(py_mapping_get_str(s, "sharpe")?),
+            safe_float(py_mapping_get_str(s, "ann_return")?),
+            safe_float(py_mapping_get_str(s, "max_drawdown")?),
         ),
         None => (None, None, None),
     };
@@ -1587,22 +1808,24 @@ fn backtest_metrics_from_dict(
     let (active_days, total_return, ann_return, ann_vol, sharpe, max_drawdown, calmar, tv1, tv2) =
         match &summary {
             Some(s) => {
-                let tv2 = safe_float(mapping_get(s, "avg_daily_turnover_2way")?)
-                    .or_else(|| safe_float(mapping_get(s, "avg_daily_turnover").ok().flatten()))
+                let tv2 = safe_float(py_mapping_get_str(s, "avg_daily_turnover_2way")?)
+                    .or_else(|| {
+                        safe_float(py_mapping_get_str(s, "avg_daily_turnover").ok().flatten())
+                    })
                     .unwrap_or(0.0);
-                let tv1 =
-                    safe_float(mapping_get(s, "avg_daily_turnover_1way")?).unwrap_or(0.5 * tv2);
-                let active_days = mapping_get(s, "active_days")?
+                let tv1 = safe_float(py_mapping_get_str(s, "avg_daily_turnover_1way")?)
+                    .unwrap_or(0.5 * tv2);
+                let active_days = py_mapping_get_str(s, "active_days")?
                     .and_then(|v| v.extract::<i64>().ok())
                     .unwrap_or(default_active);
                 (
                     active_days,
-                    safe_float(mapping_get(s, "total_return")?),
-                    safe_float(mapping_get(s, "ann_return")?),
-                    safe_float(mapping_get(s, "ann_vol")?),
-                    safe_float(mapping_get(s, "sharpe")?),
-                    safe_float(mapping_get(s, "max_drawdown")?),
-                    safe_float(mapping_get(s, "calmar")?),
+                    safe_float(py_mapping_get_str(s, "total_return")?),
+                    safe_float(py_mapping_get_str(s, "ann_return")?),
+                    safe_float(py_mapping_get_str(s, "ann_vol")?),
+                    safe_float(py_mapping_get_str(s, "sharpe")?),
+                    safe_float(py_mapping_get_str(s, "max_drawdown")?),
+                    safe_float(py_mapping_get_str(s, "calmar")?),
                     tv1,
                     tv2,
                 )
@@ -1645,14 +1868,8 @@ pub(crate) fn new_quantile_report_from_dict<'py>(
     data: &Bound<'py, PyAny>,
     oos_start: Option<String>,
 ) -> PyResult<Bound<'py, PyQuantileReport>> {
-    let obj = Bound::new(
-        py,
-        PyClassInitializer::from(PyQuantileReport {
-            _oos_start: oos_start,
-        }),
-    )?;
-    let dict = obj.cast::<PyDict>()?;
-    update_dict_from_mapping(dict, data)?;
+    let dict = PyDict::new(py);
+    update_dict_from_mapping(&dict, data)?;
     // AF-045 / AF-098: expose ergonomic "groups" and "quantiles" aliases alongside "deciles"
     if let Ok(Some(decs)) = dict.get_item("deciles") {
         if !dict.contains("groups")? {
@@ -1662,7 +1879,13 @@ pub(crate) fn new_quantile_report_from_dict<'py>(
             dict.set_item("quantiles", decs)?;
         }
     }
-    Ok(obj)
+    Bound::new(
+        py,
+        PyQuantileReport {
+            data: dict.unbind(),
+            _oos_start: oos_start,
+        },
+    )
 }
 
 pub(crate) fn new_quantile_collection_from_map<'py>(
@@ -1671,15 +1894,18 @@ pub(crate) fn new_quantile_collection_from_map<'py>(
     failures: BTreeMap<String, String>,
     cum_fdr: BTreeMap<String, (f64, f64)>,
 ) -> PyResult<Bound<'py, PyQuantileReportCollection>> {
-    let obj = Bound::new(
-        py,
-        PyClassInitializer::from(PyQuantileReportCollection { failures, cum_fdr }),
-    )?;
-    let dict = obj.cast::<PyDict>()?;
+    let dict = PyDict::new(py);
     for (k, v) in items {
         dict.set_item(k, v)?;
     }
-    Ok(obj)
+    Bound::new(
+        py,
+        PyQuantileReportCollection {
+            data: dict.unbind(),
+            failures,
+            cum_fdr,
+        },
+    )
 }
 
 pub(crate) fn new_backtest_result_from_mapping<'py>(
@@ -1689,18 +1915,18 @@ pub(crate) fn new_backtest_result_from_mapping<'py>(
     booksize: f64,
     compound: bool,
 ) -> PyResult<Bound<'py, PyBacktestResult>> {
-    let obj = Bound::new(
+    let dict = PyDict::new(py);
+    update_dict_from_mapping(&dict, data)?;
+    normalize_summary_in_dict(py, &dict)?;
+    Bound::new(
         py,
-        PyClassInitializer::from(PyBacktestResult {
+        PyBacktestResult {
+            data: dict.unbind(),
             _name: name,
             _booksize: booksize,
             _compound: compound,
-        }),
-    )?;
-    let dict = obj.cast::<PyDict>()?;
-    update_dict_from_mapping(dict, data)?;
-    normalize_summary_in_dict(py, dict)?;
-    Ok(obj)
+        },
+    )
 }
 
 fn build_backtest_record_batch(dict: &Bound<'_, PyDict>) -> PyResult<RecordBatch> {
@@ -1777,15 +2003,16 @@ fn build_backtest_record_batch(dict: &Bound<'_, PyDict>) -> PyResult<RecordBatch
     })
 }
 
-/// Dict-compatible backtest result returned by `lab.backtest(...)` and `lab.benchmark(...)`.
+/// Read-only `Mapping` backtest result returned by `lab.backtest(...)` and `lab.benchmark(...)`.
 ///
 /// Key surfaces:
-/// - Dict keys: `dates`, `returns`, `nav`, `pnl`, `turnover`, `summary`, optional `cost`, `n_holdings`, `cash_ratio`.
+/// - Mapping keys: `dates`, `returns`, `nav`, `pnl`, `turnover`, `summary`, optional `cost`, `n_holdings`, `cash_ratio`.
 /// - Quick properties: `.cagr`, `.sharpe`, `.max_drawdown`, `.metrics` / `.summary_dict()`.
 /// - Analytics & exports: `.slice(start, end)`, `.to_polars()`, `.to_pandas()`, `.periodic_table(freq)`,
 ///   `.monthly_matrix()`, `.rolling_metrics(window)`, `.tearsheet(...)`, `.plot(...)`.
-#[pyclass(name = "BacktestResult", extends = PyDict)]
+#[pyclass(name = "BacktestResult", mapping)]
 pub struct PyBacktestResult {
+    data: Py<PyDict>,
     #[pyo3(get, set)]
     _name: Option<String>,
     #[pyo3(get)]
@@ -1795,6 +2022,10 @@ pub struct PyBacktestResult {
 }
 
 impl PyBacktestResult {
+    pub(crate) fn as_dict<'py>(&self, py: Python<'py>) -> &Bound<'py, PyDict> {
+        self.data.bind(py)
+    }
+
     pub(crate) fn set_name(slf: &Bound<'_, Self>, name: Option<String>) {
         slf.borrow_mut()._name = name;
     }
@@ -1809,12 +2040,11 @@ impl PyBacktestResult {
         start: &Bound<'py, PyAny>,
         end: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, Self>> {
-        let dict = slf.cast::<PyDict>()?;
-        let (name_clone, compound) = {
+        let (dict, name_clone, compound) = {
             let r = slf.borrow();
-            (r._name.clone(), r._compound)
+            (r.as_dict(py).clone(), r._name.clone(), r._compound)
         };
-        let dates = extract_string_vec(dict, "dates")?;
+        let dates = extract_string_vec(&dict, "dates")?;
         if dates.is_empty() {
             return Err(PyValueError::new_err(
                 "cannot slice an empty BacktestResult",
@@ -1825,10 +2055,10 @@ impl PyBacktestResult {
             Some(e) => Some(normalize_date_iso(e, "end")?),
             None => None,
         };
-        let nav = extract_f64_vec(dict, "nav")?;
-        let returns = extract_f64_vec(dict, "returns")?;
-        let pnl = extract_f64_vec(dict, "pnl")?;
-        let turnover = extract_f64_vec(dict, "turnover")?;
+        let nav = extract_f64_vec(&dict, "nav")?;
+        let returns = extract_f64_vec(&dict, "returns")?;
+        let pnl = extract_f64_vec(&dict, "pnl")?;
+        let turnover = extract_f64_vec(&dict, "turnover")?;
 
         let sliced = slice_backtest(
             &dates,
@@ -1842,15 +2072,7 @@ impl PyBacktestResult {
         )
         .map_err(PyValueError::new_err)?;
 
-        let out = Bound::new(
-            py,
-            PyClassInitializer::from(PyBacktestResult {
-                _name: name_clone,
-                _booksize: 1.0,
-                _compound: compound,
-            }),
-        )?;
-        let out_dict = out.cast::<PyDict>()?;
+        let out_dict = PyDict::new(py);
         out_dict.set_item("dates", &sliced.dates)?;
         out_dict.set_item("returns", &sliced.returns)?;
         out_dict.set_item("nav", &sliced.nav)?;
@@ -1895,46 +2117,100 @@ impl PyBacktestResult {
                 out_dict.set_item(opt_key, sub)?;
             }
         }
-        Ok(out)
+        Bound::new(
+            py,
+            PyBacktestResult {
+                data: out_dict.unbind(),
+                _name: name_clone,
+                _booksize: 1.0,
+                _compound: compound,
+            },
+        )
     }
 }
 
 #[pymethods]
 impl PyBacktestResult {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
-    fn py_new(
-        _args: &Bound<'_, PyTuple>,
-        _kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyClassInitializer<Self> {
-        PyClassInitializer::from(Self {
-            _name: None,
-            _booksize: 1.0,
-            _compound: true,
-        })
-    }
-
     #[pyo3(signature = (data=None, *, name=None, booksize=1.0, compound=true))]
-    fn __init__(
-        slf: &Bound<'_, Self>,
+    fn new(
         py: Python<'_>,
         data: Option<&Bound<'_, PyAny>>,
         name: Option<String>,
         booksize: f64,
         compound: bool,
-    ) -> PyResult<()> {
-        {
-            let mut r = slf.borrow_mut();
-            r._name = name;
-            r._booksize = booksize;
-            r._compound = compound;
-        }
-        let dict = slf.cast::<PyDict>()?;
+    ) -> PyResult<Self> {
+        let dict = PyDict::new(py);
         if let Some(src) = data {
-            update_dict_from_mapping(dict, src)?;
+            update_dict_from_mapping(&dict, src)?;
         }
-        normalize_summary_in_dict(py, dict)?;
-        Ok(())
+        normalize_summary_in_dict(py, &dict)?;
+        Ok(Self {
+            data: dict.unbind(),
+            _name: name,
+            _booksize: booksize,
+            _compound: compound,
+        })
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        mapping_getitem(self.as_dict(py), key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self.as_dict(py), key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        mapping_len(self.as_dict(py))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        mapping_bool(self.as_dict(py))
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_iter(self.as_dict(py))
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_richcmp(self.as_dict(py), other, op)
+    }
+
+    /// Return a dynamic view of the backtest result's keys.
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_keys(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the backtest result's values.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_values(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the backtest result's `(key, value)` pairs.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_items(self.as_dict(py))
+    }
+
+    /// Return the value for `key` if present, else `default`.
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_get(self.as_dict(py), key, default)
+    }
+
+    /// Return a shallow `dict` copy of this backtest result's entries.
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        mapping_to_dict(self.as_dict(py))
     }
 
     /// Slice NAV/returns/turnover onto `[start, end]`, re-normalize NAV to 1.0,
@@ -1950,13 +2226,9 @@ impl PyBacktestResult {
     }
 
     /// Return NAV as a `pandas.Series` indexed by ISO trade date.
-    fn nav_series<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let dict = slf.cast::<PyDict>()?;
-        let series_name = slf
-            .borrow()
-            ._name
-            .clone()
-            .unwrap_or_else(|| "nav".to_string());
+    fn nav_series<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let dict = self.as_dict(py);
+        let series_name = self._name.clone().unwrap_or_else(|| "nav".to_string());
         let dates = extract_string_vec(dict, "dates")?;
         let nav = extract_f64_vec(dict, "nav")?;
         let pd = PyModule::import(py, "pandas")?;
@@ -1971,16 +2243,9 @@ impl PyBacktestResult {
     }
 
     /// Return underwater drawdown (`nav / running_peak - 1.0`) as a `pandas.Series`.
-    fn drawdown_series<'py>(
-        slf: &Bound<'py, Self>,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let dict = slf.cast::<PyDict>()?;
-        let base_name = slf
-            .borrow()
-            ._name
-            .clone()
-            .unwrap_or_else(|| "strategy".to_string());
+    fn drawdown_series<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let dict = self.as_dict(py);
+        let base_name = self._name.clone().unwrap_or_else(|| "strategy".to_string());
         let dates = extract_string_vec(dict, "dates")?;
         let nav = extract_f64_vec(dict, "nav")?;
         let dd = compute_drawdown(&nav);
@@ -2001,19 +2266,19 @@ impl PyBacktestResult {
     ///
     /// Turnover convention: `turnover` is 2-way (`sum |Δw|`), `turnover_2way == turnover`,
     /// and `turnover_1way == 0.5 * turnover_2way`.
-    fn to_polars<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let batch = build_backtest_record_batch(slf.cast::<PyDict>()?)?;
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let batch = build_backtest_record_batch(self.as_dict(py))?;
         record_batch_to_polars(py, batch)
     }
 
     #[pyo3(signature = (*, name, is_benchmark=false))]
     fn _to_curve_dict<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         name: &str,
         is_benchmark: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let curve = backtest_curve_from_dict(slf.cast::<PyDict>()?, name, is_benchmark)?;
+        let curve = backtest_curve_from_dict(self.as_dict(py), name, is_benchmark)?;
         let d = PyDict::new(py);
         d.set_item("name", curve.name)?;
         d.set_item("dates", curve.dates)?;
@@ -2032,7 +2297,7 @@ impl PyBacktestResult {
         reason = "PyO3 BacktestResult.plot mirrors BacktestComparisonOptions rendering kwargs"
     )]
     fn plot(
-        slf: &Bound<'_, Self>,
+        &self,
         py: Python<'_>,
         benchmark: Option<&Bound<'_, PyAny>>,
         title: Option<String>,
@@ -2041,32 +2306,32 @@ impl PyBacktestResult {
         width: u32,
         height: u32,
     ) -> PyResult<PyTearsheet> {
-        let self_name = slf
-            .borrow()
-            ._name
-            .clone()
-            .unwrap_or_else(|| "Strategy".to_string());
+        let self_name = self._name.clone().unwrap_or_else(|| "Strategy".to_string());
         let mut curves = vec![backtest_curve_from_dict(
-            slf.cast::<PyDict>()?,
+            self.as_dict(py),
             &self_name,
             false,
         )?];
         if let Some(bm_any) = benchmark {
             if let Ok(bm_bound) = bm_any.cast::<PyBacktestResult>() {
-                let bm_name = bm_bound
-                    .borrow()
+                let bm_ref = bm_bound.borrow();
+                let bm_name = bm_ref
                     ._name
                     .clone()
                     .unwrap_or_else(|| "Benchmark".to_string());
                 curves.push(backtest_curve_from_dict(
-                    bm_bound.cast::<PyDict>()?,
+                    bm_ref.as_dict(py),
                     &bm_name,
                     true,
                 )?);
             } else {
                 let wrapped = new_backtest_result_from_mapping(py, bm_any, None, 1.0, true)?;
-                let bm_dict = wrapped.cast::<PyDict>()?;
-                curves.push(backtest_curve_from_dict(bm_dict, "Benchmark", true)?);
+                let bm_ref = wrapped.borrow();
+                curves.push(backtest_curve_from_dict(
+                    bm_ref.as_dict(py),
+                    "Benchmark",
+                    true,
+                )?);
             }
         }
         let opts = BacktestComparisonOptions {
@@ -2101,38 +2366,38 @@ impl PyBacktestResult {
     // -----------------------------------------------------------------------
 
     #[getter]
-    fn cagr(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        let dict = slf.cast::<PyDict>()?;
+    fn cagr(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        let dict = self.as_dict(py);
         Ok(dict
             .get_item("summary")?
-            .and_then(|s| safe_float(mapping_get(&s, "ann_return").ok().flatten())))
+            .and_then(|s| safe_float(py_mapping_get_str(&s, "ann_return").ok().flatten())))
     }
 
     #[getter]
-    fn sharpe(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        let dict = slf.cast::<PyDict>()?;
+    fn sharpe(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        let dict = self.as_dict(py);
         Ok(dict
             .get_item("summary")?
-            .and_then(|s| safe_float(mapping_get(&s, "sharpe").ok().flatten())))
+            .and_then(|s| safe_float(py_mapping_get_str(&s, "sharpe").ok().flatten())))
     }
 
     #[getter]
-    fn max_drawdown(slf: &Bound<'_, Self>) -> PyResult<Option<f64>> {
-        let dict = slf.cast::<PyDict>()?;
+    fn max_drawdown(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        let dict = self.as_dict(py);
         Ok(dict
             .get_item("summary")?
-            .and_then(|s| safe_float(mapping_get(&s, "max_drawdown").ok().flatten())))
+            .and_then(|s| safe_float(py_mapping_get_str(&s, "max_drawdown").ok().flatten())))
     }
 
     /// Compact summary dict excluding verbose per-symbol `holding_share` maps (AF-045).
     #[getter]
-    fn metrics<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        Self::summary_dict(slf, py)
+    fn metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.summary_dict(py)
     }
 
     /// Return a compact copy of `self['summary']` without per-symbol `holding_share` spam (AF-045).
-    fn summary_dict<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let dict = slf.cast::<PyDict>()?;
+    fn summary_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = self.as_dict(py);
         let out = PyDict::new(py);
         if let Some(summary) = dict.get_item("summary")?
             && let Ok(items) = summary.call_method0("items")
@@ -2157,8 +2422,8 @@ impl PyBacktestResult {
     ///
     /// Turnover convention: `turnover` is 2-way (`sum |Δw|`), `turnover_2way == turnover`,
     /// and `turnover_1way == 0.5 * turnover_2way`.
-    fn to_pandas<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let dict = slf.cast::<PyDict>()?;
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let dict = self.as_dict(py);
         let dates = extract_string_vec(dict, "dates")?;
         let returns = extract_f64_vec(dict, "returns")?;
         let nav = extract_f64_vec(dict, "nav")?;
@@ -2239,10 +2504,9 @@ impl PyBacktestResult {
         record_batch_to_pandas(py, batch)
     }
 
-    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let dict = slf.cast::<PyDict>()?;
-        let name = slf
-            .borrow()
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let dict = self.as_dict(py);
+        let name = self
             ._name
             .clone()
             .unwrap_or_else(|| "BacktestResult".to_string());
@@ -2250,9 +2514,9 @@ impl PyBacktestResult {
         let n = dates.len();
         let start = dates.first().map(String::as_str).unwrap_or("");
         let end = dates.last().map(String::as_str).unwrap_or("");
-        let cagr = Self::cagr(slf)?.unwrap_or(f64::NAN);
-        let sh = Self::sharpe(slf)?.unwrap_or(f64::NAN);
-        let mdd = Self::max_drawdown(slf)?.unwrap_or(f64::NAN);
+        let cagr = self.cagr(py)?.unwrap_or(f64::NAN);
+        let sh = self.sharpe(py)?.unwrap_or(f64::NAN);
+        let mdd = self.max_drawdown(py)?.unwrap_or(f64::NAN);
         Ok(format!(
             "BacktestResult(name={name:?}, dates={n} [{start}..{end}], cagr={:.2}%, sharpe={:.2}, mdd={:.2}%)",
             cagr * 100.0,
@@ -2268,7 +2532,7 @@ impl PyBacktestResult {
     /// Compute periodic (`freq="M" | "W" | "Y"`) return, vol, MDD, turnover, and optional benchmark-active table (`AF-061`).
     #[pyo3(signature = (freq="M", *, benchmark=None, periods_per_year=252.0, as_polars=false))]
     fn periodic_table<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         freq: &str,
         benchmark: Option<&Bound<'py, PyAny>>,
@@ -2290,7 +2554,7 @@ impl PyBacktestResult {
                 )));
             }
         };
-        let dict = slf.cast::<PyDict>()?;
+        let dict = self.as_dict(py);
         let metrics = backtest_metrics_from_dict(dict, "Strategy")?;
         let naive_dates = parse_ymd_dates(&metrics.dates);
         let bm_aligned = extract_aligned_benchmark_returns(py, &metrics.dates, benchmark)?;
@@ -2370,12 +2634,8 @@ impl PyBacktestResult {
 
     /// Compute calendar Year x Month return matrix with `YTD` column (`AF-061`).
     #[pyo3(signature = (*, as_polars=false))]
-    fn monthly_matrix<'py>(
-        slf: &Bound<'py, Self>,
-        py: Python<'py>,
-        as_polars: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let dict = slf.cast::<PyDict>()?;
+    fn monthly_matrix<'py>(&self, py: Python<'py>, as_polars: bool) -> PyResult<Bound<'py, PyAny>> {
+        let dict = self.as_dict(py);
         let metrics = backtest_metrics_from_dict(dict, "Strategy")?;
         let naive_dates = parse_ymd_dates(&metrics.dates);
         let input = alfars_diag::tearsheet_metrics::BacktestSeriesInput {
@@ -2416,7 +2676,7 @@ impl PyBacktestResult {
     /// Compute rolling return, volatility, Sharpe, MDD, and optional benchmark active/IR/beta series (`AF-061`).
     #[pyo3(signature = (window=63, *, benchmark=None, rf=None, periods_per_year=252.0, as_polars=false))]
     fn rolling_metrics<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         window: i64,
         benchmark: Option<&Bound<'py, PyAny>>,
@@ -2439,7 +2699,7 @@ impl PyBacktestResult {
                 "periods_per_year must be finite > 0.0 (got {periods_per_year})"
             )));
         }
-        let dict = slf.cast::<PyDict>()?;
+        let dict = self.as_dict(py);
         let metrics = backtest_metrics_from_dict(dict, "Strategy")?;
         let naive_dates = parse_ymd_dates(&metrics.dates);
         let bm_aligned = extract_aligned_benchmark_returns(py, &metrics.dates, benchmark)?;
@@ -2517,7 +2777,7 @@ impl PyBacktestResult {
     /// `down_capture_monthly`, `monthly_active_win_rate`).
     #[pyo3(signature = (*, benchmark=None, rf=None, ex_best_days=5, rolling_window=63, periods_per_year=252.0))]
     fn tearsheet<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         benchmark: Option<&Bound<'py, PyAny>>,
         rf: Option<&Bound<'py, PyAny>>,
@@ -2544,7 +2804,7 @@ impl PyBacktestResult {
             .map_err(|_| PyValueError::new_err("ex_best_days out of range"))?;
         let roll_u = usize::try_from(rolling_window)
             .map_err(|_| PyValueError::new_err("rolling_window out of range"))?;
-        let dict = slf.cast::<PyDict>()?;
+        let dict = self.as_dict(py);
         let metrics = backtest_metrics_from_dict(dict, "Strategy")?;
         let naive_dates = parse_ymd_dates(&metrics.dates);
         let bm_aligned = extract_aligned_benchmark_returns(py, &metrics.dates, benchmark)?;
@@ -2668,12 +2928,12 @@ fn extract_aligned_benchmark_returns(
         return Ok(None);
     }
     let bm_dict: Bound<'_, PyDict> = if let Ok(bm_res) = bm_any.cast::<PyBacktestResult>() {
-        bm_res.cast::<PyDict>()?.clone()
+        bm_res.borrow().as_dict(py).clone()
     } else if let Ok(d) = bm_any.cast::<PyDict>() {
         d.clone()
     } else {
         let wrapped = new_backtest_result_from_mapping(py, bm_any, None, 1.0, true)?;
-        wrapped.cast::<PyDict>()?.clone()
+        wrapped.borrow().as_dict(py).clone()
     };
     let bm_dates = extract_string_vec(&bm_dict, "dates")?;
     let bm_rets = extract_f64_vec(&bm_dict, "returns")?;
@@ -2690,7 +2950,7 @@ fn extract_aligned_benchmark_returns(
 }
 
 // ---------------------------------------------------------------------------
-// 7. BacktestComparison (dict subclass)
+// 7. BacktestComparison (read-only Mapping)
 // ---------------------------------------------------------------------------
 
 fn comparison_table_to_record_batch(table: &BacktestComparisonTable) -> PyResult<RecordBatch> {
@@ -2833,8 +3093,9 @@ fn unwrap_backtest_result<'py>(
     new_backtest_result_from_mapping(py, obj, Some(label.to_string()), 1.0, true)
 }
 
-/// Side-by-side multi-strategy backtest comparison returned by `lab.backtest_many(...)`
-/// or constructed from existing runs via `BacktestComparison.from_results(...)` (`AF-101`).
+/// Side-by-side multi-strategy backtest comparison (read-only `Mapping`) returned by
+/// `lab.backtest_many(...)` or constructed from existing runs via
+/// `BacktestComparison.from_results(...)` (`AF-101`).
 ///
 /// Key surfaces:
 /// - `.summary_table(detail="compact" | "pm", ...)`, `.to_polars(...)`, `.to_pandas(...)`:
@@ -2842,8 +3103,9 @@ fn unwrap_backtest_result<'py>(
 ///   cumulative `n_eff` / `dsr_cum` when `TrialLedgerConfig(mode="record")` is active (`AF-099`).
 /// - `.pbo(...)`: CSCV Probability of Backtest Overfitting across compared strategies.
 /// - `.plot(...)`: zero-dependency Rust SVG/HTML overlaid NAV + drawdown comparison.
-#[pyclass(name = "BacktestComparison", extends = PyDict)]
+#[pyclass(name = "BacktestComparison", mapping)]
 pub struct PyBacktestComparison {
+    data: Py<PyDict>,
     benchmark: Option<Py<PyBacktestResult>>,
     benchmark_name: String,
     ledger_dsr: BTreeMap<String, (f64, f64)>,
@@ -2855,8 +3117,12 @@ type AlignedBacktestEntries<'py> = (
 );
 
 impl PyBacktestComparison {
+    pub(crate) fn as_dict<'py>(&self, py: Python<'py>) -> &Bound<'py, PyDict> {
+        self.data.bind(py)
+    }
+
     fn aligned_entries<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         window: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<AlignedBacktestEntries<'py>> {
@@ -2872,7 +3138,7 @@ impl PyBacktestComparison {
                 }
             };
 
-        let dict = slf.cast::<PyDict>()?;
+        let dict = self.as_dict(py);
         let mut entries = Vec::with_capacity(dict.len());
         for (k, v) in dict.iter() {
             let name = if let Ok(s) = k.extract::<String>() {
@@ -2884,7 +3150,7 @@ impl PyBacktestComparison {
             entries.push((name, maybe_slice(res)?));
         }
 
-        let bm_opt = slf.borrow().benchmark.as_ref().map(|b| b.clone_ref(py));
+        let bm_opt = self.benchmark.as_ref().map(|b| b.clone_ref(py));
         let bm = match bm_opt {
             Some(b) => Some(maybe_slice(b.bind(py).clone())?),
             None => None,
@@ -2893,7 +3159,7 @@ impl PyBacktestComparison {
     }
 
     fn build_table<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         window: Option<&Bound<'py, PyAny>>,
         benchmark_override: Option<&Bound<'py, PyAny>>,
@@ -2906,15 +3172,13 @@ impl PyBacktestComparison {
                 "BacktestComparison.summary_table detail must be 'compact' or 'pm' (got {detail:?})"
             )));
         }
-        let (entries, bm_stored) = Self::aligned_entries(slf, py, window)?;
-        let (bm_name, ledger_dsr) = {
-            let r = slf.borrow();
-            (r.benchmark_name.clone(), r.ledger_dsr.clone())
-        };
+        let (entries, bm_stored) = self.aligned_entries(py, window)?;
+        let bm_name = &self.benchmark_name;
+        let ledger_dsr = &self.ledger_dsr;
         let mut metrics = Vec::with_capacity(entries.len());
         for (name, res) in &entries {
-            let d = res.cast::<PyDict>()?;
-            let mut m = backtest_metrics_from_dict(d, name)?;
+            let res_ref = res.borrow();
+            let mut m = backtest_metrics_from_dict(res_ref.as_dict(py), name)?;
             if let Some(&(n_eff, dsr_cum)) = ledger_dsr.get(name) {
                 m.n_eff = Some(n_eff);
                 m.dsr_cum = Some(dsr_cum);
@@ -2922,7 +3186,7 @@ impl PyBacktestComparison {
             metrics.push(m);
         }
         let bm_metrics = if let Some(bm_any) = benchmark_override.filter(|b| !b.is_none()) {
-            let bm_res = unwrap_backtest_result(py, bm_any, &bm_name)?;
+            let bm_res = unwrap_backtest_result(py, bm_any, bm_name)?;
             let bm_sliced = match window {
                 None => bm_res,
                 Some(w) => {
@@ -2930,13 +3194,13 @@ impl PyBacktestComparison {
                     PyBacktestResult::slice_inner(&bm_res, py, &s, Some(&e))?
                 }
             };
-            let d = bm_sliced.cast::<PyDict>()?;
-            Some(backtest_metrics_from_dict(d, &bm_name)?)
+            let bm_ref = bm_sliced.borrow();
+            Some(backtest_metrics_from_dict(bm_ref.as_dict(py), bm_name)?)
         } else {
             match &bm_stored {
                 Some(b) => {
-                    let d = b.cast::<PyDict>()?;
-                    Some(backtest_metrics_from_dict(d, &bm_name)?)
+                    let b_ref = b.borrow();
+                    Some(backtest_metrics_from_dict(b_ref.as_dict(py), bm_name)?)
                 }
                 None => None,
             }
@@ -2956,38 +3220,19 @@ impl PyBacktestComparison {
 #[pymethods]
 impl PyBacktestComparison {
     #[new]
-    #[pyo3(signature = (*_args, **_kwargs))]
-    fn py_new(
-        _args: &Bound<'_, PyTuple>,
-        _kwargs: Option<&Bound<'_, PyDict>>,
-    ) -> PyClassInitializer<Self> {
-        PyClassInitializer::from(Self {
-            benchmark: None,
-            benchmark_name: "Benchmark".to_string(),
-            ledger_dsr: BTreeMap::new(),
-        })
-    }
-
     #[pyo3(signature = (results=None, *, benchmark=None, benchmark_name="Benchmark"))]
-    fn __init__(
-        slf: &Bound<'_, Self>,
+    fn new(
         py: Python<'_>,
         results: Option<&Bound<'_, PyAny>>,
         benchmark: Option<&Bound<'_, PyAny>>,
         benchmark_name: &str,
-    ) -> PyResult<()> {
+    ) -> PyResult<Self> {
         let bm_val = match benchmark {
             None => None,
             Some(bm_any) if bm_any.is_none() => None,
             Some(bm_any) => Some(unwrap_backtest_result(py, bm_any, benchmark_name)?.unbind()),
         };
-        {
-            let mut r = slf.borrow_mut();
-            r.benchmark_name = benchmark_name.to_string();
-            r.benchmark = bm_val;
-            r.ledger_dsr.clear();
-        }
-        let dict = slf.cast::<PyDict>()?;
+        let dict = PyDict::new(py);
         if let Some(src) = results {
             let items = src.call_method0("items").map_err(|_| {
                 PyTypeError::new_err("BacktestComparison results must be a mapping")
@@ -3004,7 +3249,72 @@ impl PyBacktestComparison {
                 dict.set_item(name, res)?;
             }
         }
-        Ok(())
+        Ok(Self {
+            data: dict.unbind(),
+            benchmark: bm_val,
+            benchmark_name: benchmark_name.to_string(),
+            ledger_dsr: BTreeMap::new(),
+        })
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        mapping_getitem(self.as_dict(py), key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self.as_dict(py), key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> usize {
+        mapping_len(self.as_dict(py))
+    }
+
+    fn __bool__(&self, py: Python<'_>) -> bool {
+        mapping_bool(self.as_dict(py))
+    }
+
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_iter(self.as_dict(py))
+    }
+
+    fn __richcmp__(
+        &self,
+        py: Python<'_>,
+        other: &Bound<'_, PyAny>,
+        op: CompareOp,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_richcmp(self.as_dict(py), other, op)
+    }
+
+    /// Return a dynamic view of the compared strategy names.
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_keys(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the compared `BacktestResult` values.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_values(self.as_dict(py))
+    }
+
+    /// Return a dynamic view of the compared `(name, result)` pairs.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mapping_items(self.as_dict(py))
+    }
+
+    /// Return the `BacktestResult` for `key` if present, else `default`.
+    #[pyo3(signature = (key, default=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        mapping_get(self.as_dict(py), key, default)
+    }
+
+    /// Return a shallow `dict` copy of this comparison's strategy entries.
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        mapping_to_dict(self.as_dict(py))
     }
 
     /// Construct a `BacktestComparison` directly from a mapping of `BacktestResult` or `PipelineRun`
@@ -3079,7 +3389,7 @@ impl PyBacktestComparison {
         reason = "PyO3 BacktestComparison.summary_table mirrors multi-strategy table kwargs"
     )]
     fn summary_table<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         window: Option<&Bound<'py, PyAny>>,
         benchmark: Option<&Bound<'py, PyAny>>,
@@ -3088,7 +3398,7 @@ impl PyBacktestComparison {
         detail: &str,
         as_polars: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let table = Self::build_table(slf, py, window, benchmark, n_trials, rf, detail)?;
+        let table = self.build_table(py, window, benchmark, n_trials, rf, detail)?;
         let batch = comparison_table_to_record_batch(&table)?;
         if as_polars {
             record_batch_to_polars(py, batch)
@@ -3104,7 +3414,7 @@ impl PyBacktestComparison {
         reason = "PyO3 BacktestComparison.pbo mirrors CSCV-PBO configuration kwargs"
     )]
     fn pbo<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         n_subperiods: i64,
         max_combos: i64,
@@ -3133,7 +3443,7 @@ impl PyBacktestComparison {
         let max_combos_u = usize::try_from(max_combos)
             .map_err(|_| PyValueError::new_err("max_combos out of range"))?;
 
-        let (entries, _) = Self::aligned_entries(slf, py, window)?;
+        let (entries, _) = self.aligned_entries(py, window)?;
         if entries.len() < 2 {
             return Err(PyValueError::new_err(format!(
                 "BacktestComparison.pbo requires at least 2 strategies (got {})",
@@ -3142,8 +3452,8 @@ impl PyBacktestComparison {
         }
         let mut metrics = Vec::with_capacity(entries.len());
         for (name, res) in &entries {
-            let d = res.cast::<PyDict>()?;
-            metrics.push(backtest_metrics_from_dict(d, name)?);
+            let res_ref = res.borrow();
+            metrics.push(backtest_metrics_from_dict(res_ref.as_dict(py), name)?);
         }
         let mut common_set: BTreeSet<&str> = metrics[0].dates.iter().map(String::as_str).collect();
         for m in &metrics[1..] {
@@ -3177,7 +3487,7 @@ impl PyBacktestComparison {
         reason = "PyO3 BacktestComparison.to_polars mirrors summary_table kwargs"
     )]
     fn to_polars<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         window: Option<&Bound<'py, PyAny>>,
         benchmark: Option<&Bound<'py, PyAny>>,
@@ -3185,7 +3495,7 @@ impl PyBacktestComparison {
         rf: Option<&Bound<'py, PyAny>>,
         detail: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        Self::summary_table(slf, py, window, benchmark, n_trials, rf, detail, true)
+        self.summary_table(py, window, benchmark, n_trials, rf, detail, true)
     }
 
     /// Export the aligned multi-strategy comparison table as a `pandas.DataFrame`.
@@ -3195,7 +3505,7 @@ impl PyBacktestComparison {
         reason = "PyO3 BacktestComparison.to_pandas mirrors summary_table kwargs"
     )]
     fn to_pandas<'py>(
-        slf: &Bound<'py, Self>,
+        &self,
         py: Python<'py>,
         window: Option<&Bound<'py, PyAny>>,
         benchmark: Option<&Bound<'py, PyAny>>,
@@ -3203,7 +3513,7 @@ impl PyBacktestComparison {
         rf: Option<&Bound<'py, PyAny>>,
         detail: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        Self::summary_table(slf, py, window, benchmark, n_trials, rf, detail, false)
+        self.summary_table(py, window, benchmark, n_trials, rf, detail, false)
     }
 
     /// Render a zero-dependency Rust SVG/HTML overlaid NAV + drawdown comparison tearsheet.
@@ -3213,7 +3523,7 @@ impl PyBacktestComparison {
         reason = "PyO3 BacktestComparison.plot mirrors BacktestComparisonOptions rendering kwargs"
     )]
     fn plot(
-        slf: &Bound<'_, Self>,
+        &self,
         py: Python<'_>,
         title: Option<String>,
         window: Option<&Bound<'_, PyAny>>,
@@ -3222,16 +3532,16 @@ impl PyBacktestComparison {
         width: u32,
         height: u32,
     ) -> PyResult<PyTearsheet> {
-        let (entries, bm) = Self::aligned_entries(slf, py, window)?;
-        let bm_name = slf.borrow().benchmark_name.clone();
+        let (entries, bm) = self.aligned_entries(py, window)?;
+        let bm_name = &self.benchmark_name;
         let mut curves = Vec::with_capacity(entries.len() + usize::from(bm.is_some()));
         for (name, res) in &entries {
-            let d = res.cast::<PyDict>()?;
-            curves.push(backtest_curve_from_dict(d, name, false)?);
+            let res_ref = res.borrow();
+            curves.push(backtest_curve_from_dict(res_ref.as_dict(py), name, false)?);
         }
         if let Some(b) = &bm {
-            let d = b.cast::<PyDict>()?;
-            curves.push(backtest_curve_from_dict(d, &bm_name, true)?);
+            let b_ref = b.borrow();
+            curves.push(backtest_curve_from_dict(b_ref.as_dict(py), bm_name, true)?);
         }
         let opts = BacktestComparisonOptions {
             title,
@@ -3260,16 +3570,15 @@ impl PyBacktestComparison {
         Ok(sheet)
     }
 
-    fn _repr_html_(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<String> {
-        let table = Self::build_table(slf, py, None, None, None, None, "compact")?;
+    fn _repr_html_(&self, py: Python<'_>) -> PyResult<String> {
+        let table = self.build_table(py, None, None, None, None, "compact")?;
         Ok(render_backtest_comparison_html(&table))
     }
 
-    fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
-        let dict = slf.cast::<PyDict>()?;
-        let r = slf.borrow();
-        let bm = if r.benchmark.is_some() {
-            format!("{:?}", r.benchmark_name)
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let dict = self.as_dict(py);
+        let bm = if self.benchmark.is_some() {
+            format!("{:?}", self.benchmark_name)
         } else {
             "None".to_string()
         };
@@ -3291,19 +3600,19 @@ pub(crate) fn new_backtest_comparison<'py>(
     benchmark_name: String,
     ledger_dsr: BTreeMap<String, (f64, f64)>,
 ) -> PyResult<Bound<'py, PyBacktestComparison>> {
-    let obj = Bound::new(
-        py,
-        PyClassInitializer::from(PyBacktestComparison {
-            benchmark,
-            benchmark_name,
-            ledger_dsr,
-        }),
-    )?;
-    let dict = obj.cast::<PyDict>()?;
+    let dict = PyDict::new(py);
     for (k, v) in results {
         dict.set_item(k, v)?;
     }
-    Ok(obj)
+    Bound::new(
+        py,
+        PyBacktestComparison {
+            data: dict.unbind(),
+            benchmark,
+            benchmark_name,
+            ledger_dsr,
+        },
+    )
 }
 
 /// Read-only epoch face (`lab.epoch`): `cutoff` (ISO date str or None) + `generation`.

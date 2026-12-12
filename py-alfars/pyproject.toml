@@ -109,4 +109,4 @@ quote-style = "double"
 manifest-path = "../crates/alfars-py/Cargo.toml"
 python-source = "."
 module-name = "alfars._core"
-features = ["pyo3/extension-module"]
+features = ["pyo3/extension-module", "pyo3/abi3-py311"]

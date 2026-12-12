@@ -6,9 +6,11 @@ sync:
 	cd py-alfars && uv sync --extra dev --extra interop --extra demo
 
 build:
+	rm -f py-alfars/alfars/_core.cpython-*.so py-alfars/alfars/_core.cp*.pyd
 	cd py-alfars && uv run maturin develop --release
 
 build-dev:
+	rm -f py-alfars/alfars/_core.cpython-*.so py-alfars/alfars/_core.cp*.pyd
 	cd py-alfars && uv run maturin develop
 
 fmt:
