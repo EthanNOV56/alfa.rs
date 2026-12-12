@@ -1,7 +1,73 @@
 //! Read-only ClickHouse batch `DataSource` adapter and bounded `.env` reader (L1).
 
+use std::sync::OnceLock;
+
 use crate::schema::types::*;
 use alfars_core::time::{Date, DateRange, Timestamp};
+
+/// Default upper bound on materialized rows returned by a single ClickHouse batch pull
+/// or `query_rows` call, preventing unbounded heap growth on runaway queries.
+const DEFAULT_MAX_CLICKHOUSE_ROWS: usize = 20_000_000;
+
+fn shared_clickhouse_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("alfars-ch-batch-rt")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime init: {e}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(msg.clone()),
+    }
+}
+
+fn run_clickhouse_async<F, T>(source: SourceId, fut: F) -> Result<T, DataError>
+where
+    F: std::future::Future<Output = Result<T, DataError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let rt =
+        shared_clickhouse_runtime().map_err(|reason| DataError::Transport { source, reason })?;
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let handle = std::thread::Builder::new()
+            .name("alfars-ch-batch".into())
+            .spawn(move || rt.block_on(fut))
+            .map_err(|e| DataError::Transport {
+                source,
+                reason: format!("failed to spawn ClickHouse worker thread: {e}"),
+            })?;
+        handle.join().map_err(|_| DataError::Transport {
+            source,
+            reason: "ClickHouse batch worker thread terminated unexpectedly".into(),
+        })?
+    } else {
+        rt.block_on(fut)
+    }
+}
+
+fn collect_ch_secrets(host: &str, user: &str, password: Option<&str>) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if !host.trim().is_empty() {
+        secrets.push(host.trim().to_string());
+    }
+    if !user.trim().is_empty() && user.trim() != "default" {
+        secrets.push(user.trim().to_string());
+    }
+    if let Some(pwd) = password
+        && !pwd.is_empty()
+    {
+        secrets.push(pwd.to_string());
+    }
+    secrets
+}
+
+fn redact_ch_error(err: &impl std::fmt::Display, secrets: &[String]) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    super::clickhouse::redact_sensitive(&err.to_string(), &refs)
+}
 
 // ---------------------------------------------------------------------------
 // ClickHouse BatchPull (bars via .env).
@@ -177,10 +243,6 @@ impl Stock1dRow {
 pub struct ClickHouseBatchSource {
     id: SourceId,
     client: ::clickhouse::Client,
-    // The clickhouse crate is async while the DataSource verbs are sync; no
-    // shared runtime exists in the codebase, so the source owns a tokio
-    // runtime and bridges with `block_on` (tokio = full, Cargo.toml).
-    runtime: tokio::runtime::Runtime,
     pub(super) database: String,
     table: String,
     // Ingest supply-scope filter (cr-057alpha batch 2): restricts which
@@ -193,6 +255,10 @@ pub struct ClickHouseBatchSource {
     schema_map: SourceSchemaMap,
     cursors: std::collections::HashMap<DatasetHandle, SyncCursor>,
     pending_corrections: Vec<CorrectionRequest>,
+    /// Sensitive connection tokens redacted from any ClickHouse SDK error before surfacing.
+    secrets: Vec<String>,
+    /// Hard upper bound on materialized rows per query.
+    max_rows: usize,
 }
 
 impl ClickHouseBatchSource {
@@ -208,44 +274,55 @@ impl ClickHouseBatchSource {
             field_type: String,
         }
 
-        let query = self.client.query(
-            "SELECT table AS source_table, name AS field_name, type AS field_type \
-             FROM system.columns WHERE database = ? AND startsWith(table, 'stock_') \
-             AND name IN ('date', 'trade_date', 'time', 'datetime', 'timestamp', \
-             'code', 'symbol', 'ts_code', 'open', 'high', 'low', 'close', \
-             'vol', 'volume', 'amount', 'vwap') ORDER BY table, position LIMIT 128",
-        );
-        let rows = self.runtime.block_on(async {
+        let client = self.client.clone();
+        let database = self.database.clone();
+        let rows = run_clickhouse_async(self.id, async move {
+            let query = client.query(
+                "SELECT table AS source_table, name AS field_name, type AS field_type \
+                 FROM system.columns WHERE database = ? AND startsWith(table, 'stock_') \
+                 AND name IN ('date', 'trade_date', 'time', 'datetime', 'timestamp', \
+                 'code', 'symbol', 'ts_code', 'open', 'high', 'low', 'close', \
+                 'vol', 'volume', 'amount', 'vwap') ORDER BY table, position LIMIT 128",
+            );
             tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                query.bind(&self.database).fetch_all::<Column>(),
+                query.bind(&database).fetch_all::<Column>(),
             )
             .await
-            .map_err(|_| "catalog_timeout".to_owned())?
-            .map_err(|error| match error {
-                ::clickhouse::error::Error::Network(_) => "catalog_network_error".to_owned(),
-                ::clickhouse::error::Error::TimedOut => "catalog_timeout".to_owned(),
-                ::clickhouse::error::Error::SchemaMismatch(_) => {
-                    "catalog_schema_mismatch".to_owned()
-                }
-                ::clickhouse::error::Error::InvalidColumnsHeader(_) => {
-                    "catalog_invalid_columns_header".to_owned()
-                }
-                ::clickhouse::error::Error::BadResponse(message) => {
-                    // Only the numeric server code may leave this source boundary.
-                    let code = message.split_once("Code:").and_then(|(_, rest)| {
-                        rest.trim_start()
-                            .split(|c: char| !c.is_ascii_digit())
-                            .next()
-                            .and_then(|digits| digits.parse::<u32>().ok())
-                    });
-                    match code {
-                        Some(code) => format!("catalog_server_code_{code}"),
-                        None => "catalog_bad_response".to_owned(),
+            .map_err(|_| DataError::Internal {
+                reason: "catalog_timeout".to_owned(),
+            })?
+            .map_err(|error| {
+                let reason = match error {
+                    ::clickhouse::error::Error::Network(_) => "catalog_network_error".to_owned(),
+                    ::clickhouse::error::Error::TimedOut => "catalog_timeout".to_owned(),
+                    ::clickhouse::error::Error::SchemaMismatch(_) => {
+                        "catalog_schema_mismatch".to_owned()
                     }
-                }
-                _ => "catalog_query_failed".to_owned(),
+                    ::clickhouse::error::Error::InvalidColumnsHeader(_) => {
+                        "catalog_invalid_columns_header".to_owned()
+                    }
+                    ::clickhouse::error::Error::BadResponse(message) => {
+                        // Only the numeric server code may leave this source boundary.
+                        let code = message.split_once("Code:").and_then(|(_, rest)| {
+                            rest.trim_start()
+                                .split(|c: char| !c.is_ascii_digit())
+                                .next()
+                                .and_then(|digits| digits.parse::<u32>().ok())
+                        });
+                        match code {
+                            Some(code) => format!("catalog_server_code_{code}"),
+                            None => "catalog_bad_response".to_owned(),
+                        }
+                    }
+                    _ => "catalog_query_failed".to_owned(),
+                };
+                DataError::Internal { reason }
             })
+        })
+        .map_err(|e| match e {
+            DataError::Internal { reason } => reason,
+            other => other.to_string(),
         })?;
         Ok(rows
             .into_iter()
@@ -264,6 +341,7 @@ impl ClickHouseBatchSource {
         let password = env_or_dotenv("CLICKHOUSE_PASSWORD");
         validate_ch_host_port(&host, &port)?;
         super::clickhouse::validate_ch_ident(&database, "database")?;
+        let secrets = collect_ch_secrets(&host, &user, password.as_deref());
         let client = build_clickhouse_batch_client(
             &host,
             &port,
@@ -271,21 +349,24 @@ impl ClickHouseBatchSource {
             &user,
             password.as_deref().unwrap_or_default(),
         );
-        let runtime = tokio::runtime::Runtime::new().map_err(|e| DataError::Transport {
-            source: id,
-            reason: format!("tokio runtime init: {e}"),
-        })?;
         Ok(Self {
             id,
             client,
-            runtime,
             database,
             table,
             symbols: None,
             schema_map: SourceSchemaMap { entries: vec![] },
             cursors: std::collections::HashMap::new(),
             pending_corrections: Vec::new(),
+            secrets,
+            max_rows: DEFAULT_MAX_CLICKHOUSE_ROWS,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = max_rows;
+        self
     }
 
     /// Builder: the config-assembled schema map (rename increment +
@@ -321,6 +402,7 @@ impl ClickHouseBatchSource {
             super::clickhouse::validate_ch_ident(db, "database")?;
             self.database = db.to_string();
         }
+        self.secrets = collect_ch_secrets(&host, &user, password.as_deref());
         self.client = build_clickhouse_batch_client(
             &host,
             &port,
@@ -344,13 +426,15 @@ impl ClickHouseBatchSource {
     /// validation pinned on, a schema mismatch is an explicit error.
     pub fn query_rows<T>(&mut self, sql: &str) -> Result<Vec<T>, DataError>
     where
-        T: ::clickhouse::RowOwned + ::clickhouse::RowRead,
+        T: ::clickhouse::RowOwned + ::clickhouse::RowRead + Send + 'static,
     {
         let client = self.client.clone();
         let sql = sql.to_string();
         let id = self.id;
+        let secrets = self.secrets.clone();
+        let max_rows = self.max_rows;
         let timeout = std::time::Duration::from_secs(super::clickhouse::DEFAULT_CH_TIMEOUT_SECS);
-        self.runtime.block_on(async move {
+        run_clickhouse_async(id, async move {
             tokio::time::timeout(timeout, async move {
                 let mut cursor =
                     client
@@ -358,13 +442,20 @@ impl ClickHouseBatchSource {
                         .fetch::<T>()
                         .map_err(|e| DataError::Transport {
                             source: id,
-                            reason: e.to_string(),
+                            reason: redact_ch_error(&e, &secrets),
                         })?;
                 let mut rows = Vec::new();
                 while let Some(row) = cursor.next().await.map_err(|e| DataError::Transport {
                     source: id,
-                    reason: e.to_string(),
+                    reason: redact_ch_error(&e, &secrets),
                 })? {
+                    if rows.len() >= max_rows {
+                        return Err(DataError::ResourceLimit {
+                            detail: format!(
+                                "ClickHouse query_rows exceeded {max_rows}-row safety cap"
+                            ),
+                        });
+                    }
                     rows.push(row);
                 }
                 Ok(rows)
@@ -525,8 +616,10 @@ impl ClickHouseBatchSource {
     ) -> Result<Vec<Stock1dRow>, DataError> {
         let client = self.client.clone();
         let id = self.id;
+        let secrets = self.secrets.clone();
+        let max_rows = self.max_rows;
         let timeout = std::time::Duration::from_secs(super::clickhouse::DEFAULT_CH_TIMEOUT_SECS);
-        self.runtime.block_on(async move {
+        run_clickhouse_async(id, async move {
             tokio::time::timeout(timeout, async move {
                 let mut query = client.query(&sql);
                 for value in binds {
@@ -537,7 +630,7 @@ impl ClickHouseBatchSource {
                     log_clickhouse_error_category("fetch_stock1d.fetch", &e);
                     DataError::Transport {
                         source: id,
-                        reason: e.to_string(),
+                        reason: redact_ch_error(&e, &secrets),
                     }
                 })?;
                 let mut rows = Vec::new();
@@ -546,9 +639,16 @@ impl ClickHouseBatchSource {
                     log_clickhouse_error_category("fetch_stock1d.cursor_next", &e);
                     DataError::Transport {
                         source: id,
-                        reason: e.to_string(),
+                        reason: redact_ch_error(&e, &secrets),
                     }
                 })? {
+                    if rows.len() >= max_rows {
+                        return Err(DataError::ResourceLimit {
+                            detail: format!(
+                                "ClickHouse fetch_stock1d exceeded {max_rows}-row safety cap"
+                            ),
+                        });
+                    }
                     rows.push(row);
                 }
                 Ok(rows)
@@ -685,4 +785,116 @@ fn read_dotenv_var(key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[derive(Debug, ::clickhouse::Row, serde::Deserialize)]
+    struct SingleU8Row {
+        v: u8,
+    }
+
+    fn spawn_single_response_server(
+        status: &str,
+        body: Vec<u8>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = status.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn clickhouse_batch_inside_tokio_runtime_never_panics_and_redacts_errors() {
+        let (port, handle) = spawn_single_response_server(
+            "500 Internal Server Error",
+            b"Code: 516. Auth failed for http://127.0.0.1:8123/?password=super-secret-ch-pass"
+                .to_vec(),
+        );
+        let mut src = ClickHouseBatchSource::new(SourceId(1), "stock_1d")
+            .unwrap()
+            .with_endpoint(Some("127.0.0.1"), Some(&port.to_string()), Some("default"))
+            .unwrap();
+        src.secrets.push("super-secret-ch-pass".to_string());
+
+        let err = src.query_rows::<SingleU8Row>("SELECT 1 AS v").unwrap_err();
+        match err {
+            DataError::Transport { reason, .. } => {
+                assert!(
+                    !reason.contains("super-secret-ch-pass"),
+                    "leaked secret: {reason}"
+                );
+                assert!(!reason.contains("127.0.0.1"), "leaked host IP: {reason}");
+            }
+            other => panic!("expected DataError::Transport, got {other:?}"),
+        }
+        // Dropping `src` inside `#[tokio::test]` must not panic.
+        drop(src);
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn clickhouse_batch_query_rows_enforces_row_cap() {
+        // RowBinaryWithNamesAndTypes: 1 col ("v", "UInt8"), 3 rows: [10, 20, 30].
+        let mut body = Vec::new();
+        body.push(1); // num_columns = 1 (LEB128)
+        body.push(1); // len("v")
+        body.extend_from_slice(b"v");
+        body.push(5); // len("UInt8")
+        body.extend_from_slice(b"UInt8");
+        body.extend_from_slice(&[10u8, 20u8, 30u8]);
+
+        // Under cap (= 3), all rows decode cleanly.
+        let (ok_port, ok_handle) = spawn_single_response_server("200 OK", body.clone());
+        let mut ok_src = ClickHouseBatchSource::new(SourceId(2), "stock_1d")
+            .unwrap()
+            .with_endpoint(
+                Some("127.0.0.1"),
+                Some(&ok_port.to_string()),
+                Some("default"),
+            )
+            .unwrap()
+            .with_max_rows(3);
+        ok_src.client = ok_src
+            .client
+            .with_compression(::clickhouse::Compression::None);
+        let rows = ok_src.query_rows::<SingleU8Row>("SELECT v FROM t").unwrap();
+        let vals: Vec<u8> = rows.into_iter().map(|r| r.v).collect();
+        assert_eq!(vals, vec![10, 20, 30]);
+        ok_handle.join().unwrap();
+
+        // Above cap (= 2), streaming fails closed with ResourceLimit.
+        let (port, handle) = spawn_single_response_server("200 OK", body);
+        let mut src = ClickHouseBatchSource::new(SourceId(2), "stock_1d")
+            .unwrap()
+            .with_endpoint(Some("127.0.0.1"), Some(&port.to_string()), Some("default"))
+            .unwrap()
+            .with_max_rows(2);
+        src.client = src.client.with_compression(::clickhouse::Compression::None);
+
+        let err = src
+            .query_rows::<SingleU8Row>("SELECT v FROM t")
+            .unwrap_err();
+        assert!(
+            matches!(err, DataError::ResourceLimit { .. }),
+            "expected ResourceLimit on >2 rows, got {err:?}"
+        );
+        handle.join().unwrap();
+    }
 }

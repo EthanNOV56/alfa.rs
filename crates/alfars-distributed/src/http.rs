@@ -42,6 +42,7 @@ const TASK_BODY_BYTES: usize = 16_777_216;
 const ERROR_DETAIL_BYTES: usize = 4_096;
 const MAX_IN_FLIGHT_CONNECTIONS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(63);
 const HEAD_DEADLINE: StdDuration = StdDuration::from_secs(5);
+const ERROR_WRITE_DEADLINE: StdDuration = StdDuration::from_secs(5);
 const JSON_DEADLINE: StdDuration = StdDuration::from_secs(30);
 const BLOB_DEADLINE: StdDuration = StdDuration::from_secs(100);
 const SATURATION_WRITE_TIMEOUT: StdDuration = StdDuration::from_millis(250);
@@ -551,7 +552,7 @@ fn graceful_close_after_error(stream: &mut TcpStream, drain_timeout: Option<StdD
     }
 }
 
-fn write_error(stream: &mut TcpStream, error: LabError, deadline: Instant) {
+fn write_error(stream: &mut TcpStream, error: LabError, deadline: Instant, stop: &AtomicBool) {
     let (code, detail) = distributed_parts(error);
     let body = serde_json::to_vec(&DistributedResearchErrorBody {
         format_version: 1,
@@ -562,16 +563,22 @@ fn write_error(stream: &mut TcpStream, error: LabError, deadline: Instant) {
         b"{\"format_version\":1,\"code\":\"internal\",\"detail\":\"error encoding failed\"}"
             .to_vec()
     });
+    let now = Instant::now();
+    let bounded_deadline = now
+        + deadline
+            .saturating_duration_since(now)
+            .min(ERROR_WRITE_DEADLINE);
     let _ = write_response_deadline(
         stream,
         error_status(code),
         "application/json",
         &[],
         &body,
-        deadline,
-        None,
+        bounded_deadline,
+        Some(stop),
     );
-    graceful_close_after_error(stream, Some(GRACEFUL_CLOSE_TIMEOUT));
+    let drain_timeout = (!stop.load(Ordering::Acquire)).then_some(GRACEFUL_CLOSE_TIMEOUT);
+    graceful_close_after_error(stream, drain_timeout);
 }
 
 fn write_saturated_503(mut stream: TcpStream) {
@@ -1174,9 +1181,9 @@ fn handle_connection(
         let error_deadline = if stop.load(Ordering::Acquire) {
             Instant::now() + SATURATION_WRITE_TIMEOUT
         } else {
-            Instant::now() + JSON_DEADLINE
+            Instant::now() + ERROR_WRITE_DEADLINE
         };
-        write_error(&mut stream, error, error_deadline);
+        write_error(&mut stream, error, error_deadline, stop);
     }
 }
 
@@ -1376,7 +1383,7 @@ mod tests {
 
     use super::{
         ConnectionAdmission, RequestHeaders, read_request_head_from,
-        serve_research_listener_with_limits, spawn_with_permit, write_stream_response,
+        serve_research_listener_with_limits, spawn_with_permit, write_error, write_stream_response,
     };
     use crate::DistributedResearchErrorCode;
     use crate::error::sha256_hex_bytes;
@@ -1705,5 +1712,30 @@ mod tests {
         let handle = spawn_with_permit(permit, || panic!("test panic")).unwrap();
         assert!(handle.join().is_err());
         assert_eq!(admission.in_flight(), 0);
+    }
+
+    #[test]
+    fn distributed_http_write_error_honors_stop_flag_without_stalling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _peer = TcpStream::connect(addr).unwrap();
+        let (mut server_stream, _) = listener.accept().unwrap();
+
+        let stop = AtomicBool::new(true);
+        let t0 = Instant::now();
+        write_error(
+            &mut server_stream,
+            LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::InvalidRequest,
+                detail: "shutdown test".into(),
+            },
+            Instant::now() + Duration::from_secs(30),
+            &stop,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "write_error stalled during shutdown: {:?}",
+            t0.elapsed()
+        );
     }
 }

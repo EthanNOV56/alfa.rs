@@ -9,10 +9,10 @@ use alfars_warehouse::declarative::{
     AlphaAttemptRecord, DeclarativeCandidateInput, DeclarativeDisposition,
     DeclarativeFactorBatchReport, DeclarativeFactorRecord, DeclarativeFamilyPolicy,
     DeclarativeFreshness, DeclarativeLifecycle, DeclarativeOosVerdict, DeclarativePowerStatus,
-    DeclarativeReservation, DistributionSummaryPayload, FactorRole, IcDecayHorizonStats,
-    QuantileProfilePayload, YearlyIcStats, compute_fdr_map, estimate_power_status,
-    evaluate_alpha_rejections, evaluate_context_rejections, has_overlapping_tested_window,
-    transition_lifecycle,
+    DeclarativeReservation, DeclarativeWarehouseError, DistributionSummaryPayload, FactorRole,
+    IcDecayHorizonStats, QuantileProfilePayload, YearlyIcStats, compute_fdr_map,
+    estimate_power_status, evaluate_alpha_rejections, evaluate_context_rejections,
+    has_overlapping_tested_window, transition_lifecycle,
 };
 
 use crate::data::factor_record::FactorValueRecord;
@@ -715,7 +715,8 @@ pub fn run_declarative_test_batch(
     }
 
     // B1: Pull existing TrialLedger alpha trials fail-closed (never silently swallow read/firewall errors)
-    // and persist them into `state.external_ledger_trials` so `revise_policy` and `list()` share M_cum.
+    // and collect them to merge atomically under the warehouse lock so `revise_policy` and `list()` share M_cum.
+    let mut external_trials_to_merge: Vec<(String, f64)> = Vec::new();
     if ledger_mode != TrialLedgerMode::Off {
         let asset_class = lab.trial_ledger().map_or_else(
             || config.asset_class.clone(),
@@ -745,384 +746,414 @@ pub fn run_declarative_test_batch(
                     entry.record.eval_window.1,
                     entry.record.canonical_expr_ast_hash
                 );
-                state.external_ledger_trials.insert(key, p);
+                external_trials_to_merge.push((key, p));
             }
         }
     }
 
-    // 6. Create cohort & append new alpha attempts BEFORE computing cumulative BH/BY-FDR.
+    // 6-8. Reload authoritative on-disk state under cross-process ExclusiveFileLock,
+    //      re-reserve and merge this batch's evaluated attempts/decisions/peers on top of
+    //      any concurrent reservations or commits, recompute honest cumulative BH/BY-FDR,
+    //      and persist atomically.
     let cohort_id = sha256_hex(&format!(
         "cohort|{}|{}|{}|{}|{}",
         family_id, policy_id, eval_window.0, eval_window.1, at
     ));
     let batch_id = sha256_hex(&format!("batch|{}|{}", cohort_id, at));
 
-    let mut attempt_by_release: HashMap<String, AlphaAttemptRecord> = HashMap::new();
-    let mut oos_verdict_by_release: HashMap<String, DeclarativeOosVerdict> = HashMap::new();
-
-    for (cand, res, is_intra_alias) in &prepared_items {
-        if *is_intra_alias {
-            continue;
+    let wh = lab
+        .declarative_factor_warehouse()
+        .ok_or_else(|| LabError::Internal("FactorWarehouse is not configured".into()))?;
+    let report = wh.commit_with_locked_reload(|state| {
+        state.policies.insert(family_id.clone(), policy.clone());
+        for (k, p) in &external_trials_to_merge {
+            state.external_ledger_trials.insert(k.clone(), *p);
         }
-        // Interval-overlap anti-snooping per definition_id (s1 <= e2 && s2 <= e1).
-        let oos_verdict = if has_overlapping_tested_window(
-            &state.tested_windows,
-            &res.definition_id,
-            &eval_window.0,
-            &eval_window.1,
-        ) {
-            DeclarativeOosVerdict::Reused
-        } else {
-            DeclarativeOosVerdict::Fresh
-        };
-        oos_verdict_by_release.insert(res.release_id.clone(), oos_verdict);
 
-        let universe_name = cand
-            .universe
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
+        // Re-reserve candidates against the freshly reloaded state so concurrent writers'
+        // records, aliases, factor_ids, and event_seqs are strictly preserved.
+        let mut committed_items: Vec<(
+            &DeclarativeCandidateInput,
+            &str,
+            DeclarativeReservation,
+            bool,
+        )> = Vec::with_capacity(prepared_items.len());
+        let mut seen_rel_commit: BTreeSet<String> = BTreeSet::new();
+        for (cand, orig_res, _) in &prepared_items {
+            let fresh_res = wh.reserve_in_state(state, cand)?;
+            let is_intra_alias = !seen_rel_commit.insert(fresh_res.release_id.clone());
+            committed_items.push((
+                cand,
+                orig_res.release_id.as_str(),
+                fresh_res,
+                is_intra_alias,
+            ));
+        }
 
-        if cand.role == FactorRole::Alpha
-            && let Some(out) = eval_by_release.get(&res.release_id)
-        {
-            let attempt_id = sha256_hex(&format!("attempt|{}|{}", cohort_id, res.release_id));
+        let mut attempt_by_release: HashMap<String, AlphaAttemptRecord> = HashMap::new();
+        let mut oos_verdict_by_release: HashMap<String, DeclarativeOosVerdict> = HashMap::new();
+
+        for (cand, eval_key, res, is_intra_alias) in &committed_items {
+            if *is_intra_alias {
+                continue;
+            }
+            // Interval-overlap anti-snooping per definition_id (s1 <= e2 && s2 <= e1).
+            let oos_verdict = if has_overlapping_tested_window(
+                &state.tested_windows,
+                &res.definition_id,
+                &eval_window.0,
+                &eval_window.1,
+            ) {
+                DeclarativeOosVerdict::Reused
+            } else {
+                DeclarativeOosVerdict::Fresh
+            };
+            oos_verdict_by_release.insert(res.release_id.clone(), oos_verdict);
+
+            let universe_name = cand
+                .universe
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_string();
+
+            if cand.role == FactorRole::Alpha
+                && let Some(out) = eval_by_release.get(*eval_key)
+            {
+                let attempt_id = sha256_hex(&format!("attempt|{}|{}", cohort_id, res.release_id));
+                let peer_corr = cand
+                    .max_peer_corr
+                    .or_else(|| peer_corr_by_release.get(*eval_key).copied());
+                let att = AlphaAttemptRecord {
+                    attempt_id,
+                    release_id: res.release_id.clone(),
+                    definition_id: res.definition_id.clone(),
+                    canonical_ast_hash: res.canonical_ast_hash.clone(),
+                    universe: universe_name,
+                    family_id: family_id.clone(),
+                    eval_window: eval_window.clone(),
+                    effective_p_value: out.effective_p_value,
+                    raw_p_value: out.raw_p_value,
+                    mean_ic: out.mean_ic,
+                    std_rank_ic: out.std_rank_ic,
+                    scored_days: out.scored_days,
+                    hac_t: out.hac_t,
+                    monotonicity: out.monotonicity,
+                    coverage: out.coverage,
+                    finite_ratio: out.finite_ratio,
+                    truncation_max_diff: out.truncation_max_diff,
+                    paper_return_ann: out.paper_return_ann,
+                    live_return_ann: out.live_return_ann,
+                    paper_vs_live_gap: out.paper_vs_live_gap,
+                    max_peer_corr: peer_corr,
+                    power_status: out.power_status,
+                    out_of_sample_verdict: oos_verdict,
+                    evaluation_failed: out.evaluation_failed,
+                    recorded_at_micros: at,
+                };
+                state.alpha_attempts.push(att.clone());
+                attempt_by_release.insert(res.release_id.clone(), att);
+            }
+            let win_key = format!("{}|{}|{}", res.definition_id, eval_window.0, eval_window.1);
+            state.tested_windows.insert(win_key);
+        }
+
+        // Compute cumulative BH/BY-FDR across ALL persisted family alpha attempts + TrialLedger union.
+        let family_attempts: Vec<&AlphaAttemptRecord> = state
+            .alpha_attempts
+            .iter()
+            .filter(|a| a.family_id == family_id)
+            .collect();
+        let persisted_ext: Vec<(String, f64)> = state
+            .external_ledger_trials
+            .iter()
+            .map(|(k, &p)| (k.clone(), p))
+            .collect();
+        let (m_cum, q_by_hyp) =
+            compute_fdr_map(&family_attempts, &persisted_ext, &policy.fdr_method);
+
+        // 7. Apply admission decisions & persist immutable history events atomically.
+        let mut entries = Vec::with_capacity(committed_items.len());
+        let mut lifecycle_updates = Vec::new();
+        let mut decision_event_ids = Vec::new();
+
+        for (cand, eval_key, res, is_intra_alias) in &committed_items {
+            if *is_intra_alias {
+                if let Some(mut existing) = state.current.get(&res.release_id).cloned() {
+                    existing.disposition = Some(DeclarativeDisposition::ExactAlias);
+                    entries.push(existing);
+                }
+                continue;
+            }
+
+            let Some(out) = eval_by_release.get(*eval_key) else {
+                continue;
+            };
+            let oos_verdict = oos_verdict_by_release
+                .get(&res.release_id)
+                .copied()
+                .unwrap_or(DeclarativeOosVerdict::Fresh);
             let peer_corr = cand
                 .max_peer_corr
-                .or_else(|| peer_corr_by_release.get(&res.release_id).copied());
-            let att = AlphaAttemptRecord {
-                attempt_id,
+                .or_else(|| peer_corr_by_release.get(*eval_key).copied());
+
+            let (q_val_opt, rejections) = match cand.role {
+                FactorRole::Alpha => {
+                    let hyp_key = attempt_by_release
+                        .get(&res.release_id)
+                        .map(AlphaAttemptRecord::hypothesis_key)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{}|{}|default|{}",
+                                eval_window.0, eval_window.1, res.canonical_ast_hash
+                            )
+                        });
+                    let q = q_by_hyp.get(&hyp_key).copied().unwrap_or(1.0);
+                    let rej = evaluate_alpha_rejections(
+                        out.mean_ic,
+                        q,
+                        out.monotonicity,
+                        out.coverage,
+                        out.finite_ratio,
+                        out.truncation_max_diff,
+                        out.power_status,
+                        oos_verdict,
+                        out.evaluation_failed,
+                        &policy,
+                    );
+                    (Some(q), rej)
+                }
+                FactorRole::Context => {
+                    let rej = evaluate_context_rejections(
+                        out.coverage,
+                        out.finite_ratio,
+                        out.truncation_max_diff,
+                        out.evaluation_failed,
+                        &policy,
+                    );
+                    (None, rej)
+                }
+            };
+
+            let passed = rejections.is_empty();
+            let (prev_lifecycle, prev_freshness) = state.current.get(&res.release_id).map_or(
+                (DeclarativeLifecycle::Candidate, DeclarativeFreshness::Due),
+                |r| (r.lifecycle, r.freshness),
+            );
+
+            let (lifecycle, freshness, decision, disposition) =
+                transition_lifecycle(prev_lifecycle, prev_freshness, passed);
+
+            let seq = state.next_event_seq;
+            state.next_event_seq = state.next_event_seq.saturating_add(1);
+            let event_id = sha256_hex(&format!("event|{}|{}|{}", res.release_id, seq, decision));
+
+            if let Some(hist) = state.history.get_mut(&res.release_id) {
+                for old in hist.iter_mut() {
+                    old.is_current = false;
+                }
+            }
+
+            let base = state.current.get(&res.release_id).cloned().ok_or_else(|| {
+                DeclarativeWarehouseError::Storage(
+                    "reserved factor record missing during batch commit".into(),
+                )
+            })?;
+            let attempt_id = attempt_by_release
+                .get(&res.release_id)
+                .map(|a| a.attempt_id.clone())
+                .or_else(|| {
+                    Some(sha256_hex(&format!(
+                        "ctx-attempt|{}|{}",
+                        cohort_id, res.release_id
+                    )))
+                });
+
+            let reason_text = if let Some(ref detail) = out.failure_detail {
+                format!("{eff_reason} (eval_error: {detail})")
+            } else {
+                eff_reason.clone()
+            };
+
+            let record = DeclarativeFactorRecord {
                 release_id: res.release_id.clone(),
                 definition_id: res.definition_id.clone(),
+                display_name: base.display_name,
+                expression: base.expression,
                 canonical_ast_hash: res.canonical_ast_hash.clone(),
-                universe: universe_name,
+                universe: base.universe,
+                direction: base.direction,
+                role: cand.role,
+                asset_class: config.asset_class.clone(),
+                alias_count: base.alias_count,
+                tags: base.tags,
+                factor_id: base.factor_id,
                 family_id: family_id.clone(),
-                eval_window: eval_window.clone(),
-                effective_p_value: out.effective_p_value,
-                raw_p_value: out.raw_p_value,
+                policy_id: policy_id.clone(),
+                cohort_id: Some(cohort_id.clone()),
+                attempt_id,
+                warehouse_batch_id: batch_id.clone(),
+                decision_event_id: event_id.clone(),
+                decision: decision.to_string(),
+                admission_rejections: rejections,
+                lifecycle,
+                freshness,
+                disposition: Some(disposition),
+                eval_window: Some(eval_window.clone()),
                 mean_ic: out.mean_ic,
-                std_rank_ic: out.std_rank_ic,
-                scored_days: out.scored_days,
                 hac_t: out.hac_t,
+                raw_p_value: out.raw_p_value,
+                effective_p_value: out.effective_p_value,
+                adjusted_q_value: q_val_opt,
+                observed_effect: out.mean_ic,
+                minimum_effect: policy.minimum_effect,
+                meets_minimum_effect: match cand.role {
+                    FactorRole::Alpha => out
+                        .mean_ic
+                        .is_some_and(|ic| ic.is_finite() && ic >= policy.minimum_effect),
+                    FactorRole::Context => true,
+                },
                 monotonicity: out.monotonicity,
                 coverage: out.coverage,
                 finite_ratio: out.finite_ratio,
                 truncation_max_diff: out.truncation_max_diff,
                 paper_return_ann: out.paper_return_ann,
                 live_return_ann: out.live_return_ann,
-                paper_vs_live_gap: out.paper_vs_live_gap,
+                paper_vs_live_gap: if cand.role == FactorRole::Context {
+                    None
+                } else {
+                    out.paper_vs_live_gap
+                },
                 max_peer_corr: peer_corr,
-                power_status: out.power_status,
-                out_of_sample_verdict: oos_verdict,
-                evaluation_failed: out.evaluation_failed,
-                recorded_at_micros: at,
+                power_status: Some(out.power_status),
+                out_of_sample_verdict: Some(oos_verdict),
+                m_cum,
+                actor: eff_actor.clone(),
+                reason: reason_text,
+                event_sequence: seq,
+                at_micros: at,
+                is_current: true,
+                pillar: normalize_opt_text(&cand.pillar).or(base.pillar),
+                hypothesis: normalize_opt_text(&cand.hypothesis).or(base.hypothesis),
+                ic_decay: if cand.role == FactorRole::Context {
+                    None
+                } else {
+                    out.ic_decay.clone()
+                },
+                rank_autocorr: out.rank_autocorr,
+                yearly_ic: if cand.role == FactorRole::Context {
+                    None
+                } else {
+                    out.yearly_ic.clone()
+                },
+                quantile_profile: if cand.role == FactorRole::Context {
+                    None
+                } else {
+                    out.quantile_profile.clone()
+                },
+                nearest_peers: Vec::new(),
+                distribution_summary: if cand.role == FactorRole::Context {
+                    out.distribution_summary.clone()
+                } else {
+                    None
+                },
             };
-            state.alpha_attempts.push(att.clone());
-            attempt_by_release.insert(res.release_id.clone(), att);
-        }
-        let win_key = format!("{}|{}|{}", res.definition_id, eval_window.0, eval_window.1);
-        state.tested_windows.insert(win_key);
-    }
 
-    // Compute cumulative BH/BY-FDR across all persisted family alpha attempts + TrialLedger union.
-    let family_attempts: Vec<&AlphaAttemptRecord> = state
-        .alpha_attempts
-        .iter()
-        .filter(|a| a.family_id == family_id)
-        .collect();
-    let persisted_ext: Vec<(String, f64)> = state
-        .external_ledger_trials
-        .iter()
-        .map(|(k, &p)| (k.clone(), p))
-        .collect();
-    let (m_cum, q_by_hyp) = compute_fdr_map(&family_attempts, &persisted_ext, &policy.fdr_method);
-
-    // 7. Apply admission decisions & persist immutable history events atomically.
-    let mut entries = Vec::with_capacity(prepared_items.len());
-    let mut lifecycle_updates = Vec::new();
-    let mut decision_event_ids = Vec::new();
-
-    for (cand, res, is_intra_alias) in &prepared_items {
-        if *is_intra_alias {
-            if let Some(mut existing) = state.current.get(&res.release_id).cloned() {
-                existing.disposition = Some(DeclarativeDisposition::ExactAlias);
-                entries.push(existing);
-            }
-            continue;
+            state.current.insert(res.release_id.clone(), record.clone());
+            state
+                .history
+                .entry(res.release_id.clone())
+                .or_default()
+                .push(record.clone());
+            decision_event_ids.push(event_id);
+            lifecycle_updates.push(record.clone());
+            entries.push(record);
         }
 
-        let Some(out) = eval_by_release.get(&res.release_id) else {
-            continue;
-        };
-        let oos_verdict = oos_verdict_by_release
-            .get(&res.release_id)
-            .copied()
-            .unwrap_or(DeclarativeOosVerdict::Fresh);
-        let peer_corr = cand
-            .max_peer_corr
-            .or_else(|| peer_corr_by_release.get(&res.release_id).copied());
+        // 8. Finalize `nearest_peers` (top-8 other admitted/active releases) & persist `corr_snapshot`
+        //    using final authoritative lifecycles in `state.current` (`AF-112`).
+        if let Some(ref corr_rep) = corr_report_opt {
+            let nearest_peers_map = diag::build_nearest_peers_map(corr_rep, &state.current, 8);
+            let explicit_peer_corr: BTreeSet<String> = committed_items
+                .iter()
+                .filter(|(c, _, _, is_alias)| !*is_alias && c.max_peer_corr.is_some())
+                .map(|(_, _, r, _)| r.release_id.clone())
+                .collect();
 
-        let (q_val_opt, rejections) = match cand.role {
-            FactorRole::Alpha => {
-                let hyp_key = attempt_by_release
-                    .get(&res.release_id)
-                    .map(AlphaAttemptRecord::hypothesis_key)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{}|{}|default|{}",
-                            eval_window.0, eval_window.1, res.canonical_ast_hash
-                        )
-                    });
-                let q = q_by_hyp.get(&hyp_key).copied().unwrap_or(1.0);
-                let rej = evaluate_alpha_rejections(
-                    out.mean_ic,
-                    q,
-                    out.monotonicity,
-                    out.coverage,
-                    out.finite_ratio,
-                    out.truncation_max_diff,
-                    out.power_status,
-                    oos_verdict,
-                    out.evaluation_failed,
-                    &policy,
-                );
-                (Some(q), rej)
+            for (rel_id, peers) in &nearest_peers_map {
+                let max_from_peers = peers
+                    .first()
+                    .map(|p| p.spearman_corr.abs())
+                    .filter(|v| v.is_finite());
+                if let Some(cur) = state.current.get_mut(rel_id) {
+                    cur.nearest_peers = peers.clone();
+                    if !explicit_peer_corr.contains(rel_id)
+                        && let Some(m) = max_from_peers
+                    {
+                        cur.max_peer_corr = Some(m);
+                    }
+                }
+                if let Some(hist) = state.history.get_mut(rel_id)
+                    && let Some(last) = hist.last_mut()
+                    && last.at_micros == at
+                {
+                    last.nearest_peers = peers.clone();
+                    if !explicit_peer_corr.contains(rel_id)
+                        && let Some(m) = max_from_peers
+                    {
+                        last.max_peer_corr = Some(m);
+                    }
+                }
             }
-            FactorRole::Context => {
-                let rej = evaluate_context_rejections(
-                    out.coverage,
-                    out.finite_ratio,
-                    out.truncation_max_diff,
-                    out.evaluation_failed,
-                    &policy,
-                );
-                (None, rej)
+            for rec in &mut entries {
+                if let Some(peers) = nearest_peers_map.get(&rec.release_id) {
+                    rec.nearest_peers = peers.clone();
+                    if !explicit_peer_corr.contains(&rec.release_id)
+                        && let Some(m) = peers
+                            .first()
+                            .map(|p| p.spearman_corr.abs())
+                            .filter(|v| v.is_finite())
+                    {
+                        rec.max_peer_corr = Some(m);
+                    }
+                }
             }
-        };
-
-        let passed = rejections.is_empty();
-        let (prev_lifecycle, prev_freshness) = state.current.get(&res.release_id).map_or(
-            (DeclarativeLifecycle::Candidate, DeclarativeFreshness::Due),
-            |r| (r.lifecycle, r.freshness),
-        );
-
-        let (lifecycle, freshness, decision, disposition) =
-            transition_lifecycle(prev_lifecycle, prev_freshness, passed);
-
-        let seq = state.next_event_seq;
-        state.next_event_seq = state.next_event_seq.saturating_add(1);
-        let event_id = sha256_hex(&format!("event|{}|{}|{}", res.release_id, seq, decision));
-
-        if let Some(hist) = state.history.get_mut(&res.release_id) {
-            for old in hist.iter_mut() {
-                old.is_current = false;
+            for rec in &mut lifecycle_updates {
+                if let Some(peers) = nearest_peers_map.get(&rec.release_id) {
+                    rec.nearest_peers = peers.clone();
+                    if !explicit_peer_corr.contains(&rec.release_id)
+                        && let Some(m) = peers
+                            .first()
+                            .map(|p| p.spearman_corr.abs())
+                            .filter(|v| v.is_finite())
+                    {
+                        rec.max_peer_corr = Some(m);
+                    }
+                }
             }
+
+            state.corr_snapshot = Some(diag::build_persisted_corr_snapshot(
+                corr_rep,
+                &state.current,
+                &eval_window,
+                at,
+            ));
         }
 
-        let base = state.current.get(&res.release_id).cloned().ok_or_else(|| {
-            LabError::Internal("reserved factor record missing during batch commit".into())
-        })?;
-        let attempt_id = attempt_by_release
-            .get(&res.release_id)
-            .map(|a| a.attempt_id.clone())
-            .or_else(|| {
-                Some(sha256_hex(&format!(
-                    "ctx-attempt|{}|{}",
-                    cohort_id, res.release_id
-                )))
-            });
-
-        let reason_text = if let Some(ref detail) = out.failure_detail {
-            format!("{eff_reason} (eval_error: {detail})")
-        } else {
-            eff_reason.clone()
-        };
-
-        let record = DeclarativeFactorRecord {
-            release_id: res.release_id.clone(),
-            definition_id: res.definition_id.clone(),
-            display_name: base.display_name,
-            expression: base.expression,
-            canonical_ast_hash: res.canonical_ast_hash.clone(),
-            universe: base.universe,
-            direction: base.direction,
-            role: cand.role,
-            asset_class: config.asset_class.clone(),
-            alias_count: base.alias_count,
-            tags: base.tags,
-            factor_id: base.factor_id,
+        Ok(DeclarativeFactorBatchReport {
             family_id: family_id.clone(),
             policy_id: policy_id.clone(),
+            trigger: "cohort".to_string(),
             cohort_id: Some(cohort_id.clone()),
-            attempt_id,
             warehouse_batch_id: batch_id.clone(),
-            decision_event_id: event_id.clone(),
-            decision: decision.to_string(),
-            admission_rejections: rejections,
-            lifecycle,
-            freshness,
-            disposition: Some(disposition),
             eval_window: Some(eval_window.clone()),
-            mean_ic: out.mean_ic,
-            hac_t: out.hac_t,
-            raw_p_value: out.raw_p_value,
-            effective_p_value: out.effective_p_value,
-            adjusted_q_value: q_val_opt,
-            observed_effect: out.mean_ic,
-            minimum_effect: policy.minimum_effect,
-            meets_minimum_effect: match cand.role {
-                FactorRole::Alpha => out
-                    .mean_ic
-                    .is_some_and(|ic| ic.is_finite() && ic >= policy.minimum_effect),
-                FactorRole::Context => true,
-            },
-            monotonicity: out.monotonicity,
-            coverage: out.coverage,
-            finite_ratio: out.finite_ratio,
-            truncation_max_diff: out.truncation_max_diff,
-            paper_return_ann: out.paper_return_ann,
-            live_return_ann: out.live_return_ann,
-            paper_vs_live_gap: if cand.role == FactorRole::Context {
-                None
-            } else {
-                out.paper_vs_live_gap
-            },
-            max_peer_corr: peer_corr,
-            power_status: Some(out.power_status),
-            out_of_sample_verdict: Some(oos_verdict),
             m_cum,
-            actor: eff_actor.clone(),
-            reason: reason_text,
-            event_sequence: seq,
-            at_micros: at,
-            is_current: true,
-            pillar: normalize_opt_text(&cand.pillar).or(base.pillar),
-            hypothesis: normalize_opt_text(&cand.hypothesis).or(base.hypothesis),
-            ic_decay: if cand.role == FactorRole::Context {
-                None
-            } else {
-                out.ic_decay.clone()
-            },
-            rank_autocorr: out.rank_autocorr,
-            yearly_ic: if cand.role == FactorRole::Context {
-                None
-            } else {
-                out.yearly_ic.clone()
-            },
-            quantile_profile: if cand.role == FactorRole::Context {
-                None
-            } else {
-                out.quantile_profile.clone()
-            },
-            nearest_peers: Vec::new(),
-            distribution_summary: if cand.role == FactorRole::Context {
-                out.distribution_summary.clone()
-            } else {
-                None
-            },
-        };
+            entries,
+            lifecycle_updates,
+            decision_event_ids,
+        })
+    })?;
 
-        state.current.insert(res.release_id.clone(), record.clone());
-        state
-            .history
-            .entry(res.release_id.clone())
-            .or_default()
-            .push(record.clone());
-        decision_event_ids.push(event_id);
-        lifecycle_updates.push(record.clone());
-        entries.push(record);
-    }
-
-    // 8. Finalize `nearest_peers` (top-8 other admitted/active releases) & persist `corr_snapshot`
-    //    using final authoritative lifecycles in `state.current` (`AF-112`).
-    if let Some(ref corr_rep) = corr_report_opt {
-        let nearest_peers_map = diag::build_nearest_peers_map(corr_rep, &state.current, 8);
-        let explicit_peer_corr: BTreeSet<String> = prepared_items
-            .iter()
-            .filter(|(c, _, is_alias)| !*is_alias && c.max_peer_corr.is_some())
-            .map(|(_, r, _)| r.release_id.clone())
-            .collect();
-
-        for (rel_id, peers) in &nearest_peers_map {
-            let max_from_peers = peers
-                .first()
-                .map(|p| p.spearman_corr.abs())
-                .filter(|v| v.is_finite());
-            if let Some(cur) = state.current.get_mut(rel_id) {
-                cur.nearest_peers = peers.clone();
-                if !explicit_peer_corr.contains(rel_id)
-                    && let Some(m) = max_from_peers
-                {
-                    cur.max_peer_corr = Some(m);
-                }
-            }
-            if let Some(hist) = state.history.get_mut(rel_id)
-                && let Some(last) = hist.last_mut()
-                && last.at_micros == at
-            {
-                last.nearest_peers = peers.clone();
-                if !explicit_peer_corr.contains(rel_id)
-                    && let Some(m) = max_from_peers
-                {
-                    last.max_peer_corr = Some(m);
-                }
-            }
-        }
-        for rec in &mut entries {
-            if let Some(peers) = nearest_peers_map.get(&rec.release_id) {
-                rec.nearest_peers = peers.clone();
-                if !explicit_peer_corr.contains(&rec.release_id)
-                    && let Some(m) = peers
-                        .first()
-                        .map(|p| p.spearman_corr.abs())
-                        .filter(|v| v.is_finite())
-                {
-                    rec.max_peer_corr = Some(m);
-                }
-            }
-        }
-        for rec in &mut lifecycle_updates {
-            if let Some(peers) = nearest_peers_map.get(&rec.release_id) {
-                rec.nearest_peers = peers.clone();
-                if !explicit_peer_corr.contains(&rec.release_id)
-                    && let Some(m) = peers
-                        .first()
-                        .map(|p| p.spearman_corr.abs())
-                        .filter(|v| v.is_finite())
-                {
-                    rec.max_peer_corr = Some(m);
-                }
-            }
-        }
-
-        state.corr_snapshot = Some(diag::build_persisted_corr_snapshot(
-            corr_rep,
-            &state.current,
-            &eval_window,
-            at,
-        ));
-    }
-
-    // Persist atomically under the bound warehouse's mutex.
-    {
-        let wh = lab
-            .declarative_factor_warehouse()
-            .ok_or_else(|| LabError::Internal("FactorWarehouse is not configured".into()))?;
-        wh.commit_state_atomic(&mut state)?;
-    }
-
-    Ok(DeclarativeFactorBatchReport {
-        family_id,
-        policy_id,
-        trigger: "cohort".to_string(),
-        cohort_id: Some(cohort_id),
-        warehouse_batch_id: batch_id,
-        eval_window: Some(eval_window),
-        m_cum,
-        entries,
-        lifecycle_updates,
-        decision_event_ids,
-    })
+    Ok(report)
 }

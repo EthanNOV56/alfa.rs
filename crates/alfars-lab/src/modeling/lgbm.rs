@@ -354,6 +354,26 @@ pub fn research_lgbm(
     )
 }
 
+fn resolve_lgbm_window_workers(
+    total_workers: usize,
+    schedule_len: usize,
+    explicit_lgbm_threads: bool,
+    lgbm_num_threads: &mut usize,
+) -> usize {
+    if explicit_lgbm_threads {
+        let per_worker = (*lgbm_num_threads).max(1);
+        (total_workers / per_worker).min(schedule_len.max(1)).max(1)
+    } else {
+        let ww = total_workers.min(schedule_len.max(1)).max(1);
+        if ww == 1 && total_workers > 1 {
+            *lgbm_num_threads = total_workers;
+        } else {
+            *lgbm_num_threads = 1;
+        }
+        ww
+    }
+}
+
 /// Configurable, parallel walk-forward LightGBM research engine (`AF-015`..`AF-133`).
 #[allow(
     clippy::too_many_arguments,
@@ -532,14 +552,12 @@ pub fn research_lgbm_with_options(
 
     let requested_threads = options.max_threads.or_else(|| lab.budget_max_threads());
     let workers = Workers::resolve(requested_threads, true)?;
-    let window_workers = workers.count().min(schedule.len().max(1)).max(1);
-    if !explicit_lgbm_threads {
-        if window_workers == 1 && workers.count() > 1 {
-            lgbm_params.num_threads = workers.count();
-        } else {
-            lgbm_params.num_threads = 1;
-        }
-    }
+    let window_workers = resolve_lgbm_window_workers(
+        workers.count(),
+        schedule.len(),
+        explicit_lgbm_threads,
+        &mut lgbm_params.num_threads,
+    );
 
     let fit_slice_for_w0 =
         &x_all[fit_start * assets * features..inference_start * assets * features];
@@ -903,4 +921,35 @@ pub fn research_lgbm_live_row(
         alfars_strat::transform_cs_row_in_place(&mut out, FeatureTransformKind::CsZScore);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_lgbm_threads_caps_window_workers_to_avoid_oversubscription() {
+        let mut threads = 4usize;
+        assert_eq!(resolve_lgbm_window_workers(8, 10, true, &mut threads), 2);
+        assert_eq!(threads, 4);
+
+        let mut many_threads = 16usize;
+        assert_eq!(
+            resolve_lgbm_window_workers(8, 10, true, &mut many_threads),
+            1
+        );
+        assert_eq!(many_threads, 16);
+
+        // Implicit threads: multi-window gets 1 thread per booster, single-window gets all workers.
+        let mut auto_multi = 4usize;
+        assert_eq!(resolve_lgbm_window_workers(8, 5, false, &mut auto_multi), 5);
+        assert_eq!(auto_multi, 1);
+
+        let mut auto_single = 1usize;
+        assert_eq!(
+            resolve_lgbm_window_workers(8, 1, false, &mut auto_single),
+            1
+        );
+        assert_eq!(auto_single, 8);
+    }
 }

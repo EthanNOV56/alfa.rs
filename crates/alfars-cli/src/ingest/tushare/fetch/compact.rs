@@ -278,7 +278,7 @@ pub(super) fn compact_shards_to_hive(
         "compaction backup",
         &format!(".old-{}", spec.name),
     )?;
-    atomic_swap_table(&staging, &hive_dir, &old_dir)?;
+    atomic_swap_table(&cfg.save_dir, &staging, &hive_dir, &old_dir)?;
     let entry = state.entry(spec.name);
     set_u64(entry, "rows_total", total_rows);
     set_u64(entry, "partitions_total", partitions);

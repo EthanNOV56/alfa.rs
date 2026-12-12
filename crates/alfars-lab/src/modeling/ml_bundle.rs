@@ -25,6 +25,7 @@ use alfars_core::time::{Date, MarketTz, TradingDate};
 use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use alfars_persistence::fs::credential::{CredentialReadPolicy, read_secret_bytes};
+use alfars_persistence::fs::read_regular_nofollow_bounded;
 #[cfg(unix)]
 use alfars_persistence::fs::unix::UnixDirectoryChain;
 #[cfg(windows)]
@@ -40,6 +41,7 @@ use crate::factors::postprocess::resolve_strat_mask;
 use crate::session::{AlfarsLab, resolve_symbols};
 
 const NPY_MAGIC: &[u8; 6] = b"\x93NUMPY";
+const MAX_PREDICTIONS_NPY_BYTES: usize = 512 * 1024 * 1024;
 const BUNDLE_ID_DOMAIN: &[u8] = b"alfars.desensitized-bundle.v1\0";
 const PRIVATE_KEY_READ_POLICY: CredentialReadPolicy = CredentialReadPolicy {
     max_bytes: 64 * 1024 * 1024,
@@ -1211,12 +1213,13 @@ pub fn import_desensitized_predictions_npy(
     expected_bundle_id: &str,
     key_path: &Path,
 ) -> Result<DesensitizedImportResult, LabError> {
-    let bytes = fs::read(npy_path).map_err(|e| {
-        LabError::Internal(format!(
-            "ml_bundle: failed to read predictions .npy {}: {e}",
-            npy_path.display()
-        ))
-    })?;
+    let bytes =
+        read_regular_nofollow_bounded(npy_path, MAX_PREDICTIONS_NPY_BYTES).map_err(|e| {
+            LabError::Internal(format!(
+                "ml_bundle: failed to read predictions .npy {}: {e}",
+                npy_path.display()
+            ))
+        })?;
     import_desensitized_predictions_npy_bytes(&bytes, expected_bundle_id, key_path)
 }
 

@@ -1032,7 +1032,7 @@ mod tests {
             )
             .unwrap();
         }
-        let lease = pit_helpers::FetchLock::acquire(&root).unwrap();
+        let exclusive_writer = pit_helpers::FetchLock::acquire_exclusive(&root).unwrap();
         assert!(
             fixture
                 .env
@@ -1043,7 +1043,21 @@ mod tests {
                     256 * 1024 * 1024
                 )
                 .is_err(),
-            "public entry must acquire its source lease"
+            "public entry must fail closed when an exclusive writer holds _fetch.lock"
+        );
+        drop(exclusive_writer);
+        let lease = pit_helpers::FetchLock::acquire(&root).unwrap();
+        assert!(
+            fixture
+                .env
+                .daily_tradable_state(
+                    &fixture.input,
+                    &fixture.participation,
+                    StateBenchmark::Open,
+                    256 * 1024 * 1024
+                )
+                .is_ok(),
+            "concurrent shared PIT readers must not exclude each other"
         );
         let state_resolution = execution_listing_dates(
             &root,

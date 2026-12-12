@@ -715,6 +715,7 @@ impl DeclarativeFactorWarehouse {
         let mut cache_slot = self.state_lock.lock().map_err(|_| {
             DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
         })?;
+        let _file_lock = self.acquire_file_lock()?;
         let (mut state, _) = self.load_state_cached(&mut cache_slot)?;
 
         for (k, p) in extra_external_trials {

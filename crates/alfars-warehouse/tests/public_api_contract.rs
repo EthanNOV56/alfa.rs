@@ -305,6 +305,30 @@ fn public_api_authority_lease_single_coordinator_and_fail_closed_drop() {
         )
         .expect("reacquire authority after drop");
     drop(reacquired);
+
+    // Panic unwind inside `validate_external` must disarm transitional state 1 -> 0 via RAII guard.
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rw.open_authority_lease(
+            binding,
+            |_| panic!("simulated external validation panic"),
+            || Ok(()),
+        );
+    }));
+    assert!(panic_res.is_err());
+    let after_panic = rw
+        .open_authority_lease(binding, |_| Ok(()), || Ok(()))
+        .expect("authority state must not wedge at 1 after callback panic");
+    drop(after_panic);
+
+    // Hardlinked authority marker must be rejected fail-closed via single-fd fstat nlink check.
+    let marker_path = tmp.path().join("distributed-authority-binding-v1");
+    let hardlink = tmp.path().join("distributed-authority-binding-v1.hardlink");
+    std::fs::hard_link(&marker_path, &hardlink).expect("create marker hardlink");
+    assert!(matches!(
+        rw.open_authority_lease(binding, |_| Ok(()), || Ok(())),
+        Err(PersistenceError::AuthorityBindingMismatch(_))
+    ));
+    std::fs::remove_file(&hardlink).expect("remove marker hardlink");
 }
 
 #[test]

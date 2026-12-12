@@ -40,14 +40,18 @@ pub(crate) enum CredentialLoadError {
 /// Builds the single authoritative blocking HTTP client for external LLM requests.
 ///
 /// Guarantees:
-/// - Explicit timeout `Duration::from_micros(timeout_micros)`
+/// - Bounded connect timeout `min(Duration::from_micros(timeout_micros), 10s)`
+/// - Explicit total timeout `Duration::from_micros(timeout_micros)`
 /// - `reqwest::redirect::Policy::none()` (never follows 3xx redirects with Bearer auth)
 /// - `reqwest::retry::never()` (never silently duplicates paid inference requests)
 pub(crate) fn build_blocking_client(
     timeout_micros: u64,
 ) -> Result<reqwest::blocking::Client, &'static str> {
+    let total_timeout = std::time::Duration::from_micros(timeout_micros);
+    let connect_timeout = total_timeout.min(std::time::Duration::from_secs(10));
     reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_micros(timeout_micros))
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()

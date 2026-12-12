@@ -166,6 +166,7 @@ mod tests {
 
     struct TestServer {
         addr: SocketAddr,
+        lab: Arc<Mutex<AlfarsLab>>,
         security: Arc<SecurityState>,
         shutdown_tx: Option<oneshot::Sender<()>>,
         join: tokio::task::JoinHandle<()>,
@@ -174,6 +175,7 @@ mod tests {
     impl TestServer {
         async fn spawn(cfg: ServerConfig) -> Self {
             let state = build_app_state(&cfg).expect("build test app state");
+            let lab = Arc::clone(&state.lab);
             let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
                 .await
                 .expect("bind ephemeral loopback port");
@@ -196,6 +198,7 @@ mod tests {
             });
             Self {
                 addr,
+                lab,
                 security,
                 shutdown_tx: Some(tx),
                 join,
@@ -909,6 +912,61 @@ mod tests {
         assert_eq!(tampered.json()["code"], "audit_wal_integrity_error");
         tampered.assert_security_headers();
 
+        srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_on_blocking_handler_retains_concurrency_permit_until_thread_completes() {
+        let mut cfg = loopback_cfg();
+        cfg.max_concurrent_requests = 1;
+        cfg.request_timeout = Duration::from_millis(80);
+        let srv = TestServer::spawn(cfg).await;
+
+        // Hold the lab mutex on a separate OS thread to stall `/api/watchdog`'s `spawn_blocking` task.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let lab_ref = Arc::clone(&srv.lab);
+        let holder = std::thread::spawn(move || {
+            let _guard = lab_ref.lock().expect("lock lab mutex in test");
+            locked_tx.send(()).expect("signal locked");
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("wait until lab mutex held");
+
+        // Request 1 hits the 80ms request_timeout -> 504 Gateway Timeout, while its
+        // `spawn_blocking` OS thread remains blocked holding the sole concurrency permit.
+        let timed_out = send_http(srv.addr, "GET", "/api/watchdog", &[], b"").await;
+        assert_eq!(timed_out.status, 504);
+        assert_eq!(timed_out.json()["code"], "request_timeout");
+        timed_out.assert_security_headers();
+        assert_eq!(
+            srv.security.concurrency.available_permits(),
+            0,
+            "timed-out blocking handler must keep holding its semaphore permit until completion"
+        );
+
+        // Burst request 2 must be rejected immediately with 503 instead of bypassing admission.
+        let burst = send_http(srv.addr, "GET", "/api/watchdog", &[], b"").await;
+        assert_eq!(burst.status, 503);
+        assert_eq!(burst.json()["code"], "server_busy");
+        burst.assert_security_headers();
+
+        // Release the lab mutex so the stalled `spawn_blocking` thread completes and drops its permit.
+        release_tx.send(()).expect("release lab mutex");
+        holder.join().expect("join holder thread");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while srv.security.concurrency.available_permits() == 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(srv.security.concurrency.available_permits(), 1);
+
+        // Subsequent request succeeds once the blocking thread has genuinely exited.
+        let ok = send_http(srv.addr, "GET", "/api/watchdog", &[], b"").await;
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.json()["self_ok"], true);
         srv.stop().await;
     }
 }

@@ -63,4 +63,4 @@ pub use security_code_history::{
 pub use source::{TushareHiveSource, TushareProduct, derive_call_last_trading_date};
 pub use state::{FetchState, RETIRED_SW2014_L2_CODES};
 
-pub use pit_helpers::{PitQuery, SUSPEND_D_SUPPORT_START, default_save_dir};
+pub use pit_helpers::{FetchLock, PitQuery, SUSPEND_D_SUPPORT_START, default_save_dir};

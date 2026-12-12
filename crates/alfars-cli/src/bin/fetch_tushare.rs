@@ -305,10 +305,10 @@ fn run() -> Result<ExitCode> {
         client.set_raw_dir(cfg.raw_dir())?;
     }
 
-    // Per-table non-blocking locks: disjoint table sets fetch concurrently
-    // (index vs financial statements); overlapping sets still conflict.
-    // Legacy `_fetch.lock` is not consulted, so an older index process holding
-    // it does not block a new disjoint batch.
+    // Unified lock hierarchy across alfars-data (read-only shared `_fetch.lock`)
+    // and alfars-cli (exclusive per-table `_fetch.<table>.lock` for disjoint
+    // concurrent fetches, plus exclusive `_fetch.lock` strictly around mutating
+    // `atomic_swap_table` directory swaps and `_fetch_state.json` commits).
     let lock_tables: Vec<&str> = if parsed.migrate {
         resolve_names("all")?
     } else if parsed.index_code.is_some() {

@@ -5,11 +5,11 @@
 use alfars_persistence::PersistenceError;
 use alfars_persistence::atomic::lock::ExclusiveFileLock;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::fs::{open_append_regular_nofollow, read_regular_nofollow_bounded};
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::ops::Deref;
 use std::path::Path;
@@ -22,6 +22,7 @@ pub(crate) use alfars_data::storage::sources::tushare::state::{
 
 const STATE_LOCK_ATTEMPTS: usize = 600;
 const STATE_LOCK_SLEEP: Duration = Duration::from_millis(10);
+const MAX_FAIL_LOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Dirty-tracked writable wrapper around read-only L1 [`FetchState`].
 ///
@@ -86,6 +87,10 @@ impl WritableFetchState {
                 .with_context(|| format!("state directory {} unavailable", parent.display()))?;
         }
 
+        // Consistent lock hierarchy across alfars-data & alfars-cli:
+        // `_fetch.<table>.lock` < `_fetch.lock` < `_fetch_state.lock`.
+        let lake_lock_path = path.with_file_name("_fetch.lock");
+        let _lake_lock = acquire_state_lock(&lake_lock_path)?;
         let lock_path = path.with_file_name("_fetch_state.lock");
         let _lock = acquire_state_lock(&lock_path)?;
 
@@ -142,6 +147,22 @@ fn acquire_state_lock(lock_path: &Path) -> Result<ExclusiveFileLock> {
         }
     }
     bail!("state lock {} is busy", lock_path.display())
+}
+
+/// Acquire a non-blocking exclusive lake-wide swap lock (`<save_dir>/_fetch.lock`)
+/// fencing mutating `atomic_swap_table` directory swaps against concurrent shared
+/// read-only PIT readers (`alfars_data::storage::sources::tushare::FetchLock`).
+pub(crate) fn try_acquire_lake_swap_lock(save_dir: &Path) -> Result<ExclusiveFileLock> {
+    std::fs::create_dir_all(save_dir)
+        .with_context(|| format!("cannot create save dir {}", save_dir.display()))?;
+    let path = save_dir.join("_fetch.lock");
+    ExclusiveFileLock::try_acquire(&path).map_err(|err| match err {
+        PersistenceError::Busy(_) => anyhow::anyhow!(
+            "another reader or fetch/migrate process holds {}; refusing table swap",
+            path.display()
+        ),
+        other => anyhow::anyhow!("cannot acquire lake swap lock {}: {other}", path.display()),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +258,8 @@ pub(crate) fn log_fail(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut f = open_append_regular_nofollow(path, 0o600)
+        .map_err(|e| anyhow::anyhow!("cannot open failure log {}: {e}", path.display()))?;
     let now = Local::now().format("%Y-%m-%d %H:%M:%S");
     writeln!(f, "{now}\t{table}\t{unit}\t{err}")?;
     Ok(())
@@ -245,7 +267,10 @@ pub(crate) fn log_fail(
 
 /// Count recent failure lines written within the last 24h, optionally scoped to one table.
 pub(crate) fn count_failures_24h_for(path: &Path, table: Option<&str>) -> u64 {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = read_regular_nofollow_bounded(path, MAX_FAIL_LOG_BYTES) else {
+        return 0;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return 0;
     };
     let now = Local::now();
@@ -403,6 +428,41 @@ mod tests {
         assert_eq!(count_failures_24h_for(&p, None), 3);
         assert_eq!(count_failures_24h_for(&p, Some("income")), 2);
         assert_eq!(count_failures_24h_for(&p, Some("top_list")), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let link = dir.path().join("_failures_link.log");
+            symlink(&p, &link).unwrap();
+            assert!(log_fail(&link, "income", "000003.SZ", &"boom4").is_err());
+            assert_eq!(count_failures_24h_for(&link, None), 0);
+        }
+    }
+
+    #[test]
+    fn shared_pit_reader_excludes_lake_swap_lock_and_coexists_with_sibling_readers() {
+        use alfars_data::storage::sources::tushare::FetchLock as PitFetchLock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader_a = PitFetchLock::acquire(dir.path()).unwrap();
+        let reader_b = PitFetchLock::acquire(dir.path()).unwrap();
+
+        assert!(
+            try_acquire_lake_swap_lock(dir.path()).is_err(),
+            "exclusive swap lock must fail while shared PIT readers are active"
+        );
+        drop(reader_a);
+        assert!(try_acquire_lake_swap_lock(dir.path()).is_err());
+        drop(reader_b);
+
+        let swap = try_acquire_lake_swap_lock(dir.path()).unwrap();
+        assert!(
+            PitFetchLock::acquire(dir.path()).is_err(),
+            "shared PIT reader must fail while exclusive swap lock is held"
+        );
+        drop(swap);
+        assert!(PitFetchLock::acquire(dir.path()).is_ok());
     }
 
     #[test]

@@ -341,7 +341,7 @@ fn migrate_partitioned(
         "migration backup",
         &format!(".old-{}", spec.name),
     )?;
-    atomic_swap_table(&staging, &hive_dir, &old_dir)?;
+    atomic_swap_table(&cfg.save_dir, &staging, &hive_dir, &old_dir)?;
     set_str(entry, "schema_hash", &sig_hash);
     set_str(entry, "schema_hash_base", "part_file_schema");
     set_u64(entry, "rows_total", total_rows);

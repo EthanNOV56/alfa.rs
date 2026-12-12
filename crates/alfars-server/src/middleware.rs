@@ -8,7 +8,7 @@
 //! 5. Constant-time L1 `SecretBytes` Bearer authentication on `/api/*` when configured.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alfars_core::codec::json::{JsonLimits, deserialize_json_bounded};
@@ -22,7 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{MAX_BODY_BYTES, MAX_JSON_DEPTH, is_valid_token_bytes};
 use crate::error::ApiError;
@@ -91,19 +91,44 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
+/// Request-scoped concurrency permit transferable into `tokio::task::spawn_blocking`.
+///
+/// Moving the underlying [`OwnedSemaphorePermit`] into the blocking OS thread ensures
+/// that a request timeout (`504 Gateway Timeout`) does NOT release the concurrency slot
+/// prematurely while the blocking task is still executing.
+#[derive(Clone)]
+pub(crate) struct RequestConcurrencyPermit(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl RequestConcurrencyPermit {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    pub(crate) fn take(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
 async fn admission_and_timeout_middleware(
     State(state): State<Arc<SecurityState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let Ok(_permit) = Arc::clone(&state.concurrency).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&state.concurrency).try_acquire_owned() else {
         return ApiError::service_unavailable("server_busy", "server concurrency limit reached")
             .into_response();
     };
-    match tokio::time::timeout(state.request_timeout, next.run(req)).await {
+    let permit_holder = RequestConcurrencyPermit::new(permit);
+    req.extensions_mut().insert(permit_holder.clone());
+    let resp = match tokio::time::timeout(state.request_timeout, next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => ApiError::gateway_timeout().into_response(),
-    }
+    };
+    // If no handler moved the permit into `spawn_blocking`, release it here when the
+    // request completes or times out; if moved into `spawn_blocking`, `take()` returns `None`
+    // and the blocking OS thread keeps holding the slot until it finishes.
+    drop(permit_holder.take());
+    resp
 }
 
 async fn host_guard_middleware(

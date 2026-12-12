@@ -295,7 +295,13 @@ where
     };
 
     if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(exec)
+        std::thread::Builder::new()
+            .name("alfars-ch-http".into())
+            .spawn(exec)
+            .map_err(|e| DataError::Storage {
+                stage: "dataspec.clickhouse".into(),
+                reason: format!("failed to spawn ClickHouse HTTP worker thread: {e}"),
+            })?
             .join()
             .map_err(|_| DataError::Storage {
                 stage: "dataspec.clickhouse".into(),

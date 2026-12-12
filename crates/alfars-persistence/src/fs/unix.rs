@@ -330,6 +330,22 @@ pub(crate) fn open_path_nofollow(path: &Path) -> io::Result<OwnedFd> {
     .map_err(io::Error::from)
 }
 
+/// Internal helper opening/creating a regular append-only log file relative to CWD without
+/// following symlinks or blocking on FIFOs (`O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+pub(crate) fn open_path_append_nofollow(path: &Path, mode: u32) -> io::Result<OwnedFd> {
+    rustix::fs::open(
+        path,
+        OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        mode_from_bits(mode),
+    )
+    .map_err(io::Error::from)
+}
+
 /// Internal helper stating a path relative to CWD without following a terminal symlink.
 pub(crate) fn stat_path_nofollow(path: &Path) -> io::Result<UnixStat> {
     rustix::fs::statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)

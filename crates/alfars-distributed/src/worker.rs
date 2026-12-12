@@ -7,7 +7,8 @@ use std::fs::File;
 use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -29,7 +30,7 @@ use crate::config::{
     ResearchWorkerLaunchConfig, load_research_worker_config, parse_loopback_http_endpoint,
 };
 use crate::error::{FORMAT_VERSION, sha256_hex_bytes, valid_sha256};
-use crate::task_exec::{ExecutedResearchTask, execute_cached_research_task};
+use crate::task_exec::execute_cached_research_task;
 use crate::transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
     ResearchTransferStoreConfig,
@@ -852,20 +853,48 @@ fn required_members(
     Ok(descriptors)
 }
 
-fn execute_lease(
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), LabError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(worker_error(
+            DistributedResearchErrorCode::CoordinatorUnavailable,
+            "worker task cancelled during shutdown",
+        ));
+    }
+    Ok(())
+}
+
+fn execute_and_commit_lease(
     client: ResearchHttpClient,
     cache: ResearchTransferStore,
-    lease: ResearchTaskLease,
-) -> Result<ExecutedResearchTask, LabError> {
-    client.download(&lease, &lease.envelope.data_manifest, &cache)?;
+    lease_state: Arc<Mutex<TaskLeaseState>>,
+    commit_gate: Arc<Mutex<()>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), LabError> {
+    check_cancelled(&cancel)?;
+    let initial_lease = lease_state
+        .lock()
+        .map_err(|_| {
+            worker_error(
+                DistributedResearchErrorCode::Internal,
+                "worker lease state mutex poisoned",
+            )
+        })?
+        .lease
+        .clone();
+    client.download(
+        &initial_lease,
+        &initial_lease.envelope.data_manifest,
+        &cache,
+    )?;
+    check_cancelled(&cancel)?;
     let manifest_bytes = cache.read_blob_exact(
-        &lease.envelope.data_manifest,
-        lease.envelope.limits.max_task_allocation_bytes,
+        &initial_lease.envelope.data_manifest,
+        initial_lease.envelope.limits.max_task_allocation_bytes,
     )?;
     let manifest = MiningDataSnapshotManifest::decode_canonical(
         &manifest_bytes,
-        lease.envelope.limits.max_manifest_bytes,
-        lease.envelope.limits.max_task_allocation_bytes,
+        initial_lease.envelope.limits.max_manifest_bytes,
+        initial_lease.envelope.limits.max_task_allocation_bytes,
     )
     .map_err(|error| {
         worker_error(
@@ -873,11 +902,95 @@ fn execute_lease(
             format!("worker snapshot manifest failed validation: {error}"),
         )
     })?;
-    for descriptor in required_members(&manifest, &lease.envelope.permitted_date_images)? {
-        client.download(&lease, &descriptor, &cache)?;
+    for descriptor in required_members(&manifest, &initial_lease.envelope.permitted_date_images)? {
+        check_cancelled(&cancel)?;
+        let current_lease = snapshot_lease(&lease_state)?;
+        client.download(&current_lease, &descriptor, &cache)?;
     }
-    client.download(&lease, &lease.envelope.payload, &cache)?;
-    execute_cached_research_task(&lease, &cache, None)
+    check_cancelled(&cancel)?;
+    let payload_lease = snapshot_lease(&lease_state)?;
+    client.download(&payload_lease, &payload_lease.envelope.payload, &cache)?;
+    check_cancelled(&cancel)?;
+    let exec_lease = snapshot_lease(&lease_state)?;
+    let executed = execute_cached_research_task(&exec_lease, &cache, None)?;
+
+    // Upload & commit offloaded onto this task's worker thread so the main loop
+    // stays responsive and renews sibling task leases on schedule without starvation.
+    check_cancelled(&cancel)?;
+    let ckpt_lease = snapshot_lease(&lease_state)?;
+    client.upload(
+        &ckpt_lease,
+        &executed.checkpoint.payload,
+        &executed.checkpoint_bytes,
+    )?;
+    check_cancelled(&cancel)?;
+    let ckpt_post_lease = snapshot_lease(&lease_state)?;
+    let _: ResearchTaskCheckpointReceipt = client.post(
+        "/v1/tasks/checkpoint",
+        &ResearchTaskCheckpointRequest {
+            format_version: FORMAT_VERSION,
+            lease: ckpt_post_lease,
+            checkpoint: executed.checkpoint,
+        },
+        CONTROL_BYTES,
+    )?;
+    check_cancelled(&cancel)?;
+    let result_lease = snapshot_lease(&lease_state)?;
+    client.upload(
+        &result_lease,
+        &executed.result.payload,
+        &executed.result_bytes,
+    )?;
+    check_cancelled(&cancel)?;
+    let _commit_guard = commit_gate.lock().map_err(|_| {
+        worker_error(
+            DistributedResearchErrorCode::Internal,
+            "worker commit gate mutex poisoned",
+        )
+    })?;
+    check_cancelled(&cancel)?;
+    let commit_lease = snapshot_lease(&lease_state)?;
+    let _: ResearchTaskReceipt = client.post(
+        "/v1/tasks/commit",
+        &ResearchTaskCommitRequest {
+            format_version: FORMAT_VERSION,
+            lease: commit_lease,
+            result: executed.result,
+        },
+        CONTROL_BYTES,
+    )?;
+    let mut state = lease_state.lock().map_err(|_| {
+        worker_error(
+            DistributedResearchErrorCode::Internal,
+            "worker lease state mutex poisoned",
+        )
+    })?;
+    state.committed = true;
+    Ok(())
+}
+
+fn snapshot_lease(lease_state: &Mutex<TaskLeaseState>) -> Result<ResearchTaskLease, LabError> {
+    lease_state
+        .lock()
+        .map(|guard| guard.lease.clone())
+        .map_err(|_| {
+            worker_error(
+                DistributedResearchErrorCode::Internal,
+                "worker lease state mutex poisoned",
+            )
+        })
+}
+
+fn validate_lease_batch_bound(received: usize, maximum: usize) -> Result<(), LabError> {
+    if received > maximum {
+        return Err(worker_error(
+            DistributedResearchErrorCode::Integrity,
+            format!(
+                "coordinator returned {received} task leases exceeding requested maximum {maximum}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn lease_renewal_interval(lease: &ResearchTaskLease) -> Result<StdDuration, LabError> {
@@ -926,66 +1039,50 @@ where
     renew_fn()
 }
 
-struct ActiveTask {
+struct TaskLeaseState {
     lease: ResearchTaskLease,
+    committed: bool,
+}
+
+struct ActiveTask {
+    lease_state: Arc<Mutex<TaskLeaseState>>,
+    commit_gate: Arc<Mutex<()>>,
     renew_interval: StdDuration,
     lease_ttl: StdDuration,
     renewed_at: Instant,
-    handle: JoinHandle<Result<ExecutedResearchTask, LabError>>,
+    handle: JoinHandle<Result<(), LabError>>,
 }
 
-struct ActiveTaskPool(Vec<ActiveTask>);
+struct ActiveTaskPool {
+    tasks: Vec<ActiveTask>,
+    cancel: Arc<AtomicBool>,
+}
 
 impl ActiveTaskPool {
     fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            tasks: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 
 impl Drop for ActiveTaskPool {
     fn drop(&mut self) {
-        for task in self.0.drain(..) {
+        self.cancel.store(true, Ordering::Release);
+        for task in self.tasks.drain(..) {
             let _ = task.handle.join();
         }
     }
 }
 
-fn finish_task(client: &ResearchHttpClient, active: ActiveTask) -> Result<(), LabError> {
-    let executed = active.handle.join().map_err(|_| {
+fn finish_task(active: ActiveTask) -> Result<(), LabError> {
+    active.handle.join().map_err(|_| {
         worker_error(
             DistributedResearchErrorCode::Internal,
             "distributed Mine task thread panicked",
         )
-    })??;
-    client.upload(
-        &active.lease,
-        &executed.checkpoint.payload,
-        &executed.checkpoint_bytes,
-    )?;
-    let _: ResearchTaskCheckpointReceipt = client.post(
-        "/v1/tasks/checkpoint",
-        &ResearchTaskCheckpointRequest {
-            format_version: FORMAT_VERSION,
-            lease: active.lease.clone(),
-            checkpoint: executed.checkpoint,
-        },
-        CONTROL_BYTES,
-    )?;
-    client.upload(
-        &active.lease,
-        &executed.result.payload,
-        &executed.result_bytes,
-    )?;
-    let _: ResearchTaskReceipt = client.post(
-        "/v1/tasks/commit",
-        &ResearchTaskCommitRequest {
-            format_version: FORMAT_VERSION,
-            lease: active.lease,
-            result: executed.result,
-        },
-        CONTROL_BYTES,
-    )?;
-    Ok(())
+    })?
 }
 
 pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
@@ -1002,18 +1099,26 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
         .checked_sub(IDLE_POLL)
         .unwrap_or_else(Instant::now);
     loop {
-        let mut index = 0usize;
-        while index < active.0.len() {
-            if active.0[index].handle.is_finished() {
-                let completed = active.0.swap_remove(index);
-                finish_task(&client, completed)?;
-            } else {
-                index += 1;
-            }
-        }
-        for task in &mut active.0 {
-            if task.renewed_at.elapsed() >= task.renew_interval {
-                let lease_snapshot = task.lease.clone();
+        // Always renew due active task leases FIRST so finished-task reaping can
+        // never starve lease renewal of running sibling tasks.
+        for task in &mut active.tasks {
+            if !task.handle.is_finished() && task.renewed_at.elapsed() >= task.renew_interval {
+                // Skip if the worker thread is actively executing `/v1/tasks/commit`.
+                let Ok(_commit_guard) = task.commit_gate.try_lock() else {
+                    continue;
+                };
+                let (lease_snapshot, already_committed) = {
+                    let state = task.lease_state.lock().map_err(|_| {
+                        worker_error(
+                            DistributedResearchErrorCode::Internal,
+                            "worker lease state mutex poisoned",
+                        )
+                    })?;
+                    (state.lease.clone(), state.committed)
+                };
+                if already_committed {
+                    continue;
+                }
                 let response = renew_lease_with_retry(
                     || client.post("/v1/tasks/renew", &lease_snapshot, CONTROL_BYTES),
                     task.renewed_at,
@@ -1022,18 +1127,35 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
                 )?;
                 task.renew_interval = lease_renewal_interval(&response.lease)?;
                 task.lease_ttl = StdDuration::from_micros(response.lease.lease_ttl.micros());
-                task.lease = response.lease;
+                {
+                    let mut state = task.lease_state.lock().map_err(|_| {
+                        worker_error(
+                            DistributedResearchErrorCode::Internal,
+                            "worker lease state mutex poisoned",
+                        )
+                    })?;
+                    state.lease = response.lease;
+                }
                 task.renewed_at = Instant::now();
                 draining |= response.directive == ResearchWorkerLeaseDirective::Drain;
             }
         }
+        let mut index = 0usize;
+        while index < active.tasks.len() {
+            if active.tasks[index].handle.is_finished() {
+                let completed = active.tasks.swap_remove(index);
+                finish_task(completed)?;
+            } else {
+                index += 1;
+            }
+        }
         if last_poll.elapsed() >= IDLE_POLL
-            && (draining || active.0.len() < config.max_concurrent_tasks)
+            && (draining || active.tasks.len() < config.max_concurrent_tasks)
         {
             let maximum = if draining {
                 1
             } else {
-                config.max_concurrent_tasks - active.0.len()
+                config.max_concurrent_tasks - active.tasks.len()
             };
             let response: ResearchWorkerLeaseResponse = match client.post(
                 "/v1/tasks/lease",
@@ -1053,21 +1175,39 @@ pub fn run_research_worker(config_path: &Path) -> Result<(), LabError> {
                 Err(error) => return Err(error),
             };
             draining |= response.directive == ResearchWorkerLeaseDirective::Drain;
-            if draining && active.0.is_empty() && response.drain_receipt.is_some() {
+            if draining && active.tasks.is_empty() && response.drain_receipt.is_some() {
                 return Ok(());
             }
             if !draining {
+                validate_lease_batch_bound(response.leases.len(), maximum)?;
                 for lease in response.leases {
                     let renew_interval = lease_renewal_interval(&lease)?;
                     let lease_ttl = StdDuration::from_micros(lease.lease_ttl.micros());
                     let task_client = client.clone();
                     let task_cache = cache.clone();
-                    let task_lease = lease.clone();
-                    let handle = std::thread::spawn(move || {
-                        execute_lease(task_client, task_cache, task_lease)
-                    });
-                    active.0.push(ActiveTask {
+                    let lease_state = Arc::new(Mutex::new(TaskLeaseState {
                         lease,
+                        committed: false,
+                    }));
+                    let commit_gate = Arc::new(Mutex::new(()));
+                    let task_lease_state = Arc::clone(&lease_state);
+                    let task_commit_gate = Arc::clone(&commit_gate);
+                    let task_cancel = Arc::clone(&active.cancel);
+                    let handle = std::thread::Builder::new()
+                        .name(format!("alfars-worker-task-{}", active.tasks.len()))
+                        .spawn(move || {
+                            execute_and_commit_lease(
+                                task_client,
+                                task_cache,
+                                task_lease_state,
+                                task_commit_gate,
+                                task_cancel,
+                            )
+                        })
+                        .map_err(|error| io_error("worker task thread spawn failed", error))?;
+                    active.tasks.push(ActiveTask {
+                        lease_state,
+                        commit_gate,
                         renew_interval,
                         lease_ttl,
                         renewed_at: Instant::now(),
@@ -1216,29 +1356,50 @@ mod tests {
     }
 
     #[test]
-    fn active_task_pool_drop_joins_spawned_threads_on_error_exit() {
-        let joined_flag = Arc::new(AtomicBool::new(false));
-        let worker_flag = Arc::clone(&joined_flag);
+    fn active_task_pool_drop_sets_cancel_flag_before_joining_threads() {
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let worker_saw_cancel = Arc::clone(&saw_cancel);
         {
             let mut pool = ActiveTaskPool::new();
             let lease = sample_lease(300_000_000, 100_000_000);
-            pool.0.push(ActiveTask {
-                lease,
+            let task_cancel = Arc::clone(&pool.cancel);
+            pool.tasks.push(ActiveTask {
+                lease_state: Arc::new(Mutex::new(TaskLeaseState {
+                    lease,
+                    committed: false,
+                })),
+                commit_gate: Arc::new(Mutex::new(())),
                 renew_interval: StdDuration::from_secs(100),
                 lease_ttl: StdDuration::from_secs(300),
                 renewed_at: Instant::now(),
-                handle: std::thread::spawn(move || {
-                    std::thread::sleep(StdDuration::from_millis(30));
-                    worker_flag.store(true, Ordering::Release);
-                    Err(worker_error(
-                        DistributedResearchErrorCode::InvalidRequest,
-                        "simulated failure",
-                    ))
-                }),
+                handle: std::thread::Builder::new()
+                    .name("alfars-worker-cancel-test".into())
+                    .spawn(move || {
+                        while !task_cancel.load(Ordering::Acquire) {
+                            std::thread::sleep(StdDuration::from_millis(5));
+                        }
+                        worker_saw_cancel.store(true, Ordering::Release);
+                        check_cancelled(&task_cancel)
+                    })
+                    .unwrap(),
             });
-            // Drop pool immediately (simulating early Err return from run_research_worker).
+            // Drop pool immediately: must flip `cancel` before calling `handle.join()`.
         }
-        assert!(joined_flag.load(Ordering::Acquire));
+        assert!(saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn validate_lease_batch_bound_rejects_oversized_coordinator_response() {
+        assert!(validate_lease_batch_bound(0, 2).is_ok());
+        assert!(validate_lease_batch_bound(2, 2).is_ok());
+        let err = validate_lease_batch_bound(3, 2).unwrap_err();
+        assert!(matches!(
+            err,
+            LabError::DistributedResearch {
+                code: DistributedResearchErrorCode::Integrity,
+                ..
+            }
+        ));
     }
 
     #[test]

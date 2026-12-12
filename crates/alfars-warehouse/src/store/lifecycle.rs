@@ -26,6 +26,8 @@ use alfars_persistence::fs::unix::{
 use alfars_persistence::fs::windows::{
     WindowsStableDirectory, move_verified_file, validate_fixed_ntfs_volume,
 };
+#[cfg(target_os = "linux")]
+use alfars_persistence::fs::{open_regular_nofollow, read_regular_file_bounded};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 
 #[cfg(windows)]
@@ -276,6 +278,27 @@ impl FactorWarehouseStore {
         validate_external: impl FnOnce(bool) -> Result<(), PersistenceError>,
         commit_external: impl FnOnce() -> Result<(), PersistenceError>,
     ) -> Result<WarehouseAuthorityLease, PersistenceError> {
+        const MAX_AUTHORITY_MARKER_BYTES: usize = 64 * 1024;
+
+        /// RAII transition rollback guard: resets `coordinator_authority_state` (`1 -> 0`)
+        /// strictly BEFORE releasing `held_lock` on BOTH error returns AND panic unwinds.
+        struct AuthorityTransitionGuard<'a> {
+            inner: &'a LocalWarehouseInner,
+            held_lock: Option<File>,
+            armed: bool,
+        }
+
+        impl Drop for AuthorityTransitionGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.inner
+                        .coordinator_authority_state
+                        .store(0, Ordering::Release);
+                }
+                drop(self.held_lock.take());
+            }
+        }
+
         self.require_writable("open_authority_lease")?;
         self.initialize()?;
         self.inner
@@ -283,83 +306,80 @@ impl FactorWarehouseStore {
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| PersistenceError::AuthorityBusy)?;
 
-        let mut held_lock: Option<File> = None;
-        let opened = (|| {
-            if binding_bytes.is_empty() {
-                return Err(PersistenceError::InvalidConfig(
-                    "authority binding bytes must be non-empty".into(),
-                ));
-            }
-            let lock_path = self.root_join("locks/distributed-authority.lock");
-            validate_owned_path(&self.inner.canonical_root, &lock_path)?;
-            let lock_file = open_lock_nofollow(
-                &self.root_join("locks"),
-                "distributed-authority.lock",
-                false,
-                true,
-            )?;
-            flock_fd(&lock_file, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
-                if error.kind() == io::ErrorKind::WouldBlock {
-                    PersistenceError::AuthorityBusy
-                } else {
-                    fs_error(error)
-                }
-            })?;
-            held_lock = Some(lock_file);
-
-            let marker_path = self.root_join("distributed-authority-binding-v1");
-            validate_owned_path(&self.inner.canonical_root, &marker_path)?;
-            let warehouse_marker = match fs::symlink_metadata(&marker_path) {
-                Ok(metadata) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        if !metadata.is_file()
-                            || metadata.file_type().is_symlink()
-                            || metadata.nlink() != 1
-                        {
-                            return Err(PersistenceError::AuthorityBindingMismatch(
-                                "warehouse authority marker is not a private regular file".into(),
-                            ));
-                        }
-                    }
-                    Some(fs::read(&marker_path).map_err(fs_error)?)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(fs_error(error)),
-            };
-            if warehouse_marker
-                .as_ref()
-                .is_some_and(|stored| stored.as_slice() != binding_bytes)
-            {
-                return Err(PersistenceError::AuthorityBindingMismatch(
-                    "warehouse authority marker contains a different binding".into(),
-                ));
-            }
-            let marker_exists = warehouse_marker.is_some();
-            validate_external(marker_exists)?;
-            if !marker_exists {
-                write_atomic_bytes(&marker_path, binding_bytes)?;
-                sync_dir(&self.inner.canonical_root)?;
-            }
-            commit_external()?;
-
-            self.inner
-                .coordinator_authority_state
-                .store(2, Ordering::Release);
-            Ok(WarehouseAuthorityLease {
-                store: self.clone(),
-                lock_file: held_lock.take(),
-            })
-        })();
-        if opened.is_err() {
-            // Fail-closed error cleanup: clear authority state BEFORE dropping lock_file.
-            self.inner
-                .coordinator_authority_state
-                .store(0, Ordering::Release);
-            drop(held_lock);
+        let mut guard = AuthorityTransitionGuard {
+            inner: &self.inner,
+            held_lock: None,
+            armed: true,
+        };
+        if binding_bytes.is_empty() {
+            return Err(PersistenceError::InvalidConfig(
+                "authority binding bytes must be non-empty".into(),
+            ));
         }
-        opened
+        let lock_path = self.root_join("locks/distributed-authority.lock");
+        validate_owned_path(&self.inner.canonical_root, &lock_path)?;
+        let lock_file = open_lock_nofollow(
+            &self.root_join("locks"),
+            "distributed-authority.lock",
+            false,
+            true,
+        )?;
+        flock_fd(&lock_file, UnixLockMode::ExclusiveNonBlocking).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                PersistenceError::AuthorityBusy
+            } else {
+                fs_error(error)
+            }
+        })?;
+        guard.held_lock = Some(lock_file);
+
+        let marker_path = self.root_join("distributed-authority-binding-v1");
+        validate_owned_path(&self.inner.canonical_root, &marker_path)?;
+        let warehouse_marker = match open_regular_nofollow(&marker_path) {
+            Ok(mut file) => {
+                let stat = fstat_fd(&file).map_err(fs_error)?;
+                if !stat.is_file || stat.is_symlink || stat.nlink != 1 {
+                    return Err(PersistenceError::AuthorityBindingMismatch(
+                        "warehouse authority marker is not a private regular file".into(),
+                    ));
+                }
+                Some(read_regular_file_bounded(
+                    &mut file,
+                    MAX_AUTHORITY_MARKER_BYTES,
+                )?)
+            }
+            Err(PersistenceError::NotFound) => None,
+            Err(PersistenceError::Integrity(_)) => {
+                return Err(PersistenceError::AuthorityBindingMismatch(
+                    "warehouse authority marker is not a private regular file".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if warehouse_marker
+            .as_ref()
+            .is_some_and(|stored| stored.as_slice() != binding_bytes)
+        {
+            return Err(PersistenceError::AuthorityBindingMismatch(
+                "warehouse authority marker contains a different binding".into(),
+            ));
+        }
+        let marker_exists = warehouse_marker.is_some();
+        validate_external(marker_exists)?;
+        if !marker_exists {
+            write_atomic_bytes(&marker_path, binding_bytes)?;
+            sync_dir(&self.inner.canonical_root)?;
+        }
+        commit_external()?;
+
+        self.inner
+            .coordinator_authority_state
+            .store(2, Ordering::Release);
+        guard.armed = false;
+        Ok(WarehouseAuthorityLease {
+            store: self.clone(),
+            lock_file: guard.held_lock.take(),
+        })
     }
 
     pub(crate) fn query_index_ctx(&self) -> QueryIndexContext<'_> {

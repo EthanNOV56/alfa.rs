@@ -31,6 +31,7 @@ use alfars_data::storage::sources::tushare::hive::checked_partition_file;
 use alfars_data::storage::sources::tushare::source::TushareProduct;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use alfars_persistence::compress::{CompressionLevel, compress_block, decompress_block_exact};
+use alfars_persistence::fs::open_regular_nofollow;
 
 pub use super::postprocess_kernel::{
     MissingIndustryPolicy, PostprocessConfig, RegressWeightSpec, SizeSpec, StandardizeSpec,
@@ -294,7 +295,7 @@ pub fn read_cached_factor(
     max_bytes: u64,
     live_bytes: u64,
 ) -> Result<FactorValueRecord, LabError> {
-    let mut file = fs::File::open(path)
+    let mut file = open_regular_nofollow(path)
         .map_err(|e| LabError::Internal(format!("factor cache open failed: {e}")))?;
     let file_len = file
         .metadata()
@@ -479,7 +480,7 @@ fn file_stat_token(meta: &fs::Metadata) -> String {
 }
 
 fn sha256_file(path: &Path) -> Result<[u8; 32], LabError> {
-    let mut f = fs::File::open(path).map_err(|e| {
+    let mut f = open_regular_nofollow(path).map_err(|e| {
         LabError::Internal(format!(
             "factor cache source hash open {} failed: {e}",
             path.display()

@@ -14,19 +14,20 @@ use alfars_lab::{
     RollbackPlan, TelemetryKind,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::QueryRejection},
     routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::config::{
     DEFAULT_TELEMETRY_LIMIT, DEFAULT_WAREHOUSE_LIMIT, MAX_BODY_BYTES, MAX_JSON_DEPTH,
     MAX_TELEMETRY_LIMIT, MAX_WAREHOUSE_LIMIT,
 };
 use crate::error::ApiError;
-use crate::middleware::{BoundedJson, EmptyObject, read_json_bytes};
+use crate::middleware::{BoundedJson, EmptyObject, RequestConcurrencyPermit, read_json_bytes};
 
 const MAX_FACTOR_NAME_BYTES: usize = 256;
 
@@ -38,20 +39,31 @@ pub(crate) struct AppState {
     pub(crate) audit_wal_configured: bool,
 }
 
+fn take_permit(
+    permit: Option<Extension<RequestConcurrencyPermit>>,
+) -> Option<OwnedSemaphorePermit> {
+    permit.and_then(|Extension(holder)| holder.take())
+}
+
 async fn run_blocking<T: Send + 'static>(
+    permit: Option<OwnedSemaphorePermit>,
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|err| ApiError::internal("spawn_blocking", err))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|err| ApiError::internal("spawn_blocking", err))?
 }
 
 async fn run_lab<T: Send + 'static>(
     lab: &Arc<Mutex<AlfarsLab>>,
+    permit: Option<OwnedSemaphorePermit>,
     work: impl FnOnce(&mut AlfarsLab) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let lab = Arc::clone(lab);
-    run_blocking(move || {
+    run_blocking(permit, move || {
         let mut guard = lab
             .lock()
             .map_err(|_| ApiError::internal("lab_mutex", "lab state lock poisoned"))?;
@@ -242,8 +254,11 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn watchdog(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    run_lab(&state.lab, |lab| {
+async fn watchdog(
+    State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
+) -> Result<Json<Value>, ApiError> {
+    run_lab(&state.lab, take_permit(permit), |lab| {
         let r = lab.watchdog();
         Ok(json!({ "self_ok": r.self_ok, "checks": checks_to_json(r.checks), "at": r.at.micros() }))
     })
@@ -253,12 +268,13 @@ async fn watchdog(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 
 async fn telemetry(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     query: Result<Query<TelemetryQuery>, QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Query(params) =
         query.map_err(|_| ApiError::bad_request("invalid_query", "invalid telemetry query"))?;
     let limit = check_limit(params.limit, DEFAULT_TELEMETRY_LIMIT, MAX_TELEMETRY_LIMIT)?;
-    run_lab(&state.lab, move |lab| {
+    run_lab(&state.lab, take_permit(permit), move |lab| {
         let all = lab.telemetry(lab.clock_now());
         let total = all.len();
         let events: Vec<Value> = all
@@ -282,10 +298,11 @@ async fn telemetry(
 
 async fn gate(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     BoundedJson(req): BoundedJson<GateReq>,
 ) -> Result<Json<Value>, ApiError> {
     let kind = parse_gate_kind(&req.kind)?;
-    run_lab(&state.lab, move |lab| {
+    run_lab(&state.lab, take_permit(permit), move |lab| {
         let r = lab.gate(&GateRequest { kind, inputs: req.inputs });
         let (verdict, detail) = match r.verdict {
             GateVerdict::Pass => ("pass", None),
@@ -300,6 +317,7 @@ async fn gate(
 
 async fn deploy(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     BoundedJson(req): BoundedJson<DeployReq>,
 ) -> Result<Json<Value>, ApiError> {
     require_non_empty(
@@ -336,7 +354,7 @@ async fn deploy(
         },
         approval: None,
     };
-    run_lab(&state.lab, move |lab| {
+    run_lab(&state.lab, take_permit(permit), move |lab| {
         lab.deploy(&plan)
             .map(deploy_to_json)
             .map_err(ApiError::from_lab_error)
@@ -347,6 +365,7 @@ async fn deploy(
 
 async fn rollback(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     BoundedJson(req): BoundedJson<RollbackReq>,
 ) -> Result<Json<Value>, ApiError> {
     require_non_empty(
@@ -354,7 +373,7 @@ async fn rollback(
         "invalid_rollback_request",
         "release_id must be non-empty",
     )?;
-    run_lab(&state.lab, move |lab| {
+    run_lab(&state.lab, take_permit(permit), move |lab| {
         lab.rollback(&req.release_id)
             .map(deploy_to_json)
             .map_err(ApiError::from_lab_error)
@@ -365,6 +384,7 @@ async fn rollback(
 
 async fn incident(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     BoundedJson(req): BoundedJson<IncidentReq>,
 ) -> Result<Json<Value>, ApiError> {
     require_non_empty(
@@ -379,7 +399,7 @@ async fn incident(
         steps: req.steps,
         audit_id: ArchiveId::new(0),
     };
-    run_lab(&state.lab, move |lab| {
+    run_lab(&state.lab, take_permit(permit), move |lab| {
         let id = lab.incident(&protocol).map_err(ApiError::from_lab_error)?;
         Ok(json!({ "archive_id": id.as_u64() }))
     })
@@ -389,15 +409,19 @@ async fn incident(
 
 async fn warehouse_summary(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
 ) -> Result<Json<DeclarativeWarehouseSummary>, ApiError> {
     let wh = require_warehouse(&state)?;
-    run_blocking(move || wh.summary().map_err(ApiError::from_warehouse_error))
-        .await
-        .map(Json)
+    run_blocking(take_permit(permit), move || {
+        wh.summary().map_err(ApiError::from_warehouse_error)
+    })
+    .await
+    .map(Json)
 }
 
 async fn warehouse_factors(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     query: Result<Query<WarehouseFactorsQuery>, QueryRejection>,
 ) -> Result<Json<DeclarativeFactorPage>, ApiError> {
     let wh = require_warehouse(&state)?;
@@ -415,7 +439,7 @@ async fn warehouse_factors(
         non_empty_opt(p.search),
         non_empty_opt(p.after),
     );
-    run_blocking(move || {
+    run_blocking(take_permit(permit), move || {
         wh.list_filtered(
             &status,
             &freshness,
@@ -435,6 +459,7 @@ async fn warehouse_factors(
 
 async fn warehouse_factor_get(
     State(state): State<AppState>,
+    permit: Option<Extension<RequestConcurrencyPermit>>,
     Path(name): Path<String>,
 ) -> Result<Json<DeclarativeFactorRecord>, ApiError> {
     let wh = require_warehouse(&state)?;
@@ -446,21 +471,27 @@ async fn warehouse_factor_get(
         ));
     }
     let id = trimmed.to_string();
-    run_blocking(move || wh.get(&id).map_err(ApiError::from_warehouse_error))
-        .await
-        .map(Json)
+    run_blocking(take_permit(permit), move || {
+        wh.get(&id).map_err(ApiError::from_warehouse_error)
+    })
+    .await
+    .map(Json)
 }
 
 async fn audit_verify(
     State(state): State<AppState>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
+    let permit = req
+        .extensions()
+        .get::<RequestConcurrencyPermit>()
+        .and_then(RequestConcurrencyPermit::take);
     if let Some(bytes) = read_json_bytes(req, &state, true).await? {
         let _empty: EmptyObject =
             deserialize_json_bounded(&bytes, JsonLimits::new(MAX_BODY_BYTES, MAX_JSON_DEPTH))
                 .map_err(ApiError::from_json_error)?;
     }
-    run_lab(&state.lab, |lab| {
+    run_lab(&state.lab, permit, |lab| {
         let opt = lab
             .audit_engine()
             .verify_wal_chain()

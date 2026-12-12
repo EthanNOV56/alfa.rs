@@ -7,15 +7,18 @@ use std::io::Read;
 use std::path::Path;
 
 use alfars_expr::OperatorRegistry;
+use alfars_persistence::PersistenceError;
 use alfars_persistence::fs::credential::SecretBytes;
+use alfars_persistence::fs::read_regular_nofollow_bounded;
 use serde::{Deserialize, Serialize};
 
 pub use crate::error::ProviderError;
+#[cfg(test)]
+use crate::external::read_bounded;
 use crate::external::{
-    BoundedReadError, CredentialLoadError, MAX_ENV_BYTES, SYSTEM_PROMPT,
-    accepted_candidates_to_exprs, bearer_authorization_header, build_blocking_client,
-    decode_chat_completion, read_bounded, read_private_credential_file,
-    secret_from_printable_ascii,
+    CredentialLoadError, MAX_ENV_BYTES, SYSTEM_PROMPT, accepted_candidates_to_exprs,
+    bearer_authorization_header, build_blocking_client, decode_chat_completion,
+    read_private_credential_file, secret_from_printable_ascii,
 };
 use crate::grammar::{
     CandidateExpr, MAX_MINE_EXPR_DEPTH, MineExternalCandidateDisposition, classify_candidate,
@@ -31,21 +34,6 @@ const FORMAT: u16 = 2;
 const MAX_RESPONSE_BYTES: u64 = 1_048_576;
 const MAX_CONFIG_BYTES: usize = 4_194_304;
 const MAX_CHECKPOINT_BYTES: usize = 16 * MAX_RESPONSE_BYTES as usize + 65_536;
-
-fn map_bounded_read_error(error: BoundedReadError) -> ProviderError {
-    match error {
-        BoundedReadError::Overflow => ProviderError::Resource("provider bounded read overflow"),
-        BoundedReadError::AllocFailed => {
-            ProviderError::Resource("provider bounded read allocation failed")
-        }
-        BoundedReadError::ReadFailed => {
-            ProviderError::Invalid("provider bounded input read failed")
-        }
-        BoundedReadError::ExceededCap => {
-            ProviderError::Resource("provider bounded input exceeds cap")
-        }
-    }
-}
 
 fn map_credential_error(error: CredentialLoadError) -> ProviderError {
     match error {
@@ -145,9 +133,13 @@ struct ProviderConfigEntry {
 
 impl MineProviderProfileV2 {
     pub fn from_config_file(path: &Path, name: &str) -> Result<Self, ProviderError> {
-        let file = std::fs::File::open(path)
-            .map_err(|_| ProviderError::Invalid("provider configuration cannot be opened"))?;
-        let bytes = read_bounded(file, MAX_CONFIG_BYTES).map_err(map_bounded_read_error)?;
+        let bytes =
+            read_regular_nofollow_bounded(path, MAX_CONFIG_BYTES).map_err(|error| match error {
+                PersistenceError::LimitExceeded(_) => {
+                    ProviderError::Resource("provider bounded input exceeds cap")
+                }
+                _ => ProviderError::Invalid("provider configuration cannot be opened"),
+            })?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| ProviderError::Invalid("provider configuration must be UTF-8"))?;
         Self::from_toml(text, name)
@@ -2039,5 +2031,36 @@ thinking = "disabled"
 
         // Zero writes ever attempted during inspection/verification.
         assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_from_config_file_rejects_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("providers.toml");
+        std::fs::write(&real, DEEPSEEK_CONFIG).unwrap();
+        assert!(MineProviderProfileV2::from_config_file(&real, "deepseek").is_ok());
+
+        let link = dir.path().join("providers_link.toml");
+        symlink(&real, &link).unwrap();
+        assert!(matches!(
+            MineProviderProfileV2::from_config_file(&link, "deepseek"),
+            Err(ProviderError::Invalid(_))
+        ));
+
+        let fifo = dir.path().join("providers.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            MineProviderProfileV2::from_config_file(&fifo, "deepseek"),
+            Err(ProviderError::Invalid(_))
+        ));
     }
 }

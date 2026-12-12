@@ -139,6 +139,10 @@ pub fn market_utc_offset_micros(market: &str) -> Option<i64> {
     }
 }
 
+/// Hard cap on entries retained in process-global category & symbol intern tables
+/// so unbounded cardinality inputs cannot exhaust heap memory.
+const MAX_INTERN_ENTRIES: usize = 1_000_000;
+
 static CATEGORY_INTERN: std::sync::OnceLock<
     std::sync::RwLock<std::collections::HashMap<i64, std::sync::Arc<str>>>,
 > = std::sync::OnceLock::new();
@@ -158,21 +162,43 @@ fn instrument_symbol_intern_map()
         .get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
+fn intern_bounded<K>(
+    map: &std::sync::RwLock<std::collections::HashMap<K, std::sync::Arc<str>>>,
+    key: K,
+    label: &str,
+    cap: usize,
+) -> bool
+where
+    K: Eq + std::hash::Hash + Copy,
+{
+    let skip = map
+        .read()
+        .map(|g| g.contains_key(&key) || g.len() >= cap)
+        .unwrap_or(true);
+    if !skip
+        && let Ok(mut g) = map.write()
+        && !g.contains_key(&key)
+        && g.len() < cap
+    {
+        g.insert(key, std::sync::Arc::from(label));
+        return true;
+    }
+    false
+}
+
 /// Row-local deterministic 64-bit FNV-1a hash of a UTF-8 category label, masked
 /// to 52 positive bits (`1..=2^52-1`) so it round-trips losslessly through
 /// IEEE-754 `f64` and `v.round() as i64` (never colliding with the `-1` missing
 /// group sentinel) while remaining 100% invariant under physical future truncation.
 ///
-/// Also interns `(hash -> label)` into the process-wide read-mostly table so
-/// Expr DSL string predicates (`startswith`/`endswith`/`contains_str`/`str_slice`)
-/// can resolve the original UTF-8 text without expanding numeric `PanelCore` memory.
+/// Also interns `(hash -> label)` into the process-wide read-mostly table (bounded
+/// by [`MAX_INTERN_ENTRIES`]) so Expr DSL string predicates (`startswith`/`endswith`/
+/// `contains_str`/`str_slice`) can resolve the original UTF-8 text without expanding
+/// numeric `PanelCore` memory. Once saturated, hashing remains deterministic with
+/// zero additional heap growth.
 pub fn stable_category_hash_i64(label: &str) -> i64 {
     let key = alfars_core::ids::stable_category_hash_i64(label);
-    let map = category_intern_map();
-    let already = map.read().map(|g| g.contains_key(&key)).unwrap_or(false);
-    if !already && let Ok(mut g) = map.write() {
-        g.entry(key).or_insert_with(|| std::sync::Arc::from(label));
-    }
+    let _ = intern_bounded(category_intern_map(), key, label, MAX_INTERN_ENTRIES);
     key
 }
 
@@ -193,7 +219,7 @@ pub fn lookup_instrument_symbol(id: InstrumentId) -> Option<std::sync::Arc<str>>
 }
 
 /// Deterministic FNV-1a 64-bit `InstrumentId` mapping for a symbol code, also
-/// interned into the process-wide reverse lookup table.
+/// interned into the bounded process-wide reverse lookup table.
 pub fn stable_instrument_id(code: &str) -> InstrumentId {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in code.as_bytes() {
@@ -201,13 +227,30 @@ pub fn stable_instrument_id(code: &str) -> InstrumentId {
         h = h.wrapping_mul(0x100000001b3);
     }
     let id = InstrumentId(h);
-    let map = instrument_symbol_intern_map();
-    let already = map.read().map(|g| g.contains_key(&id)).unwrap_or(false);
-    if !already {
-        if let Ok(mut g) = map.write() {
-            g.entry(id).or_insert_with(|| std::sync::Arc::from(code));
-        }
+    if intern_bounded(instrument_symbol_intern_map(), id, code, MAX_INTERN_ENTRIES) {
         let _ = stable_category_hash_i64(code);
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intern_bounded_caps_growth_while_preserving_deterministic_hashes() {
+        let map: std::sync::RwLock<std::collections::HashMap<i64, std::sync::Arc<str>>> =
+            std::sync::RwLock::new(std::collections::HashMap::new());
+        for i in 0..10 {
+            let label = format!("cat_{i}");
+            let h = alfars_core::ids::stable_category_hash_i64(&label);
+            let inserted = intern_bounded(&map, h, &label, 4);
+            assert_eq!(inserted, i < 4);
+        }
+        let guard = map.read().unwrap();
+        assert_eq!(guard.len(), 4);
+        let h_overflow_1 = stable_category_hash_i64("overflow_probe_sym");
+        let h_overflow_2 = stable_category_hash_i64("overflow_probe_sym");
+        assert_eq!(h_overflow_1, h_overflow_2);
+    }
 }

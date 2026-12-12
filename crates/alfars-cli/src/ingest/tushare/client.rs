@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_data::storage::sources::tushare::hive::validate_path_component;
 use alfars_persistence::PersistenceError;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_with_atomic};
@@ -27,6 +28,7 @@ use alfars_persistence::fs::credential::SecretBytes;
 pub(crate) const RETRIES: usize = 3;
 pub(crate) const DEFAULT_SLEEP: f64 = 0.13;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PAGES: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub enum TushareError {
@@ -136,6 +138,7 @@ pub struct TushareClient {
     endpoint: String,
     token: SecretBytes,
     max_response_bytes: usize,
+    max_pages: usize,
     retry_sleep_scale: f64,
     last_call: Mutex<Instant>,
     min_interval: Mutex<f64>,
@@ -168,6 +171,7 @@ impl TushareClient {
             endpoint: endpoint.to_string(),
             token: SecretBytes::from_bytes(token.as_bytes().to_vec()),
             max_response_bytes: MAX_RESPONSE_BYTES,
+            max_pages: MAX_PAGES,
             retry_sleep_scale: 1.0,
             // Seed "last call was an hour ago" so the first call never waits.
             // Windows Instant starts near boot: on a freshly booted machine
@@ -187,6 +191,12 @@ impl TushareClient {
     #[cfg(test)]
     pub(crate) fn with_max_response_bytes(mut self, limit: usize) -> Self {
         self.max_response_bytes = limit;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_pages(mut self, max_pages: usize) -> Self {
+        self.max_pages = max_pages;
         self
     }
 
@@ -424,9 +434,10 @@ impl TushareClient {
         Ok(())
     }
 
-    /// Offset/limit pagination with duplicate-page guard (tushare silently
-    /// ignores offset on some endpoints; a repeated first page must never be
-    /// written as a complete result).
+    /// Offset/limit pagination with rolling content-hash duplicate/cycle guard
+    /// and a hard `max_pages` bound (tushare silently ignores offset or cycles
+    /// pages on some endpoints; a repeated page must never be written as a
+    /// complete result or loop unboundedly).
     pub(crate) fn call(
         &self,
         api: &str,
@@ -437,38 +448,58 @@ impl TushareClient {
         let Some(page) = page else {
             return self.query(api, params, fields).map(TableData::dedup);
         };
+        if page == 0 {
+            return Err(TushareError::InvalidRequest(
+                "pagination page size must be >= 1".to_string(),
+            ));
+        }
         let mut frames: Vec<TableData> = Vec::new();
+        let mut seen_page_hashes: HashSet<[u8; 32]> = HashSet::new();
         let mut offset = 0usize;
-        loop {
+        let mut completed = false;
+        for _ in 0..self.max_pages {
             let mut ps = params.clone();
             ps.insert("limit".to_string(), Value::Number((page as u64).into()));
             ps.insert("offset".to_string(), Value::Number((offset as u64).into()));
             let df = self.query(api, ps, fields)?;
-            if offset > 0 && !df.is_empty() && df == frames[0] {
-                let params_json = serde_json::to_string(&params).unwrap_or_default();
-                let err = TushareError::DuplicatePage {
-                    api: api.to_string(),
-                    params: params_json.clone(),
-                };
-                tracing::warn!(
-                    "  [warn] {api}: offset {offset} ignored by server (duplicate page)"
-                );
-                let fail_log = self
-                    .fail_log
-                    .lock()
-                    .map_err(|_| TushareError::Raw("fail_log lock poisoned".to_string()))?
-                    .clone();
-                if let Some(log) = fail_log {
-                    let _ = crate::ingest::tushare::state::log_fail(&log, api, &params_json, &err);
+            if !df.is_empty() {
+                let page_hash = hash_table_page(&df)?;
+                if !seen_page_hashes.insert(page_hash) {
+                    let params_json = serde_json::to_string(&params).unwrap_or_default();
+                    let err = TushareError::DuplicatePage {
+                        api: api.to_string(),
+                        params: params_json.clone(),
+                    };
+                    tracing::warn!(
+                        "  [warn] {api}: offset {offset} returned duplicate/cycling page"
+                    );
+                    let fail_log = self
+                        .fail_log
+                        .lock()
+                        .map_err(|_| TushareError::Raw("fail_log lock poisoned".to_string()))?
+                        .clone();
+                    if let Some(log) = fail_log {
+                        let _ =
+                            crate::ingest::tushare::state::log_fail(&log, api, &params_json, &err);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
             let done = df.len() < page;
             frames.push(df);
             if done {
+                completed = true;
                 break;
             }
-            offset += page;
+            offset = offset
+                .checked_add(page)
+                .ok_or_else(|| TushareError::Http("pagination offset overflow".to_string()))?;
+        }
+        if !completed {
+            return Err(TushareError::Http(format!(
+                "{api}: pagination exceeded hard cap of {} pages",
+                self.max_pages
+            )));
         }
         Ok(TableData::concat(frames))
     }
@@ -490,6 +521,13 @@ impl TushareClient {
         *last = Instant::now();
         Ok(())
     }
+}
+
+fn hash_table_page(df: &TableData) -> Result<[u8; 32], TushareError> {
+    let mut sink = Sha256Sink::new();
+    serde_json::to_writer(&mut sink, &(&df.fields, &df.rows))
+        .map_err(|e| TushareError::Http(format!("failed hashing response page: {e}")))?;
+    Ok(sink.finish().1)
 }
 
 fn read_response_bounded(
@@ -878,5 +916,60 @@ mod tests {
         );
         server.join().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tushare_client_detects_cycling_pages_and_enforces_max_pages_cap() {
+        let page_reply = |items: &str| {
+            let payload = format!(
+                "{{\"code\":0,\"msg\":null,\"data\":{{\"fields\":[\"id\"],\"items\":{items}}}}}"
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+        };
+
+        // Cycling pattern: page 0 = [1], page 1 = [2], page 2 = [2] (repeats page 1, NOT page 0).
+        let (endpoint, calls, server) = spawn_raw_http_server(vec![
+            page_reply("[[1]]"),
+            page_reply("[[2]]"),
+            page_reply("[[2]]"),
+        ]);
+        let client = TushareClient::new(&endpoint, "secret-token")
+            .unwrap()
+            .without_retry_sleep();
+        client.set_min_interval(0.0).unwrap();
+        let err = client
+            .call("shibor", Map::new(), None, Some(1))
+            .unwrap_err();
+        assert!(matches!(err, TushareError::DuplicatePage { .. }));
+        server.join().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Distinct full pages exceeding max_pages=2 must terminate cleanly.
+        let (endpoint_cap, calls_cap, server_cap) =
+            spawn_raw_http_server(vec![page_reply("[[10]]"), page_reply("[[20]]")]);
+        let client_cap = TushareClient::new(&endpoint_cap, "secret-token")
+            .unwrap()
+            .with_max_pages(2)
+            .without_retry_sleep();
+        client_cap.set_min_interval(0.0).unwrap();
+        let err_cap = client_cap
+            .call("shibor", Map::new(), None, Some(1))
+            .unwrap_err();
+        assert!(
+            matches!(err_cap, TushareError::Http(ref msg) if msg.contains("hard cap of 2 pages")),
+            "expected max_pages cap error, got {err_cap:?}"
+        );
+        server_cap.join().unwrap();
+        assert_eq!(calls_cap.load(Ordering::SeqCst), 2);
+
+        // page == 0 fails closed before any HTTP call.
+        assert!(matches!(
+            client_cap.call("shibor", Map::new(), None, Some(0)),
+            Err(TushareError::InvalidRequest(_))
+        ));
     }
 }

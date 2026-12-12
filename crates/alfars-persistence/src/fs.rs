@@ -13,12 +13,13 @@ pub mod unix;
 pub mod windows;
 
 use std::ffi::OsStr;
-#[cfg(not(windows))]
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::{Component, PathBuf, Prefix};
+
+use crate::error::PersistenceError;
 
 /// Unix publication uses descriptors. Windows retains a strong no-delete-share
 /// guard on every ancestor, so an absolute name cannot be redirected by moving
@@ -66,6 +67,206 @@ impl CorpusDirectory {
 /// Flushes directory metadata to durable storage across Unix and Windows.
 pub fn sync_directory(path: &Path) -> io::Result<()> {
     CorpusDirectory::open(path)?.sync_all()
+}
+
+/// Opens an existing regular file at `path` without following a trailing symlink or blocking on
+/// FIFOs (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat` regular check on Unix;
+/// `FILE_FLAG_OPEN_REPARSE_POINT` + regular-file verification on Windows).
+pub fn open_regular_nofollow(path: &Path) -> Result<File, PersistenceError> {
+    #[cfg(unix)]
+    {
+        let fd = unix::open_path_nofollow(path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                PersistenceError::NotFound
+            } else if unix::is_symlink_loop(&error) {
+                PersistenceError::Integrity(format!(
+                    "refusing to follow symbolic link at {}",
+                    path.display()
+                ))
+            } else {
+                PersistenceError::Io(format!("open {} failed: {error}", path.display()))
+            }
+        })?;
+        let stat = unix::fstat_fd(&fd).map_err(|error| {
+            PersistenceError::Io(format!("fstat {} failed: {error}", path.display()))
+        })?;
+        if !stat.is_file {
+            return Err(PersistenceError::Integrity(format!(
+                "{} must be a regular file",
+                path.display()
+            )));
+        }
+        Ok(File::from(fd))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let Some(Component::Normal(file_name)) = path.components().next_back() else {
+            return Err(PersistenceError::InvalidConfig(format!(
+                "{} must end with a normal file name",
+                path.display()
+            )));
+        };
+        if file_name.to_str().is_some_and(|name| name.contains(':')) {
+            return Err(PersistenceError::Integrity(format!(
+                "{} must not reference a Windows alternate data stream",
+                path.display()
+            )));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    PersistenceError::NotFound
+                } else {
+                    PersistenceError::Io(format!("open {} failed: {error}", path.display()))
+                }
+            })?;
+        let meta = file.metadata().map_err(|error| {
+            PersistenceError::Io(format!("stat {} failed: {error}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PersistenceError::Integrity(format!(
+                "{} must be a regular file",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(PersistenceError::UnsupportedFilesystem(
+            "no-follow regular file open is unsupported on this platform".into(),
+        ))
+    }
+}
+
+/// Reads an already-opened regular [`File`] up to `max_bytes`, failing closed with
+/// [`PersistenceError::LimitExceeded`] if the file size or observed byte stream exceeds `max_bytes`.
+pub fn read_regular_file_bounded(
+    file: &mut File,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PersistenceError> {
+    let meta = file
+        .metadata()
+        .map_err(|error| PersistenceError::Io(format!("stat open file failed: {error}")))?;
+    if !meta.file_type().is_file() {
+        return Err(PersistenceError::Integrity(
+            "open descriptor must be a regular file".into(),
+        ));
+    }
+    let stat_len = usize::try_from(meta.len()).map_err(|_| {
+        PersistenceError::LimitExceeded(format!("file size exceeds usize cap {max_bytes}"))
+    })?;
+    if stat_len > max_bytes {
+        return Err(PersistenceError::LimitExceeded(format!(
+            "file size {stat_len} bytes exceeds {max_bytes}-byte read cap"
+        )));
+    }
+    let cap_plus_one = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(stat_len).map_err(|_| {
+        PersistenceError::LimitExceeded(format!("allocation failed for {stat_len} bytes"))
+    })?;
+    file.take(cap_plus_one)
+        .read_to_end(&mut bytes)
+        .map_err(|error| PersistenceError::Io(format!("bounded read failed: {error}")))?;
+    if bytes.len() > max_bytes {
+        return Err(PersistenceError::LimitExceeded(format!(
+            "file grew past {max_bytes}-byte read cap during read"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Opens an existing regular file via [`open_regular_nofollow`] and reads at most `max_bytes`.
+pub fn read_regular_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PersistenceError> {
+    let mut file = open_regular_nofollow(path)?;
+    read_regular_file_bounded(&mut file, max_bytes)
+}
+
+/// Opens or creates a regular append-only file at `path` without following a trailing symlink or
+/// blocking on FIFOs, applying `unix_mode` (e.g. `0o600`) when created on Unix.
+pub fn open_append_regular_nofollow(path: &Path, unix_mode: u32) -> Result<File, PersistenceError> {
+    #[cfg(unix)]
+    {
+        let fd = unix::open_path_append_nofollow(path, unix_mode).map_err(|error| {
+            if unix::is_symlink_loop(&error) {
+                PersistenceError::Integrity(format!(
+                    "refusing to append through symbolic link at {}",
+                    path.display()
+                ))
+            } else {
+                PersistenceError::Io(format!("append open {} failed: {error}", path.display()))
+            }
+        })?;
+        let stat = unix::fstat_fd(&fd).map_err(|error| {
+            PersistenceError::Io(format!("fstat {} failed: {error}", path.display()))
+        })?;
+        if !stat.is_file {
+            return Err(PersistenceError::Integrity(format!(
+                "{} must be a regular file",
+                path.display()
+            )));
+        }
+        Ok(File::from(fd))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _ = unix_mode;
+        let Some(Component::Normal(file_name)) = path.components().next_back() else {
+            return Err(PersistenceError::InvalidConfig(format!(
+                "{} must end with a normal file name",
+                path.display()
+            )));
+        };
+        if file_name.to_str().is_some_and(|name| name.contains(':')) {
+            return Err(PersistenceError::Integrity(format!(
+                "{} must not reference a Windows alternate data stream",
+                path.display()
+            )));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+            .map_err(|error| {
+                PersistenceError::Io(format!("append open {} failed: {error}", path.display()))
+            })?;
+        let meta = file.metadata().map_err(|error| {
+            PersistenceError::Io(format!("stat {} failed: {error}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PersistenceError::Integrity(format!(
+                "{} must be a regular file",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, unix_mode);
+        Err(PersistenceError::UnsupportedFilesystem(
+            "no-follow append open is unsupported on this platform".into(),
+        ))
+    }
 }
 
 /// Query available bytes for the calling user, retaining the volume binding.
@@ -241,6 +442,57 @@ mod unix_fs_tests {
     fn cross_platform_sync_directory_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
         sync_directory(tmp.path()).unwrap();
+    }
+
+    #[test]
+    fn regular_nofollow_rejects_symlinks_fifos_and_oversize_and_enforces_append_mode() {
+        use std::io::Write;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("data.txt");
+        let mut f = open_append_regular_nofollow(&file_path, 0o600).unwrap();
+        writeln!(f, "hello").unwrap();
+        drop(f);
+        let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            read_regular_nofollow_bounded(&file_path, 64).unwrap(),
+            b"hello\n"
+        );
+        assert!(matches!(
+            read_regular_nofollow_bounded(&file_path, 3),
+            Err(PersistenceError::LimitExceeded(_))
+        ));
+
+        let link = tmp.path().join("link.txt");
+        symlink(&file_path, &link).unwrap();
+        assert!(matches!(
+            read_regular_nofollow_bounded(&link, 64),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(matches!(
+            open_append_regular_nofollow(&link, 0o600),
+            Err(PersistenceError::Integrity(_))
+        ));
+
+        // FIFO must fail closed immediately without blocking (O_NONBLOCK).
+        let fifo = tmp.path().join("pipe.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(matches!(
+            open_regular_nofollow(&fifo),
+            Err(PersistenceError::Integrity(_))
+        ));
+        assert!(matches!(
+            read_regular_nofollow_bounded(&fifo, 64),
+            Err(PersistenceError::Integrity(_))
+        ));
     }
 }
 

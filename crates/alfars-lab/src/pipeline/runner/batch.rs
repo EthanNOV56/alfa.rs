@@ -146,9 +146,36 @@ struct TruncWorkerContext<'a> {
     orig_start: NaiveDate,
     budget_max_bytes: Option<u64>,
     budget_max_threads: Option<usize>,
+    branch_max_threads: Option<usize>,
     parent_universes: Vec<DynamicUniverseDef>,
     audit_mask_name: Option<String>,
     extra_universes: Vec<String>,
+}
+
+/// Partition thread and byte budgets fairly across `branches` (`1 + n_trunc_workers`)
+/// concurrent audit branches so parallel full + truncated runs never oversubscribe CPU
+/// or memory by 3x.
+fn partition_truncation_budgets(
+    opts_max_threads: Option<usize>,
+    lab_budget_threads: Option<usize>,
+    lab_budget_bytes: Option<u64>,
+    branches: usize,
+) -> (Option<usize>, Option<usize>, Option<u64>) {
+    if branches <= 1 {
+        return (opts_max_threads, lab_budget_threads, lab_budget_bytes);
+    }
+    let total_threads = opts_max_threads.or(lab_budget_threads).unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    });
+    let per_branch_threads = (total_threads / branches).max(1);
+    let per_branch_bytes = lab_budget_bytes.map(|total| (total / (branches as u64)).max(1));
+    (
+        Some(per_branch_threads),
+        Some(per_branch_threads),
+        per_branch_bytes,
+    )
 }
 
 fn run_one_truncated_branch(
@@ -193,7 +220,7 @@ fn run_one_truncated_branch(
             optimizer: ctx.opts.optimizer.clone(),
             external_factors: ctx.opts.external_factors.clone(),
             default_mask: ctx.opts.default_mask.clone(),
-            max_threads: ctx.opts.max_threads,
+            max_threads: ctx.branch_max_threads,
             run_backtest: false,
             closed_loop_backtest: false,
             precomputed_factors: None,
@@ -577,13 +604,31 @@ impl PipelineRunner {
             .cloned()
             .collect();
 
+        let orig_budget_bytes = lab.budget_max_bytes();
+        let orig_budget_threads = lab.budget_max_threads();
+        let eff_parallel = opts
+            .max_threads
+            .or(orig_budget_threads)
+            .is_none_or(|t| t > 1);
+        let n_trunc = cutoffs.len();
+        let n_trunc_workers = if eff_parallel { n_trunc.min(2) } else { 0 };
+        let branches = 1 + n_trunc_workers;
+        let (branch_opts_threads, branch_budget_threads, branch_budget_bytes) =
+            partition_truncation_budgets(
+                opts.max_threads,
+                orig_budget_threads,
+                orig_budget_bytes,
+                branches,
+            );
+
         let worker_ctx = TruncWorkerContext {
             trunc_source,
             spec,
             opts,
             orig_start,
-            budget_max_bytes: lab.budget_max_bytes(),
-            budget_max_threads: lab.budget_max_threads(),
+            budget_max_bytes: branch_budget_bytes,
+            budget_max_threads: branch_budget_threads,
+            branch_max_threads: branch_opts_threads,
             parent_universes: lab.field_universes_topo_ordered(),
             audit_mask_name: audit_mask_name.clone(),
             extra_universes: extra_universes.clone(),
@@ -597,7 +642,7 @@ impl PipelineRunner {
                 optimizer: opts.optimizer.clone(),
                 external_factors: opts.external_factors.clone(),
                 default_mask: opts.default_mask.clone(),
-                max_threads: opts.max_threads,
+                max_threads: branch_opts_threads,
                 run_backtest: false,
                 closed_loop_backtest: false,
                 precomputed_factors: None,
@@ -626,73 +671,82 @@ impl PipelineRunner {
             })
         };
 
-        let eff_parallel = opts.max_threads.is_none_or(|t| t > 1);
-        let (full_out, trunc_outs): (TruncBranchOutput, Vec<TruncBranchOutput>) = if eff_parallel {
-            let n_trunc = cutoffs.len();
-            let queue = Mutex::new(
-                cutoffs
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .collect::<VecDeque<(usize, NaiveDate)>>(),
-            );
-            let results: Mutex<Vec<Option<Result<TruncBranchOutput, LabError>>>> =
-                Mutex::new((0..n_trunc).map(|_| None).collect());
-            let full_res: Mutex<Option<Result<TruncBranchOutput, LabError>>> = Mutex::new(None);
-            let n_trunc_workers = n_trunc.min(2);
+        if eff_parallel && (branch_budget_bytes.is_some() || branch_budget_threads.is_some()) {
+            lab.set_budget(branch_budget_bytes, branch_budget_threads)?;
+        }
+        let branch_outcome: Result<(TruncBranchOutput, Vec<TruncBranchOutput>), LabError> =
+            if eff_parallel {
+                let queue = Mutex::new(
+                    cutoffs
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .collect::<VecDeque<(usize, NaiveDate)>>(),
+                );
+                let results: Mutex<Vec<Option<Result<TruncBranchOutput, LabError>>>> =
+                    Mutex::new((0..n_trunc).map(|_| None).collect());
+                let full_res: Mutex<Option<Result<TruncBranchOutput, LabError>>> = Mutex::new(None);
 
-            std::thread::scope(|s| {
-                let full_handle = s.spawn(|| {
-                    let r = run_full(lab);
-                    if let Ok(mut guard) = full_res.lock() {
-                        *guard = Some(r);
+                std::thread::scope(|s| {
+                    let full_handle = s.spawn(|| {
+                        let r = run_full(lab);
+                        if let Ok(mut guard) = full_res.lock() {
+                            *guard = Some(r);
+                        }
+                    });
+                    let mut trunc_handles = Vec::with_capacity(n_trunc_workers);
+                    for _ in 0..n_trunc_workers {
+                        trunc_handles.push(s.spawn(|| {
+                            loop {
+                                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                                let Some((idx, t_star)) = next else {
+                                    break;
+                                };
+                                let r = run_one_truncated_branch(&worker_ctx, t_star);
+                                if let Ok(mut guard) = results.lock()
+                                    && let Some(slot) = guard.get_mut(idx)
+                                {
+                                    *slot = Some(r);
+                                }
+                            }
+                        }));
+                    }
+                    let _ = full_handle.join();
+                    for h in trunc_handles {
+                        let _ = h.join();
                     }
                 });
-                let mut trunc_handles = Vec::with_capacity(n_trunc_workers);
-                for _ in 0..n_trunc_workers {
-                    trunc_handles.push(s.spawn(|| {
-                        loop {
-                            let next = queue.lock().ok().and_then(|mut q| q.pop_front());
-                            let Some((idx, t_star)) = next else {
-                                break;
-                            };
-                            let r = run_one_truncated_branch(&worker_ctx, t_star);
-                            if let Ok(mut guard) = results.lock()
-                                && let Some(slot) = guard.get_mut(idx)
-                            {
-                                *slot = Some(r);
-                            }
-                        }
-                    }));
-                }
-                let _ = full_handle.join();
-                for h in trunc_handles {
-                    let _ = h.join();
-                }
-            });
 
-            let full = full_res
-                .into_inner()
-                .map_err(|_| LabError::Internal("full branch lock poisoned".into()))?
-                .ok_or_else(|| LabError::Internal("full branch panicked".into()))??;
-            let raw_truncs = results
-                .into_inner()
-                .map_err(|_| LabError::Internal("truncation results lock poisoned".into()))?;
-            let mut outs = Vec::with_capacity(n_trunc);
-            for slot in raw_truncs {
-                outs.push(
-                    slot.ok_or_else(|| LabError::Internal("truncation worker panicked".into()))??,
-                );
-            }
-            (full, outs)
-        } else {
-            let full = run_full(lab)?;
-            let mut outs = Vec::with_capacity(cutoffs.len());
-            for &t_star in cutoffs {
-                outs.push(run_one_truncated_branch(&worker_ctx, t_star)?);
-            }
-            (full, outs)
-        };
+                (|| {
+                    let full = full_res
+                        .into_inner()
+                        .map_err(|_| LabError::Internal("full branch lock poisoned".into()))?
+                        .ok_or_else(|| LabError::Internal("full branch panicked".into()))??;
+                    let raw_truncs = results.into_inner().map_err(|_| {
+                        LabError::Internal("truncation results lock poisoned".into())
+                    })?;
+                    let mut outs = Vec::with_capacity(n_trunc);
+                    for slot in raw_truncs {
+                        outs.push(slot.ok_or_else(|| {
+                            LabError::Internal("truncation worker panicked".into())
+                        })??);
+                    }
+                    Ok((full, outs))
+                })()
+            } else {
+                (|| {
+                    let full = run_full(lab)?;
+                    let mut outs = Vec::with_capacity(cutoffs.len());
+                    for &t_star in cutoffs {
+                        outs.push(run_one_truncated_branch(&worker_ctx, t_star)?);
+                    }
+                    Ok((full, outs))
+                })()
+            };
+        if eff_parallel && (branch_budget_bytes.is_some() || branch_budget_threads.is_some()) {
+            let _ = lab.set_budget(orig_budget_bytes, orig_budget_threads);
+        }
+        let (full_out, trunc_outs) = branch_outcome?;
 
         let orig_start_iso = orig_start.format("%Y-%m-%d").to_string();
         let start_cmp_iso: Option<String> = opts
@@ -817,5 +871,32 @@ impl PipelineRunner {
             per_key_max_diff,
             first_violation,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_truncation_budgets_prevents_cpu_and_memory_oversubscription() {
+        // 3 branches (1 full + 2 truncated) divide 12 threads -> 4/branch and 9 GiB -> 3 GiB/branch.
+        let (t_opt, t_bud, b_bud) =
+            partition_truncation_budgets(Some(12), Some(12), Some(9_000_000_000), 3);
+        assert_eq!(t_opt, Some(4));
+        assert_eq!(t_bud, Some(4));
+        assert_eq!(b_bud, Some(3_000_000_000));
+
+        // Fewer threads than branches clamps cleanly to 1/branch.
+        let (t_opt2, t_bud2, b_bud2) = partition_truncation_budgets(Some(2), None, None, 3);
+        assert_eq!(t_opt2, Some(1));
+        assert_eq!(t_bud2, Some(1));
+        assert_eq!(b_bud2, None);
+
+        // Single-branch serial path keeps original budgets intact.
+        assert_eq!(
+            partition_truncation_budgets(Some(1), Some(4), Some(1_000), 1),
+            (Some(1), Some(4), Some(1_000))
+        );
     }
 }

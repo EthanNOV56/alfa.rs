@@ -196,8 +196,98 @@ pub(crate) fn inspect_file(
     Ok(bound)
 }
 
-/// Non-blocking exclusive run lock (`_fetch.lock`) fencing concurrent Tushare lake reads
-/// against mutating fetch/migration jobs.
+fn open_lock_file_nofollow(path: &Path) -> AnyhowResult<std::fs::File> {
+    #[cfg(not(windows))]
+    {
+        use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+
+        let fd = openat(
+            rustix::fs::CWD,
+            path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .with_context(|| {
+            format!(
+                "cannot open lock file {} without following symlinks",
+                path.display()
+            )
+        })?;
+        let stat =
+            fstat(&fd).with_context(|| format!("cannot stat lock file {}", path.display()))?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            bail!("lock file {} must be a regular file", path.display());
+        }
+        Ok(std::fs::File::from(fd))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+            .with_context(|| format!("cannot open lock file {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("cannot stat lock file {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            bail!("lock file {} must be a regular file", path.display());
+        }
+        Ok(file)
+    }
+}
+
+fn try_lock_os(file: &std::fs::File, exclusive: bool, path: &Path) -> AnyhowResult<()> {
+    #[cfg(not(windows))]
+    {
+        use rustix::fs::{FlockOperation, flock};
+        let op = if exclusive {
+            FlockOperation::NonBlockingLockExclusive
+        } else {
+            FlockOperation::NonBlockingLockShared
+        };
+        flock(file, op).map_err(|_| {
+            anyhow::anyhow!(
+                "another fetch/migrate process holds {}; exiting",
+                path.display()
+            )
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        let res = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        res.map_err(|_| {
+            anyhow::anyhow!(
+                "another fetch/migrate process holds {}; exiting",
+                path.display()
+            )
+        })
+    }
+}
+
+fn unlock_os(file: &std::fs::File) {
+    #[cfg(not(windows))]
+    {
+        let _ = rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock);
+    }
+    #[cfg(windows)]
+    {
+        let _ = file.unlock();
+    }
+}
+
+/// Non-blocking lake advisory lock (`_fetch.lock`) fencing concurrent read-only Tushare
+/// PIT readers (shared lock) against mutating fetch/migration table swaps (exclusive lock).
 pub struct FetchLock {
     file: std::fs::File,
     root: PathBuf,
@@ -210,26 +300,30 @@ impl FetchLock {
             .ok_or_else(|| anyhow::anyhow!("source lease retained allocation overflow"))
     }
 
+    /// Acquire a non-blocking **shared** read lock on `<save_dir>/_fetch.lock`.
+    ///
+    /// Multiple concurrent read-only PIT readers succeed together while excluding
+    /// (and being excluded by) mutating exclusive swap/state locks in `alfars-cli`.
     pub fn acquire(save_dir: &Path) -> AnyhowResult<FetchLock> {
-        Self::acquire_file(save_dir, "_fetch.lock")
+        Self::acquire_file(save_dir, "_fetch.lock", false)
     }
 
-    fn acquire_file(save_dir: &Path, name: &str) -> AnyhowResult<FetchLock> {
+    /// Acquire a non-blocking **exclusive** write lock on `<save_dir>/_fetch.lock`.
+    #[cfg(test)]
+    pub(crate) fn acquire_exclusive(save_dir: &Path) -> AnyhowResult<FetchLock> {
+        Self::acquire_file(save_dir, "_fetch.lock", true)
+    }
+
+    fn acquire_file(save_dir: &Path, name: &str, exclusive: bool) -> AnyhowResult<FetchLock> {
         std::fs::create_dir_all(save_dir)
             .with_context(|| format!("cannot create save dir {}", save_dir.display()))?;
         let path = save_dir.join(name);
-        let file = std::fs::File::create(&path)
-            .with_context(|| format!("cannot open lock file {}", path.display()))?;
-        file.try_lock().map_err(|_| {
-            anyhow::anyhow!(
-                "another fetch/migrate process holds {}; exiting",
-                path.display()
-            )
-        })?;
+        let file = open_lock_file_nofollow(&path)?;
+        try_lock_os(&file, exclusive, &path)?;
         let root = match std::fs::canonicalize(save_dir) {
             Ok(root) => root,
             Err(err) => {
-                let _ = file.unlock();
+                unlock_os(&file);
                 return Err(err.into());
             }
         };
@@ -247,7 +341,7 @@ impl FetchLock {
 
 impl Drop for FetchLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        unlock_os(&self.file);
     }
 }
 
@@ -371,13 +465,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fetch_lock_mutual_exclusion() {
+    fn fetch_lock_shared_readers_coexist_and_exclude_exclusive_writer() {
         let dir = tempfile::tempdir().unwrap();
-        let a = FetchLock::acquire(dir.path()).unwrap();
-        let b = FetchLock::acquire(dir.path());
-        assert!(b.is_err());
-        a.ensure_root(dir.path()).unwrap();
-        drop(a);
+        let lock_path = dir.path().join("_fetch.lock");
+        std::fs::write(&lock_path, b"do-not-truncate").unwrap();
+
+        // Concurrent shared PIT readers must succeed together without truncating the lock file.
+        let r1 = FetchLock::acquire(dir.path()).unwrap();
+        let r2 = FetchLock::acquire(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&lock_path).unwrap(), b"do-not-truncate");
+        r1.ensure_root(dir.path()).unwrap();
+        r2.ensure_root(dir.path()).unwrap();
+
+        // Exclusive lock must be rejected while any shared reader holds `_fetch.lock`.
+        assert!(FetchLock::acquire_exclusive(dir.path()).is_err());
+        drop(r1);
+        assert!(FetchLock::acquire_exclusive(dir.path()).is_err());
+        drop(r2);
+
+        // Once all shared readers drop, exclusive lock succeeds and excludes new readers.
+        let writer = FetchLock::acquire_exclusive(dir.path()).unwrap();
+        assert!(FetchLock::acquire(dir.path()).is_err());
+        assert!(FetchLock::acquire_exclusive(dir.path()).is_err());
+        drop(writer);
         assert!(FetchLock::acquire(dir.path()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_lock_rejects_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("_fetch.lock")).unwrap();
+        assert!(FetchLock::acquire(dir.path()).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
     }
 }

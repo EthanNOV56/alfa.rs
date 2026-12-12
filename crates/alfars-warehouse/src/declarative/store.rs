@@ -3,10 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use alfars_contracts::governance::artifact_closure::WarehouseMode;
+use alfars_persistence::PersistenceError;
+use alfars_persistence::atomic::lock::ExclusiveFileLock;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::fs::{open_regular_nofollow, read_regular_file_bounded};
 
 use super::eval::{canonicalize_candidate, count_unique_alpha_attempts};
 use super::types::{
@@ -16,6 +19,11 @@ use super::types::{
     WAREHOUSE_SCHEMA_VERSION, normalize_opt_text, now_micros, sanitize_asset_class, sha256_hex,
 };
 
+const MAX_WAREHOUSE_STATE_BYTES: usize = 64 * 1024 * 1024;
+const WAREHOUSE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const WAREHOUSE_LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const WAREHOUSE_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(50);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     mtime_nanos: Option<u128>,
@@ -24,13 +32,7 @@ struct FileStamp {
     ino: u64,
 }
 
-fn read_file_stamp(path: &Path) -> Result<FileStamp, DeclarativeWarehouseError> {
-    let meta = fs::metadata(path).map_err(|e| {
-        DeclarativeWarehouseError::Storage(format!(
-            "declarative FactorWarehouse metadata failed ({}): {e}",
-            path.display()
-        ))
-    })?;
+fn file_stamp_from_metadata(meta: &fs::Metadata) -> FileStamp {
     let mtime_nanos = meta
         .modified()
         .ok()
@@ -41,12 +43,98 @@ fn read_file_stamp(path: &Path) -> Result<FileStamp, DeclarativeWarehouseError> 
         use std::os::unix::fs::MetadataExt;
         meta.ino()
     };
-    Ok(FileStamp {
+    FileStamp {
         mtime_nanos,
         file_len: meta.len(),
         #[cfg(unix)]
         ino,
-    })
+    }
+}
+
+fn read_file_stamp_nofollow(path: &Path) -> Result<FileStamp, DeclarativeWarehouseError> {
+    let file = open_regular_nofollow(path).map_err(|e| {
+        DeclarativeWarehouseError::Storage(format!(
+            "declarative FactorWarehouse open failed ({}): {e}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        DeclarativeWarehouseError::Storage(format!(
+            "declarative FactorWarehouse metadata failed ({}): {e}",
+            path.display()
+        ))
+    })?;
+    Ok(file_stamp_from_metadata(&meta))
+}
+
+fn parse_state_from_open_file(
+    path: &Path,
+    file: &mut fs::File,
+) -> Result<DeclarativeWarehouseState, DeclarativeWarehouseError> {
+    let raw = read_regular_file_bounded(file, MAX_WAREHOUSE_STATE_BYTES).map_err(|e| {
+        DeclarativeWarehouseError::Storage(format!(
+            "declarative FactorWarehouse bounded read failed ({}): {e}",
+            path.display()
+        ))
+    })?;
+    let state: DeclarativeWarehouseState = serde_json::from_slice(&raw).map_err(|e| {
+        DeclarativeWarehouseError::Storage(format!(
+            "declarative FactorWarehouse JSON parse failed ({}): {e}",
+            path.display()
+        ))
+    })?;
+    if state.schema_version != 1 && state.schema_version != WAREHOUSE_SCHEMA_VERSION {
+        return Err(DeclarativeWarehouseError::Storage(format!(
+            "unsupported declarative FactorWarehouse schema_version {} (expected 1 or {WAREHOUSE_SCHEMA_VERSION})",
+            state.schema_version
+        )));
+    }
+    Ok(state)
+}
+
+fn acquire_file_lock_with_timeout(
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<ExclusiveFileLock, DeclarativeWarehouseError> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            DeclarativeWarehouseError::Storage(format!(
+                "declarative FactorWarehouse create lock dir failed ({}): {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut backoff = WAREHOUSE_LOCK_INITIAL_BACKOFF;
+    loop {
+        match ExclusiveFileLock::try_acquire(lock_path) {
+            Ok(lock) => return Ok(lock),
+            Err(PersistenceError::Busy(reason)) => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(DeclarativeWarehouseError::Storage(format!(
+                        "declarative FactorWarehouse cross-process lock timed out ({}): {reason}",
+                        lock_path.display()
+                    )));
+                };
+                if remaining.is_zero() {
+                    return Err(DeclarativeWarehouseError::Storage(format!(
+                        "declarative FactorWarehouse cross-process lock timed out ({}): {reason}",
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(backoff.min(remaining));
+                backoff = backoff.saturating_mul(2).min(WAREHOUSE_LOCK_MAX_BACKOFF);
+            }
+            Err(err) => {
+                return Err(DeclarativeWarehouseError::Storage(format!(
+                    "declarative FactorWarehouse cross-process lock failed ({}): {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+    }
 }
 
 pub(super) struct CachedWarehouseState {
@@ -128,14 +216,24 @@ impl DeclarativeFactorWarehouse {
         }
         let sanitized_asset = sanitize_asset_class(asset_class)?;
         let state_path = store_dir.join(&sanitized_asset).join(WAREHOUSE_FILE_NAME);
-        if !state_path.exists() || !state_path.is_file() {
-            return Err(DeclarativeWarehouseError::NotFound(format!(
+        let mut file = open_regular_nofollow(&state_path).map_err(|e| match e {
+            PersistenceError::NotFound => DeclarativeWarehouseError::NotFound(format!(
                 "FactorWarehouse asset_class {asset_class:?} not found (state file does not exist: {})",
                 state_path.display()
-            )));
-        }
-        let stamp = read_file_stamp(&state_path)?;
-        let state = Self::parse_state_file(&state_path)?;
+            )),
+            other => DeclarativeWarehouseError::Storage(format!(
+                "FactorWarehouse open failed ({}): {other}",
+                state_path.display()
+            )),
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            DeclarativeWarehouseError::Storage(format!(
+                "declarative FactorWarehouse metadata failed ({}): {e}",
+                state_path.display()
+            ))
+        })?;
+        let stamp = file_stamp_from_metadata(&meta);
+        let state = parse_state_from_open_file(&state_path, &mut file)?;
         let config = config_from_persisted_state(store_dir, asset_class, &state);
         Ok(Self {
             config,
@@ -221,28 +319,13 @@ impl DeclarativeFactorWarehouse {
             .join(WAREHOUSE_FILE_NAME)
     }
 
-    fn parse_state_file(
-        path: &Path,
-    ) -> Result<DeclarativeWarehouseState, DeclarativeWarehouseError> {
-        let raw = fs::read_to_string(path).map_err(|e| {
-            DeclarativeWarehouseError::Storage(format!(
-                "declarative FactorWarehouse read failed ({}): {e}",
-                path.display()
-            ))
-        })?;
-        let state: DeclarativeWarehouseState = serde_json::from_str(&raw).map_err(|e| {
-            DeclarativeWarehouseError::Storage(format!(
-                "declarative FactorWarehouse JSON parse failed ({}): {e}",
-                path.display()
-            ))
-        })?;
-        if state.schema_version != 1 && state.schema_version != WAREHOUSE_SCHEMA_VERSION {
-            return Err(DeclarativeWarehouseError::Storage(format!(
-                "unsupported declarative FactorWarehouse schema_version {} (expected 1 or {WAREHOUSE_SCHEMA_VERSION})",
-                state.schema_version
-            )));
-        }
-        Ok(state)
+    pub(super) fn acquire_file_lock(&self) -> Result<ExclusiveFileLock, DeclarativeWarehouseError> {
+        let lock_path = self
+            .config
+            .store_dir
+            .join(&self.sanitized_asset)
+            .join(format!("{WAREHOUSE_FILE_NAME}.lock"));
+        acquire_file_lock_with_timeout(&lock_path, WAREHOUSE_LOCK_TIMEOUT)
     }
 
     pub(super) fn load_state_cached(
@@ -250,26 +333,41 @@ impl DeclarativeFactorWarehouse {
         cache_slot: &mut Option<CachedWarehouseState>,
     ) -> Result<(DeclarativeWarehouseState, bool), DeclarativeWarehouseError> {
         let path = self.state_path();
-        if !path.exists() {
-            if self.mode.is_read_only() {
-                return Err(DeclarativeWarehouseError::NotFound(format!(
-                    "declarative FactorWarehouse state file not found ({})",
+        let mut file = match open_regular_nofollow(&path) {
+            Ok(file) => file,
+            Err(PersistenceError::NotFound) => {
+                if self.mode.is_read_only() {
+                    return Err(DeclarativeWarehouseError::NotFound(format!(
+                        "declarative FactorWarehouse state file not found ({})",
+                        path.display()
+                    )));
+                }
+                let was_cached = cache_slot.take().is_some();
+                return Ok((
+                    DeclarativeWarehouseState::empty(&self.config.asset_class),
+                    was_cached,
+                ));
+            }
+            Err(other) => {
+                return Err(DeclarativeWarehouseError::Storage(format!(
+                    "declarative FactorWarehouse open failed ({}): {other}",
                     path.display()
                 )));
             }
-            let was_cached = cache_slot.take().is_some();
-            return Ok((
-                DeclarativeWarehouseState::empty(&self.config.asset_class),
-                was_cached,
-            ));
-        }
-        let stamp = read_file_stamp(&path)?;
+        };
+        let meta = file.metadata().map_err(|e| {
+            DeclarativeWarehouseError::Storage(format!(
+                "declarative FactorWarehouse metadata failed ({}): {e}",
+                path.display()
+            ))
+        })?;
+        let stamp = file_stamp_from_metadata(&meta);
         if let Some(cached) = cache_slot.as_ref()
             && cached.stamp == stamp
         {
             return Ok((cached.state.clone(), false));
         }
-        let state = Self::parse_state_file(&path)?;
+        let state = parse_state_from_open_file(&path, &mut file)?;
         *cache_slot = Some(CachedWarehouseState {
             stamp,
             state: state.clone(),
@@ -316,7 +414,7 @@ impl DeclarativeFactorWarehouse {
                 path.display()
             ))
         })?;
-        *cache_slot = read_file_stamp(&path)
+        *cache_slot = read_file_stamp_nofollow(&path)
             .ok()
             .map(|stamp| CachedWarehouseState {
                 stamp,
@@ -569,8 +667,9 @@ impl DeclarativeFactorWarehouse {
         })
     }
 
-    /// Atomically persist a caller-updated [`DeclarativeWarehouseState`] via L1
-    /// `write_bytes_atomic` and refresh the in-memory stamp cache. Rejects `ProductionRo`.
+    /// Atomically persist a caller-updated [`DeclarativeWarehouseState`] under both
+    /// the in-process mutex and cross-process L1 [`ExclusiveFileLock`] via
+    /// `write_bytes_atomic`, refreshing the in-memory stamp cache. Rejects `ProductionRo`.
     pub fn commit_state_atomic(
         &self,
         state: &mut DeclarativeWarehouseState,
@@ -579,7 +678,26 @@ impl DeclarativeFactorWarehouse {
         let mut cache_slot = self.state_lock.lock().map_err(|_| {
             DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
         })?;
+        let _file_lock = self.acquire_file_lock()?;
         self.save_state_atomic(state, &mut cache_slot)
+    }
+
+    /// Execute a locked reload-merge-commit transaction under both the in-process mutex
+    /// and cross-process L1 [`ExclusiveFileLock`], preventing concurrent writers or long
+    /// batch evaluations from overwriting freshly landed reservations or `M_cum` attempts.
+    pub fn commit_with_locked_reload<T, F>(&self, mutate: F) -> Result<T, DeclarativeWarehouseError>
+    where
+        F: FnOnce(&mut DeclarativeWarehouseState) -> Result<T, DeclarativeWarehouseError>,
+    {
+        self.ensure_writable()?;
+        let mut cache_slot = self.state_lock.lock().map_err(|_| {
+            DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
+        })?;
+        let _file_lock = self.acquire_file_lock()?;
+        let (mut state, _) = self.load_state_cached(&mut cache_slot)?;
+        let out = mutate(&mut state)?;
+        self.save_state_atomic(&mut state, &mut cache_slot)?;
+        Ok(out)
     }
 
     /// Reserve a factor candidate (performing canonical AST synonym deduplication).
@@ -593,9 +711,91 @@ impl DeclarativeFactorWarehouse {
         let mut cache_slot = self.state_lock.lock().map_err(|_| {
             DeclarativeWarehouseError::Storage("declarative FactorWarehouse lock poisoned".into())
         })?;
+        let _file_lock = self.acquire_file_lock()?;
         let (mut state, _) = self.load_state_cached(&mut cache_slot)?;
         let res = self.reserve_in_state(&mut state, input)?;
         self.save_state_atomic(&mut state, &mut cache_slot)?;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    fn synth_candidate(name: &str, expr: &str) -> DeclarativeCandidateInput {
+        DeclarativeCandidateInput {
+            name: name.to_string(),
+            expression: expr.to_string(),
+            universe: Some("all_a".to_string()),
+            direction: "long".to_string(),
+            role: FactorRole::Alpha,
+            tags: Vec::new(),
+            market: "CN".to_string(),
+            supersedes: None,
+            revision_reason: None,
+            truncation_max_diff: Some(0.0),
+            paper_vs_live_gap: None,
+            max_peer_corr: None,
+            pillar: None,
+            hypothesis: None,
+        }
+    }
+
+    #[test]
+    fn sibling_warehouses_serialize_mutations_via_exclusive_file_lock_without_lost_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let n_threads = 6usize;
+        let per_thread = 5usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let store_dir = dir.path().to_path_buf();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // Separate handle per thread simulates independent processes sharing store_dir.
+                let wh = DeclarativeFactorWarehouse::new(DeclarativeWarehouseConfig {
+                    store_dir,
+                    asset_class: "cn_stock".to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+                barrier.wait();
+                for k in 0..per_thread {
+                    let window = (tid * per_thread + k + 2) as u32;
+                    let name = format!("f_{tid}_{k}");
+                    let expr = format!("ts_mean(1d:close, {window})");
+                    wh.reserve(&synth_candidate(&name, &expr)).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reader =
+            DeclarativeFactorWarehouse::open_readonly(dir.path().to_path_buf(), "cn_stock")
+                .unwrap();
+        let snap = reader.load_state_snapshot().unwrap();
+        assert_eq!(snap.current.len(), n_threads * per_thread);
+        assert_eq!(snap.next_factor_id, (n_threads * per_thread + 1) as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declarative_warehouse_open_rejects_symlink_state_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real_state.json");
+        std::fs::write(&real, b"{}").unwrap();
+        let asset_dir = dir.path().join("cn_stock");
+        std::fs::create_dir_all(&asset_dir).unwrap();
+        symlink(&real, asset_dir.join(WAREHOUSE_FILE_NAME)).unwrap();
+
+        assert!(
+            DeclarativeFactorWarehouse::open_readonly(dir.path().to_path_buf(), "cn_stock")
+                .is_err()
+        );
     }
 }

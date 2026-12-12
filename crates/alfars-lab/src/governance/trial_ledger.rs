@@ -27,6 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use alfars_persistence::PersistenceError;
 use alfars_persistence::atomic::lock::ExclusiveFileLock;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::fs::read_regular_nofollow_bounded;
 use alfars_risk::effective_rank_eigen;
 
 use crate::error::LabError;
@@ -36,6 +37,8 @@ const PERIODS_PER_YEAR: f64 = 252.0;
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const LOCK_MAX_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_TRIAL_LEDGER_TOML_BYTES: usize = 1024 * 1024;
+const MAX_TRIAL_LEDGER_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 const FACTOR_LEDGER_FILE: &str = "factor_ledger.json";
 const STRATEGY_LEDGER_FILE: &str = "strategy_ledger.json";
@@ -216,7 +219,10 @@ pub fn resolve_trial_ledger_store_dir(
 pub fn load_trial_ledger_config_from_toml(
     path: &Path,
 ) -> Result<Option<TrialLedgerConfig>, LabError> {
-    let Ok(raw_toml) = fs::read_to_string(path) else {
+    let Ok(raw_bytes) = read_regular_nofollow_bounded(path, MAX_TRIAL_LEDGER_TOML_BYTES) else {
+        return Ok(None);
+    };
+    let Ok(raw_toml) = String::from_utf8(raw_bytes) else {
         return Ok(None);
     };
     let Ok(parsed_val) = toml::from_str::<toml::Value>(&raw_toml) else {
@@ -437,9 +443,9 @@ fn sanitize_asset_class(raw: &str) -> Result<String, LabError> {
 }
 
 fn read_json_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, LabError> {
-    let bytes = match fs::read(path) {
+    let bytes = match read_regular_nofollow_bounded(path, MAX_TRIAL_LEDGER_JSON_BYTES) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(PersistenceError::NotFound) => return Ok(None),
         Err(e) => {
             return Err(LabError::Internal(format!(
                 "trial ledger read failed ({}): {e}",

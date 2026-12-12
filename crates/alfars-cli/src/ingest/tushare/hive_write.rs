@@ -646,9 +646,17 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
 }
 
 /// Promote a fully verified staging directory while keeping recovery files
-/// outside the hive tree. If a previous process stopped after moving the old
-/// table aside, restore it before starting a new swap.
-pub(crate) fn atomic_swap_table(staging: &Path, hive_dir: &Path, backup: &Path) -> Result<()> {
+/// outside the hive tree. Acquires an exclusive lake swap lock (`_fetch.lock`)
+/// under `lake_root` so concurrent shared PIT readers never observe a mid-swap
+/// absent `hive/<table>` directory. If a previous process stopped after moving
+/// the old table aside, restore it before starting a new swap.
+pub(crate) fn atomic_swap_table(
+    lake_root: &Path,
+    staging: &Path,
+    hive_dir: &Path,
+    backup: &Path,
+) -> Result<()> {
+    let _swap_lock = crate::ingest::tushare::state::try_acquire_lake_swap_lock(lake_root)?;
     reject_symlink(staging, "staging directory")?;
     reject_symlink(hive_dir, "hive directory")?;
     reject_symlink(backup, "backup directory")?;
@@ -916,7 +924,7 @@ mod tests {
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::write(staging.join("new"), "new").unwrap();
 
-        atomic_swap_table(&staging, &hive, &backup).unwrap();
+        atomic_swap_table(dir.path(), &staging, &hive, &backup).unwrap();
 
         assert!(hive.join("new").exists());
         assert!(!hive.join("old").exists());
@@ -1206,9 +1214,36 @@ mod tests {
         symlink(&real, &hive_link).unwrap();
         let backup = dir.path().join("backup");
 
-        let err = atomic_swap_table(&staging, &hive_link, &backup)
+        let err = atomic_swap_table(dir.path(), &staging, &hive_link, &backup)
             .unwrap_err()
             .to_string();
         assert!(err.contains("symlink"), "expected symlink rejection: {err}");
+    }
+
+    #[test]
+    fn tushare_atomic_swap_is_fenced_by_shared_pit_reader_lock() {
+        use alfars_data::storage::sources::tushare::FetchLock as PitFetchLock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hive = dir.path().join("hive/table");
+        let backup = dir.path().join("_staging/.old-table");
+        let staging = dir.path().join("_staging/table");
+        std::fs::create_dir_all(&hive).unwrap();
+        std::fs::write(hive.join("live"), "v1").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("live"), "v2").unwrap();
+
+        let reader = PitFetchLock::acquire(dir.path()).unwrap();
+        assert!(
+            atomic_swap_table(dir.path(), &staging, &hive, &backup).is_err(),
+            "swap must fail closed while a shared PIT reader holds _fetch.lock"
+        );
+        // Existing live hive directory must remain untouched when swap is fenced.
+        assert_eq!(std::fs::read_to_string(hive.join("live")).unwrap(), "v1");
+        assert!(staging.join("live").exists());
+
+        drop(reader);
+        atomic_swap_table(dir.path(), &staging, &hive, &backup).unwrap();
+        assert_eq!(std::fs::read_to_string(hive.join("live")).unwrap(), "v2");
     }
 }

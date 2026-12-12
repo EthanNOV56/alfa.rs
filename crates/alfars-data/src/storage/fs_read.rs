@@ -32,7 +32,7 @@ pub(crate) fn read_regular_nofollow_opt(
     let fd = match openat(
         rustix::fs::CWD,
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -246,6 +246,14 @@ impl TempFileGuard {
             ),
         })?;
         self.armed = false;
+        // Best-effort parent directory fsync for crash durability after atomic rename.
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
@@ -265,9 +273,16 @@ pub(crate) fn create_exclusive_temp(
     stem: &str,
     stage: &str,
 ) -> Result<(File, TempFileGuard), DataError> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
     for _ in 0..16 {
         let tmp = unique_temp_path(parent, stem);
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp) {
             Ok(file) => return Ok((file, TempFileGuard::new(tmp))),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -345,14 +360,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_regular_nofollow_rejects_symlinks() {
+    fn read_regular_nofollow_rejects_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.txt");
         let link = dir.path().join("link.txt");
-        std::fs::write(&real, b"secret").unwrap();
+        write_bytes_atomic(&real, "real", b"secret", "test").unwrap();
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "write_bytes_atomic must enforce 0o600 on Unix");
+
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(read_regular_nofollow(&link, 64).is_err());
         assert!(read_regular_nofollow_opt(&link, 64).is_err());
+
+        // FIFO must fail immediately without hanging (O_NONBLOCK before fstat).
+        let fifo = dir.path().join("test.fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(read_regular_nofollow_opt(&fifo, 64).is_err());
+        assert!(read_regular_nofollow(&fifo, 64).is_err());
     }
 
     #[test]

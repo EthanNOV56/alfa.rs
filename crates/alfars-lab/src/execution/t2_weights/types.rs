@@ -1,7 +1,6 @@
 //! Explicit-weights backtest request/report DTOs, binary market cache codec,
 //! PIT lookahead checks, and request validation.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use alfars_core::ids::InstrumentId;
@@ -258,6 +257,9 @@ pub(super) fn hash_json<T: Serialize>(value: &T) -> Result<String, LabError> {
 }
 
 use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::fs::read_regular_nofollow_bounded;
+
+const MAX_MARKET_BINARY_BYTES: usize = 512 * 1024 * 1024;
 
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), LabError> {
     let options = AtomicWriteOptions {
@@ -277,8 +279,23 @@ fn write_f64_vec(bytes: &mut Vec<u8>, values: &[f64]) {
 }
 
 fn read_f64_vec(bytes: &[u8], at: &mut usize) -> Result<Vec<f64>, LabError> {
-    let len = take_u64(bytes, at)? as usize;
-    let mut out = Vec::with_capacity(len);
+    let raw_len = take_u64(bytes, at)?;
+    let len = usize::try_from(raw_len).map_err(|_| {
+        LabError::Internal("explicit weights market vector length exceeds usize".into())
+    })?;
+    let byte_len = len
+        .checked_mul(8)
+        .ok_or_else(|| LabError::Internal("explicit weights market vector byte overflow".into()))?;
+    if byte_len > bytes.len().saturating_sub(*at) {
+        return Err(LabError::Internal(
+            "explicit weights market truncated".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| LabError::ResourceLimit {
+            detail: format!("explicit weights market allocation failed for {len} f64 elements"),
+        })?;
     for _ in 0..len {
         out.push(f64::from_bits(take_u64(bytes, at)?));
     }
@@ -286,14 +303,19 @@ fn read_f64_vec(bytes: &[u8], at: &mut usize) -> Result<Vec<f64>, LabError> {
 }
 
 fn take_u64(bytes: &[u8], at: &mut usize) -> Result<u64, LabError> {
-    if *at + 8 > bytes.len() {
+    let Some(end) = at.checked_add(8) else {
+        return Err(LabError::Internal(
+            "explicit weights market offset overflow".into(),
+        ));
+    };
+    if end > bytes.len() {
         return Err(LabError::Internal(
             "explicit weights market truncated".into(),
         ));
     }
     let mut b = [0u8; 8];
-    b.copy_from_slice(&bytes[*at..*at + 8]);
-    *at += 8;
+    b.copy_from_slice(&bytes[*at..end]);
+    *at = end;
     Ok(u64::from_le_bytes(b))
 }
 
@@ -310,31 +332,43 @@ pub(super) fn write_market_binary(path: &Path, market: &CachedMarket) -> Result<
     atomic_write(path, &bytes)
 }
 
-pub(super) fn read_market_binary(path: &Path) -> Result<CachedMarket, LabError> {
-    let bytes = fs::read(path)
-        .map_err(|e| LabError::Internal(format!("explicit weights market read: {e}")))?;
+fn decode_market_binary(bytes: &[u8]) -> Result<CachedMarket, LabError> {
     if bytes.len() < 4 || &bytes[..4] != b"T2W3" {
         return Err(LabError::Internal(
             "explicit weights market cache version mismatch".into(),
         ));
     }
     let mut at = 4usize;
-    let open = read_f64_vec(&bytes, &mut at)?;
-    let close = read_f64_vec(&bytes, &mut at)?;
-    let vwap = read_f64_vec(&bytes, &mut at)?;
-    let states_len = take_u64(&bytes, &mut at)? as usize;
-    if at + states_len > bytes.len() {
+    let open = read_f64_vec(bytes, &mut at)?;
+    let close = read_f64_vec(bytes, &mut at)?;
+    let vwap = read_f64_vec(bytes, &mut at)?;
+    let raw_states_len = take_u64(bytes, &mut at)?;
+    let states_len = usize::try_from(raw_states_len).map_err(|_| {
+        LabError::Internal("explicit weights market states length exceeds usize".into())
+    })?;
+    let Some(end) = at.checked_add(states_len) else {
+        return Err(LabError::Internal(
+            "explicit weights market states offset overflow".into(),
+        ));
+    };
+    if end > bytes.len() {
         return Err(LabError::Internal(
             "explicit weights market truncated".into(),
         ));
     }
-    let states = bytes[at..at + states_len].to_vec();
+    let states = bytes[at..end].to_vec();
     Ok(CachedMarket {
         open,
         close,
         vwap,
         states,
     })
+}
+
+pub(super) fn read_market_binary(path: &Path) -> Result<CachedMarket, LabError> {
+    let bytes = read_regular_nofollow_bounded(path, MAX_MARKET_BINARY_BYTES)
+        .map_err(|e| LabError::Internal(format!("explicit weights market read: {e}")))?;
+    decode_market_binary(&bytes)
 }
 
 pub(crate) fn check_lookahead(last_date: Date, cutoff: Timestamp) -> Result<(), LabError> {
@@ -630,6 +664,40 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn decode_market_binary_rejects_crafted_max_lengths_without_oom_or_overflow() {
+        // 12-byte crafted T2W3 header with len = u64::MAX in first f64 vector.
+        let mut bad_vec = Vec::with_capacity(12);
+        bad_vec.extend_from_slice(b"T2W3");
+        bad_vec.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_market_binary(&bad_vec).is_err());
+
+        // Valid 0-len open/close/vwap followed by states_len = usize::MAX (would wrap `at + states_len`).
+        let mut bad_states = Vec::new();
+        bad_states.extend_from_slice(b"T2W3");
+        bad_states.extend_from_slice(&0u64.to_le_bytes());
+        bad_states.extend_from_slice(&0u64.to_le_bytes());
+        bad_states.extend_from_slice(&0u64.to_le_bytes());
+        bad_states.extend_from_slice(&(usize::MAX as u64).to_le_bytes());
+        assert!(decode_market_binary(&bad_states).is_err());
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real.bin");
+            let market = CachedMarket {
+                open: vec![1.0],
+                close: vec![1.0],
+                vwap: vec![1.0],
+                states: vec![0],
+            };
+            write_market_binary(&real, &market).unwrap();
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(read_market_binary(&link).is_err());
         }
     }
 }

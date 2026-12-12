@@ -6,6 +6,8 @@ use alfars_core::time::{DateRange, Timestamp};
 
 use super::parquet_layout::validate_file_layout;
 
+const MAX_CSV_SOURCE_BYTES: usize = 512 * 1024 * 1024;
+
 pub struct CsvFileSource {
     id: SourceId,
     root: String,
@@ -106,9 +108,16 @@ impl DataSource for CsvFileSource {
             source: self.id,
             reason: "no csv file under root".to_string(),
         })?;
-        let bytes = std::fs::read(&path).map_err(|e| DataError::Transport {
-            source: self.id,
-            reason: e.to_string(),
+        let bytes = crate::storage::fs_read::read_regular_nofollow(
+            std::path::Path::new(&path),
+            MAX_CSV_SOURCE_BYTES,
+        )
+        .map_err(|e| match e {
+            DataError::ResourceLimit { .. } => e,
+            other => DataError::Transport {
+                source: self.id,
+                reason: other.to_string(),
+            },
         })?;
         let (text, converted) = match std::str::from_utf8(&bytes) {
             Ok(t) => (t.to_string(), false),
