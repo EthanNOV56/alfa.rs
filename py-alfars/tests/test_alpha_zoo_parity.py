@@ -510,3 +510,154 @@ def test_end_to_end_alpha_zoo_pipeline_qp_backtest_and_truncation_audit(
         audit = lab.audit_truncation(pipe, trunc_dates=[dates[50], dates[80]], tol=0.0)
         assert audit.passed, audit.per_date
         assert audit.max_abs_diff == 0.0
+
+
+def test_alpha_zoo_mid_period_ipo_truncation_audit_zero_leakage(tmp_path: Path) -> None:
+    """Offline synthetic mid-period IPO regression test across ALL Alpha101 + Alpha158 + Alpha191.
+
+    Verifies that a mid-period IPO stock (absent / all-NaN before `trunc_date`, trading after
+    `trunc_date`) cannot leak future universe cardinality into pre-IPO cross-sectional ranks
+    (`alpha062` via 3-valued `lt3`) or rolling decay windows (`alpha092` via `lt3`), certifying
+    `audit_truncation(..., tol=0.0)` with `max_abs_diff == 0.0` across the entire 450-factor zoo.
+    """
+    rng = np.random.default_rng(20261215)
+    n_days, n_assets = 85, 10
+    trunc_idx = 45
+    late_ipo_idx = 60  # Strictly after `trunc_idx`: absent from truncated panel, NaN-padded in full
+    early_ipo_idx = 20  # Starts before `trunc_idx`: exercises pre-IPO NaN -> live transition
+
+    dates = pd.bdate_range("2024-01-02", periods=n_days)
+    date_strs = [d.strftime("%Y-%m-%d") for d in dates]
+    symbols = [f"{600200 + i:06d}.SH" for i in range(n_assets)]
+
+    bench_rets = rng.normal(0.0003, 0.010, size=n_days)
+    bench_close = 3400.0 * np.exp(np.cumsum(bench_rets))
+    bench_open = bench_close * np.exp(rng.normal(0.0, 0.004, size=n_days))
+
+    betas = rng.uniform(0.7, 1.3, size=n_assets)
+    stock_rets = bench_rets[:, None] * betas[None, :] + rng.normal(
+        0.0002, 0.018, size=(n_days, n_assets)
+    )
+    base_px = rng.uniform(15.0, 75.0, size=n_assets)
+    close = base_px[None, :] * np.exp(np.cumsum(stock_rets, axis=0))
+    open_px = close * np.exp(rng.normal(0.0, 0.006, size=(n_days, n_assets)))
+    high = np.maximum(open_px, close) * (1.0 + rng.uniform(0.002, 0.02, size=(n_days, n_assets)))
+    low = np.minimum(open_px, close) * (1.0 - rng.uniform(0.002, 0.02, size=(n_days, n_assets)))
+    vwap = low + rng.uniform(0.25, 0.75, size=(n_days, n_assets)) * (high - low)
+    volume = rng.lognormal(mean=13.0, sigma=0.4, size=(n_days, n_assets))
+    amount = vwap * volume
+    prev_close = np.empty_like(close)
+    prev_close[0] = base_px
+    prev_close[1:] = close[:-1]
+    cap = close * rng.uniform(5e7, 5e8, size=n_assets)[None, :]
+    industry = np.broadcast_to(
+        np.array([(j % 3) + 1 for j in range(n_assets)], dtype=np.float64)[None, :],
+        (n_days, n_assets),
+    ).copy()
+
+    # Build primary table omitting pre-IPO rows for early_ipo (col 8) and late_ipo (col 9)
+    present = np.ones((n_days, n_assets), dtype=bool)
+    present[:early_ipo_idx, n_assets - 2] = False
+    present[:late_ipo_idx, n_assets - 1] = False
+
+    stock_rows = []
+    for t, ds in enumerate(date_strs):
+        for j, sym in enumerate(symbols):
+            if not present[t, j]:
+                continue
+            stock_rows.append(
+                {
+                    "trade_date": ds,
+                    "ts_code": sym,
+                    "open": float(open_px[t, j]),
+                    "high": float(high[t, j]),
+                    "low": float(low[t, j]),
+                    "close": float(close[t, j]),
+                    "prev_close": float(prev_close[t, j]),
+                    "volume": float(volume[t, j]),
+                    "amount": float(amount[t, j]),
+                    "vwap": float(vwap[t, j]),
+                    "cap": float(cap[t, j]),
+                    "industry": float(industry[t, j]),
+                }
+            )
+    stock_path = tmp_path / "ipo_synth_stocks.parquet"
+    pd.DataFrame(stock_rows).to_parquet(stock_path, index=False)
+
+    bench_path = tmp_path / "ipo_synth_bench.parquet"
+    pd.DataFrame(
+        {
+            "trade_date": date_strs,
+            "benchmark_open": bench_open,
+            "benchmark_close": bench_close,
+        }
+    ).to_parquet(bench_path, index=False)
+
+    spec = al.DataSpec(
+        primary=al.TableSource(stock_path),
+        joins=[
+            al.DateAsofJoin(
+                al.TableSource(bench_path, key="", date_col="trade_date"),
+                event_date="trade_date",
+                fields=["benchmark_open", "benchmark_close"],
+                date_offset_days=0,
+            )
+        ],
+    )
+
+    # Deduplicate all 450 catalog expressions (Alpha158 + Alpha101 + Alpha191 -> 420 unique)
+    all_catalog = az.get_catalog("all")
+    seen_exprs: set[str] = set()
+    unique_zoo: dict[str, str] = {}
+    for name, expr in all_catalog.items():
+        if expr not in seen_exprs:
+            seen_exprs.add(expr)
+            unique_zoo[name] = expr
+    assert "alpha062" in unique_zoo and "alpha092" in unique_zoo
+
+    pipe_all = al.Pipeline(
+        name="ipo_pit_all_zoo",
+        factors=unique_zoo,
+        blend=al.BlendSpec(method="rank_average", missing_policy="renormalize"),
+    )
+    pipe_062_092 = al.Pipeline(
+        name="ipo_pit_062_092",
+        factors={"alpha062": az.ALPHA101["alpha062"], "alpha092": az.ALPHA101["alpha092"]},
+        blend=al.BlendSpec(method="equal_weight", missing_policy="renormalize"),
+    )
+
+    with al.AlfarsLab.from_data_spec(
+        spec,
+        cutoff=date_strs[-1],
+        data_range=(date_strs[0], date_strs[-1]),
+    ) as lab:
+        # 1. Exact zero-leakage truncation audit on alpha062/alpha092 and on ALL 450 factors
+        audit_pair = lab.audit_truncation(pipe_062_092, trunc_dates=[date_strs[trunc_idx]], tol=0.0)
+        assert audit_pair.passed, audit_pair.per_date
+        assert audit_pair.max_abs_diff == 0.0
+
+        audit_all = lab.audit_truncation(pipe_all, trunc_dates=[date_strs[trunc_idx]], tol=0.0)
+        assert audit_all.passed, audit_all.per_date
+        assert audit_all.max_abs_diff == 0.0
+
+        # 2. Verify `lt3` parity on `alpha062` & `alpha092` against independent oracle with pre-IPO NaNs
+        masked_fields = {
+            "open": np.where(present, open_px, np.nan),
+            "high": np.where(present, high, np.nan),
+            "low": np.where(present, low, np.nan),
+            "close": np.where(present, close, np.nan),
+            "volume": np.where(present, volume, np.nan),
+            "vwap": np.where(present, vwap, np.nan),
+        }
+        raw = lab.factor.eval_many_raw(
+            {"alpha062": az.ALPHA101["alpha062"], "alpha092": az.ALPHA101["alpha092"]}
+        )
+        assert raw["failed"] == 0
+        actual_codes = list(raw["codes"])
+        for fname in ("alpha062", "alpha092"):
+            got = _align_cols(raw["values"][fname], actual_codes, symbols)
+            exp_raw = zoo_oracle.evaluate_expr(az.ALPHA101[fname], masked_fields)
+            exp = np.where(present, exp_raw, np.nan)
+            assert np.array_equal(np.isfinite(got), np.isfinite(exp)), f"{fname} mask mismatch"
+            fin = np.isfinite(got)
+            np.testing.assert_allclose(got[fin], exp[fin], rtol=1e-11, atol=1e-11)

@@ -231,7 +231,7 @@ pub const ALPHA101_PRICE_VOLUME_EXPRESSIONS: &[(&str, &str)] = &[
     ),
     (
         "alpha062",
-        "(cs_rank_pct(ts_corr(vwap, ts_sum(ts_mean(volume, 20), 22), 9)) < cs_rank_pct((cs_rank_pct(open) + cs_rank_pct(open)) < (cs_rank_pct((high + low) / 2.0) + cs_rank_pct(high)))) * -1.0",
+        "(cs_rank_pct(ts_corr(vwap, ts_sum(ts_mean(volume, 20), 22), 9)) < cs_rank_pct(lt3(cs_rank_pct(open) + cs_rank_pct(open), cs_rank_pct((high + low) / 2.0) + cs_rank_pct(high)))) * -1.0",
     ),
     (
         "alpha064",
@@ -303,7 +303,7 @@ pub const ALPHA101_PRICE_VOLUME_EXPRESSIONS: &[(&str, &str)] = &[
     ),
     (
         "alpha092",
-        "min(ts_rank(ts_decay_linear((((high + low) / 2.0 + close) < (low + open)), 14), 18), ts_rank(ts_decay_linear(ts_corr(cs_rank_pct(low), cs_rank_pct(ts_mean(volume, 30)), 7), 6), 6))",
+        "min(ts_rank(ts_decay_linear(lt3((high + low) / 2.0 + close, low + open), 14), 18), ts_rank(ts_decay_linear(ts_corr(cs_rank_pct(low), cs_rank_pct(ts_mean(volume, 30)), 7), 6), 6))",
     ),
     (
         "alpha094",

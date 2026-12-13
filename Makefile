@@ -88,6 +88,7 @@ demo:
 	$(UV) python examples/fetch_public_etfs.py --synthetic
 	$(UV) python examples/01_public_factor_research.py --synthetic
 	$(UV) python examples/02_simple_etf_rotation_strategy.py --synthetic
+	$(UV) python examples/03_akshare_alpha_zoo_e2e.py --synthetic
 
 bench:
 	$(UV) python py-alfars/benches/bench_python_vs_rust.py

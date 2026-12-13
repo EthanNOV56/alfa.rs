@@ -7,14 +7,14 @@
 
 - **Owns (Implemented — ADR-008 + ADR-024)**:
   - Pure data-plane schemas, canonical field catalogs, dataset/composite registries, ingestion quality gates, and bounded instrument/category interning (`schema`: `MAX_INTERN_ENTRIES = 1_000_000` cap preserving deterministic hashing).
-  - Read-only ingestion and schema normalization from external market data stores: native Arrow/Parquet Hive scans (`arrow`/`parquet 60.2`, zero `datafusion`), bounded CSV reads, hardened ClickHouse HTTP & Tokio-safe row-capped batch adapters, and the active Tushare read-only lake / PIT universe / Shenwan industry / tradable-state / daily-style / portable mining snapshot modules promoted cleanly under `storage/sources/tushare/`.
+  - Read-only ingestion and schema normalization from external market data stores: native Arrow/Parquet Hive scans (`arrow`/`parquet 60.2`, zero `datafusion`), bounded CSV reads, hardened ClickHouse HTTP & Tokio-safe row-capped batch adapters, first-class pure-Rust `SourceKind::AkShare` (`storage/sources/akshare.rs`, `stock|etf|index|calendar` over shared `FetchLock` Hive lakes, [ADR-025](../../../decisions/ADR-025-akshare-first-class-source-alpha-zoo-and-engine-perf.md)), and the active Tushare read-only lake / PIT universe / Shenwan industry / tradable-state / daily-style / portable mining snapshot modules promoted cleanly under `storage/sources/tushare/`.
   - Symlink-refusing, FIFO-safe (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix; `cap-std`/`cap-fs-ext` on Windows), byte-bounded file reads and `O_EXCL` atomic temp publication (`storage/fs_read.rs`), preserving strict L1 sibling independence (`alfars-data ⊥ alfars-persistence`).
   - Declarative columnar panel assembly (`DataSpec`), physical Parquet truncation filtering (`audit_truncation`), and **multi-table / cross-frequency PIT alignment** onto a primary `(symbol, date)` axis (`joins`, `joins_event`, `joins_futures`, `joins_options`, `joins_intraday`, `pit_kernels`, `quarterly` Q1→D1 PIT projection).
   - Unified batch/streaming market feeds (`MarketFeed`), fail-closed `RwLock` in-memory working pools (`Pool`), and versioned price queries (`DataPool` → `PriceView`), strictly governed by L0 `VisibilityCtx` and `MissingReason`.
 - **Does NOT own (Explicit Non-Goals & Single-Owner Boundaries)**:
   - **Calendars & date arithmetic** → owned by L0a `alfars-core::time`.
   - **Control-plane persistence, `lz4` compression, WAL, CAS blobs, or cross-workspace OS FS** → owned by sibling L1 `alfars-persistence` (`alfars-data ⊥ alfars-persistence` locked in `tools/policy.toml`).
-  - **Write-side data acquisition, vendor HTTP scrapers, or lake migration** → owned by L4 `alfars-cli` (`fetch-tushare` and `migrate_lake`).
+  - **Write-side data acquisition, vendor HTTP scrapers, or lake migration** → owned by L4 `alfars-cli` (`fetch-tushare`, `fetch-akshare`, and `migrate_lake`).
   - **Expression DSL expansion, financial pricing solvers (`alfars-finmath`), or single-panel `1D→1W/1M/1Q` calendar resampling** → owned by L2 `alfars-expr`; existing Stage-1 `dataspec/dsl*` and `joins_futures`/`joins_options` pricing hooks remain frozen pending future L2 convergence.
   - **Legacy quarantine modules** → **100% deleted in ADR-024 Stage 2** (`0` `legacy/` files, `0` `::legacy::` references; permanently guarded by `tools/check_policy.py::scan_zero_legacy`).
 
@@ -24,7 +24,7 @@ Every external data source follows the same physical split regardless of vendor 
 
 ```text
 [L4 alfars-cli · Write Side]                       [L1 alfars-data::storage · Read Side]
-  fetch-tushare / migrate_lake             ──────▶   sources/{parquet_*, csv, clickhouse*, tushare/*}
+  fetch-tushare / fetch-akshare / migrate_lake ──▶   sources/{parquet_*, csv, clickhouse*, akshare, tushare/*}
   (HTTP auth, rate-limit, retry, zip,                (Read-only parse, schema map, PIT validation,
    exclusive _fetch.lock swap fencing)                shared non-blocking FetchLock PIT readers)
 ```
@@ -48,7 +48,7 @@ crates/alfars-data/src/
 │   ├── store.rs                     # [FROZEN DEBT] In-memory backing store
 │   ├── config.rs + config/          # TOML startup assembly: `{raw, parse, env, assemble}.rs`
 │   └── sources.rs + sources/        # Uniform read-only adapters:
-│       ├── {csv, parquet_layout, parquet_columnar, parquet_scan, clickhouse_batch}.rs
+│       ├── {akshare, csv, parquet_layout, parquet_columnar, parquet_scan, clickhouse_batch}.rs
 │       ├── clickhouse.rs + clickhouse/{spec, http}.rs
 │       └── tushare.rs + tushare/    # Read-only Tushare lake & promoted active PIT/mining primitives:
 │           ├── {hive, state, pit_contracts, pit_helpers, code_change, env_ext}.rs

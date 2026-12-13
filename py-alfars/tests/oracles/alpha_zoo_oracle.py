@@ -1154,6 +1154,23 @@ def _eval_call(
             "or": "|",
         }
         return _eval_node(_BinaryNode(op_map[name], args[0], args[1]), env, shape)
+    if name in ("gt3", "ge3", "lt3", "le3", "eq3", "ne3"):
+        a = _eval_node(args[0], env, shape)
+        b = _eval_node(args[1], env, shape)
+        fin = np.isfinite(a) & np.isfinite(b)
+        if name == "gt3":
+            cmp = a > b
+        elif name == "ge3":
+            cmp = a >= b
+        elif name == "lt3":
+            cmp = a < b
+        elif name == "le3":
+            cmp = a <= b
+        elif name == "eq3":
+            cmp = a == b
+        else:
+            cmp = a != b
+        return np.where(fin, cmp.astype(np.float64), np.nan)
 
     # Time-series operators
     if name == "returns":
