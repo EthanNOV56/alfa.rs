@@ -15,7 +15,7 @@
     <img src="https://github.com/EthanNOV56/alfa.rs/actions/workflows/ci.yml/badge.svg" alt="CI"/>
   </a>
   <a href="https://pypi.org/project/alfars/">
-    <img src="https://img.shields.io/pypi/v/alfars.svg?include_prereleases" alt="PyPI Latest Release"/>
+    <img src="https://img.shields.io/pypi/v/alfars.svg" alt="PyPI Latest Release"/>
   </a>
   <a href="https://pypi.org/project/alfars/">
     <img src="https://img.shields.io/pypi/pyversions/alfars.svg" alt="Python versions"/>
@@ -26,8 +26,7 @@
 </div>
 
 <p align="center">
-  <b>Docs</b>:
-  <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/overview.md">Architecture</a> ·
+  <b>User Guide</b>:
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/pit-and-causality.md">PIT &amp; Causality</a> ·
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/expression-engine.md">Expressions</a> ·
   <a href="https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/alpha-modeling.md">Alpha Modeling</a> ·
@@ -45,43 +44,73 @@
 
 ## Point-in-Time Quantitative Engine in Rust
 
-`alfars` (`alfa.rs`) is a quantitative research, portfolio optimization, and backtesting engine written in Rust with thin `PyO3` Python bindings. Write declarative factor expressions, optimization specs, and execution rules once in Python — they compile and execute through the same Rust core, eliminating backtest-to-research drift.
+`alfars` (`alfa.rs`) is a point-in-time quantitative research, portfolio optimization, and backtesting engine written in Rust with ergonomic Python bindings. Declare your factor expressions, signal models, portfolio constraints, and execution rules once in Python — they compile and run through a single Rust core so research notebooks and backtests never drift apart.
 
-- **PIT-by-construction**: backward `AsofJoin`, disclosure-date `FundamentalAsofJoin`, typed `MissingReason` masks, durable session `cutoff`, and mechanical `audit_truncation(..., tol=0.0)`
-- **Expression compiler**: checked AST → DAG parser with canonical CSE, warmup inference, and O(1)-amortized rolling & cross-sectional kernels
-- **Convex optimization & book construction**: Ledoit-Wolf & EWMA covariance, dynamic-$K$ WLS style neutralization, lightweight Top-$K$/rank heuristics, exact KKT (`alfars.solve_kkt`), ERC risk budgeting, and native Clarabel linearly constrained convex QP (`ZeroConeT` + `NonnegativeConeT` only) with L1 turnover epigraph and hysteresis
-- **Multi-book portfolio planning & realistic execution**: market-agnostic multi-sleeve blending (`alfars.blend_sleeves`), stateless MTM / deadzone / lot-rounding rebalance planning (`alfars.plan_portfolio_rebalance`), stateless T+1 matrix NAV (`alfars.evaluate_t1_nav`) and compounding NAV backtesting (`alfars.simulate_nav_backtest`: board lots, `greedy_topup`, `sqrt_impact`, brokerage-only `min_commission`, price-limit lockup, suspension freeze, sided fees), plus L1/L2 snapshot & FIFO MBO LOB replay
-- **Ex-post diagnostics & multiple-testing governance**: stateless Rank IC & Newey-West/Bartlett HAC (`alfars.evaluate_rank_ic`), NaN-safe BH/BY FDR, Deflated Sharpe Ratio (DSR), and CSCV-PBO (`alfars.evaluate_multiple_testing`), quantile decile geometry & Patton-Timmermann MR stationary bootstrap, and PM tearsheets with strictly causal volatility regimes
-- **Oracle-verified**: cross-checked against independent pure-Python mathematical reference oracles (`tests/oracles/`)
-- **Arrow & NumPy interop**: zero-friction ingestion from Parquet, Pandas, Polars, and PyArrow
+- **Zero Look-Ahead Point-in-Time Assembly** — Enforce strict backward and disclosure-date joins, typed missingness masks, a durable session `cutoff`, and mechanical `audit_truncation(..., tol=0.0)` verification proving future bars cannot alter historical signals or weights.
+- **Declarative Expression DSL & 450 Built-In Factors** — Evaluate rolling time-series and cross-sectional formulas with common-subexpression elimination, or load 450 built-in Alpha158 / Alpha101 / Alpha191 factors directly via `alfars.alpha_zoo`.
+- **Risk Modeling, Convex Optimization & Realistic Execution** — Combine `BlendSpec` / ML signal models, Ledoit-Wolf shrinkage and style neutralization, exact KKT / Clarabel convex QP / ERC `BookSpec` solvers, realistic `ExecutionSpec` T+1/NAV compounding and intraday LOB simulation, plus PM tearsheets and BH/BY-FDR, DSR, and CSCV-PBO multiple-testing controls.
+- **Zero-Friction Python Interop & Oracle Verification** — Ingest Pandas, Polars, PyArrow, Parquet, and zero-token AkShare market data cleanly, with every core formula and optimizer cross-checked against independent pure-Python mathematical oracles.
 
 ## Installation
 
-Pre-release alpha wheels (Python 3.11–3.14, Linux `x86_64` `manylinux_2_28` & macOS `arm64`):
+Pre-built wheels are published for **Python 3.11–3.14** on **Linux (`x86_64`, `manylinux_2_28`)** and **Apple Silicon macOS (`arm64`)**:
 
 ```sh
-pip install --pre alfars
+pip install alfars
+# optional: Pandas, Polars, and PyArrow DataFrame interop
+pip install "alfars[interop]"
 # or with uv
-uv add --prerelease=allow alfars
+uv add alfars
 ```
 
-> **Platform note**: `0.5.0` targets pre-built wheels for Linux (`x86_64`) and Apple Silicon macOS (`arm64`). Windows wheel support is planned once upstream `lightgbm3-sys` Windows `build.rs` compatibility is resolved.
+> **Platform note**: Windows wheel support is planned once upstream `lightgbm3-sys` Windows build compatibility is resolved.
 
 Optional extras:
 
-```sh
-pip install --pre "alfars[interop]"  # polars, pandas, pyarrow
-```
+| Extra | Packages Included | Purpose |
+|---|---|---|
+| `interop` | `polars`, `pandas`, `pyarrow` | DataFrame / Arrow / Parquet ingestion & export |
+| `demo` | `akshare`, `pandas`, `pyarrow` | Live public A-share ETF / equity examples via AkShare |
+| `notebook` | `jupyter`, `tqdm` | Interactive research notebooks & progress bars |
+| `clickhouse` | `clickhouse-connect` | ClickHouse remote market-data source support |
 
 ## Quickstart
 
+This self-contained example builds an explicitly **synthetic** daily OHLCV panel in memory (12 synthetic assets × 160 business days; requires `pip install "alfars[interop]"` for Pandas DataFrame ingestion), runs a declarative two-factor rotation pipeline through Clarabel QP optimization and Tier-2 (`t2`) compounding NAV execution, and verifies strict zero-lookahead causality:
+
 ```python
+import numpy as np
+import pandas as pd
 import alfars as al
 
-lab = al.AlfarsLab.from_data_spec(
-    al.DataSpec(primary=al.TableSource("etf_daily.parquet")),
-    cutoff="2025-12-31",
-    data_range=("2023-01-03", "2025-12-31"),
+# Explicitly synthetic daily OHLCV panel (12 assets x 160 business days)
+rng = np.random.default_rng(42)
+dates = pd.bdate_range("2024-01-02", periods=160).strftime("%Y-%m-%d").tolist()
+codes = [f"SYN{i:03d}" for i in range(12)]
+
+rets = rng.normal(0.0004, 0.015, size=(len(dates), len(codes)))
+close = 10.0 * np.exp(np.cumsum(rets, axis=0))
+open_ = np.vstack([close[:1], close[:-1] * (1.0 + 0.25 * (close[1:] / close[:-1] - 1.0))])
+high = np.maximum(open_, close) * (1.0 + np.abs(rng.normal(0.0, 0.004, size=close.shape)))
+low = np.minimum(open_, close) * (1.0 - np.abs(rng.normal(0.0, 0.004, size=close.shape)))
+volume = 500_000.0 * (1.0 + np.abs(rets) * 40.0)
+
+df = pd.DataFrame(
+    {
+        "trade_date": np.repeat(dates, len(codes)),
+        "ts_code": np.tile(codes, len(dates)),
+        "open": open_.ravel(),
+        "high": high.ravel(),
+        "low": low.ravel(),
+        "close": close.ravel(),
+        "volume": volume.ravel(),
+    }
+)
+
+lab = al.AlfarsLab.from_dataframe(
+    df,
+    cutoff=dates[-1],
+    data_range=(dates[0], dates[-1]),
 )
 
 pipe = al.Pipeline(
@@ -111,16 +140,28 @@ pipe = al.Pipeline(
 )
 
 run = lab.run_pipeline(pipe)
-audit = lab.audit_truncation(pipe, trunc_dates=["2024-06-28"], tol=0.0)
+bt = run.backtest
+print(f"Sharpe: {bt.sharpe:.2f} | CAGR: {bt.cagr:.2%} | MaxDD: {bt.max_drawdown:.2%}")
+
+audit = lab.audit_truncation(pipe, trunc_dates=[dates[len(dates) // 2]], tol=0.0)
 assert audit.passed and audit.max_abs_diff == 0.0
 ```
 
-> **Status (`0.5.0`)**: Active development of the 21-crate Rust workspace architecture (`ADR-006`–`ADR-016` — **100% L0 + L1 + 7/7 L2 Route B complete**, including 100% legacy-free `alfars-risk`, zero `statrs` workspace-wide, stateless `alfars.estimate_covariance`, `alfars.solve_kkt`, `alfars.blend_sleeves`, `alfars.plan_portfolio_rebalance`, `alfars.evaluate_t1_nav`, `alfars.simulate_nav_backtest`, `alfars.evaluate_rank_ic`, `alfars.evaluate_multiple_testing`, and independent pure-NumPy math oracles across all 7 L2 crates). See the [Engineering Workflow & Phase 2 Roadmap](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/developer/architecture/engineering-workflow.md) on GitHub.
->
+## Explore by Goal
+
+| Goal | What You Will Learn | Resources |
+|---|---|---|
+| **PIT Data & Factor Research** | Disclosure-date causality, custom expression DSL, 450 built-in Alpha Zoo signals, and walk-forward / online / LightGBM modeling | [PIT & Causality](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/pit-and-causality.md) · [Expression Engine](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/expression-engine.md) · [Alpha Modeling](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/alpha-modeling.md) |
+| **Risk, Optimization & Execution** | Ledoit-Wolf covariance, style neutralization, KKT / Clarabel QP / ERC books, and realistic T+1/NAV or intraday LOB simulation | [Optimization & Risk](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/optimization-and-risk.md) · [Execution & Backtest](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/execution-and-backtest.md) |
+| **Statistical Diagnostics & Tearsheets** | Rank IC & Newey-West HAC, BH/BY-FDR, DSR & CSCV-PBO multiple-testing governance, quantile spreads, and institutional PM tearsheets | [Diagnostics & Tearsheet](https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/diagnostics-and-tearsheet.md) |
+| **Examples, Oracles & Benchmarks** | Self-contained ETF & Alpha Zoo scripts, independent pure-Python mathematical reference oracles, and 4-way Python-vs-Rust benchmarks | [Examples](https://github.com/EthanNOV56/alfa.rs/blob/master/examples/README.md) · [Oracles](https://github.com/EthanNOV56/alfa.rs/blob/master/py-alfars/tests/oracles/README.md) · [Benchmarks](https://github.com/EthanNOV56/alfa.rs/blob/master/py-alfars/benches/README.md) |
+
 > **Disclaimer**: Provided strictly for quantitative infrastructure engineering, academic research, and educational purposes. Nothing in this package constitutes investment advice or trading recommendations.
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [GitHub](https://github.com/EthanNOV56/alfa.rs) for `LICENSE` and `NOTICE`.
+Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](https://github.com/EthanNOV56/alfa.rs/blob/master/LICENSE) and [NOTICE](https://github.com/EthanNOV56/alfa.rs/blob/master/NOTICE) on GitHub.
 
-Personal, academic, and internal private research/trading use does **not** require disclosing your private factors or strategies; if you wrap or integrate `alfa.rs` into a hosted/network service for external users, AGPL-3.0 requires providing the Corresponding Source under the same license.
+Personal, academic, and internal private research/trading use does **not** require disclosing your private factors, strategies, or datasets; if you wrap or integrate `alfa.rs` into a hosted platform, SaaS, or network service for external users, `AGPL-3.0-only` requires providing the complete Corresponding Source under the same license.
+
+Historical releases published prior to this license change (`v0.5.0` and earlier) remain subject to the license under which they were originally distributed; all subsequent commits and releases are licensed exclusively under `AGPL-3.0-only`.
