@@ -321,10 +321,7 @@ impl PyOnlineExpertResult {
     #[pyo3(signature = (name=None))]
     fn to_factor(&self, name: Option<&str>) -> PyResult<PyFactor> {
         let record = self.inner.to_factor_record(name).map_err(lab_err)?;
-        Ok(PyFactor {
-            inner: record,
-            symbols: self.symbols.clone(),
-        })
+        Ok(PyFactor::new(record, self.symbols.clone()))
     }
 
     fn __repr__(&self) -> String {
@@ -428,7 +425,7 @@ impl PyStratNS {
         let policy = alfars_strat::MissingPolicy::parse(missing_policy)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "preview_strat")?;
-        let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
+        let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().map(Arc::as_ref).collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
 
         let lab_ref = self.lab.borrow(py);
@@ -526,7 +523,7 @@ impl PyStratNS {
         let (resolved_factors, feature_names) =
             resolve_features(py, &self.lab, factors, eff_mask.as_ref(), max_threads)?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "research_lgbm")?;
-        let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
+        let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().map(Arc::as_ref).collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
         let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
             .map_err(LabError::Strat)
@@ -755,7 +752,8 @@ impl PyStratNS {
         let inner = Arc::clone(&self.lab.borrow(py).inner);
         let (research, symbols) = py
             .detach(move || {
-                let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
+                let factor_refs: Vec<&FactorValueRecord> =
+                    owned_records.iter().map(Arc::as_ref).collect();
                 let mut lab = checked_lab_detached(&inner)?;
                 let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
                 let research = alfars_lab::modeling::research_linear(
@@ -867,7 +865,8 @@ impl PyStratNS {
         let inner = Arc::clone(&self.lab.borrow(py).inner);
         let (research, symbols) = py
             .detach(move || {
-                let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().collect();
+                let factor_refs: Vec<&FactorValueRecord> =
+                    owned_records.iter().map(Arc::as_ref).collect();
                 let mut lab = checked_lab_detached(&inner)?;
                 let cap = resolve_budget_bytes(&lab, max_bytes);
                 let research = alfars_lab::modeling::research_online(

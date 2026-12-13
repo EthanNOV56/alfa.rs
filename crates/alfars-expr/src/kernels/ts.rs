@@ -10,23 +10,26 @@ mod rank_decay;
 mod rolling;
 
 pub(crate) use conditional::{
-    CondAggKind, binary_value, elementwise_binary, elementwise_clip, elementwise_cmp_safe,
-    elementwise_fma, elementwise_signed_power, elementwise_unary, quesval, quesval2, ts_cond_agg,
-    ts_streak, ts_topk_mean, unary_value, vec_index, vec_reduce,
+    CondAggKind, binary_value, elementwise_binary, elementwise_binary_scalar_left,
+    elementwise_binary_scalar_right, elementwise_clip, elementwise_cmp_safe, elementwise_fma,
+    elementwise_signed_power, elementwise_unary, panel_ts_cond_sliding, quesval, quesval2,
+    ts_cond_agg, ts_streak, ts_topk_mean, unary_value, vec_index, vec_reduce,
 };
 pub(crate) use moments::{
     panel_ts_bivariate, panel_ts_skew_kurt, panel_ts_std, ts_mad, ts_mad_min_samples, ts_var,
     ts_zscore,
 };
+#[cfg(test)]
+pub(crate) use ols::ts_regbeta;
 pub(crate) use ols::{
-    TsRegKind, panel_ts_regression, ts_ols_intercept, ts_ols_slope, ts_regbeta,
-    ts_regresi_min_samples, ts_rsquare_bivariate, ts_slope_min_samples,
+    TsRegKind, panel_ts_regbeta, panel_ts_regresi_1, panel_ts_regression, ts_ols_intercept,
+    ts_ols_slope, ts_regresi_min_samples, ts_rsquare_bivariate, ts_slope_min_samples,
 };
 #[cfg(test)]
-pub(crate) use rank_decay::ts_product_sliding_reference;
+pub(crate) use rank_decay::{ema, sma, ts_product, ts_product_sliding_reference, ts_rank};
 pub(crate) use rank_decay::{
-    ema, finite_product, panel_ts_decay_exp, panel_ts_decay_linear, sma, sma_with_min_samples,
-    source_ewm_mean, ts_mass_selection, ts_product, ts_rank, ts_rankcorr,
+    finite_product, panel_ts_decay_exp, panel_ts_decay_linear, panel_ts_product, panel_ts_rank,
+    panel_ts_sma, source_ewm_mean, ts_mass_selection, ts_rankcorr,
 };
 pub(crate) use rolling::{
     apply_min_samples_bivariate, apply_min_samples_unary, cumulative_sum, ffill, nanmax, nanmean,

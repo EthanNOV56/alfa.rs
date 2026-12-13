@@ -411,14 +411,14 @@ pub(super) fn eval_many_raw_impl(py: Python<'_>, args: EvalManyRawArgs<'_>) -> P
         };
         (m, Arc::clone(&lab_ref.inner))
     };
-    let raw = py
+    let (date_strs, sorted_codes, matrices, raw_failures) = py
         .detach(move || {
             let mut lab = checked_lab_detached(&inner_arc)?;
             let eff_bytes = max_bytes
                 .or_else(|| lab.budget_max_bytes())
                 .unwrap_or(8_589_934_592);
             let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
-            alfars_lab::factors::matrix::eval_raw_factor_matrix_many(
+            let raw = alfars_lab::factors::matrix::eval_raw_factor_matrix_many(
                 &mut lab,
                 &items,
                 direction,
@@ -428,7 +428,49 @@ pub(super) fn eval_many_raw_impl(py: Python<'_>, args: EvalManyRawArgs<'_>) -> P
                 eff_bytes,
                 eff_threads,
             )
-            .map_err(DetachedLabError::Lab)
+            .map_err(DetachedLabError::Lab)?;
+            let n_dates = raw.dates.len();
+            let n_codes = raw.codes.len();
+            let date_strs: Vec<String> = raw.dates.iter().map(fmt_trading_day).collect();
+            // AF-057: canonicalize column order to deterministic lexicographical symbol order
+            // inside `py.detach` so the GIL is only held for dict/ndarray handle wrapping.
+            let perm = canonical_symbol_perm(&raw.codes);
+            let sorted_codes: Vec<String> = match &perm {
+                None => raw.codes,
+                Some(order) => order
+                    .iter()
+                    .filter_map(|&i| raw.codes.get(i).cloned())
+                    .collect(),
+            };
+            let mut matrices: Vec<(String, Array2<f64>)> = Vec::with_capacity(raw.values.len());
+            for (key, vals) in raw.values {
+                let sorted_vals = if let Some(order) = perm.as_deref() {
+                    if vals.len() != n_dates.saturating_mul(n_codes) {
+                        return Err(DetachedLabError::Lab(LabError::Internal(format!(
+                            "matrix length {} does not match {}x{}",
+                            vals.len(),
+                            n_dates,
+                            n_codes
+                        ))));
+                    }
+                    let mut out = vec![0.0_f64; vals.len()];
+                    for r in 0..n_dates {
+                        let base = r * n_codes;
+                        for (new_c, &old_c) in order.iter().enumerate() {
+                            out[base + new_c] = vals[base + old_c];
+                        }
+                    }
+                    out
+                } else {
+                    vals
+                };
+                let matrix =
+                    Array2::from_shape_vec((n_dates, n_codes), sorted_vals).map_err(|error| {
+                        DetachedLabError::Lab(LabError::Internal(error.to_string()))
+                    })?;
+                matrices.push((key, matrix));
+            }
+            Ok((date_strs, sorted_codes, matrices, raw.failures))
         })
         .map_err(|err| {
             err.into_py_err(|error| match error {
@@ -436,29 +478,14 @@ pub(super) fn eval_many_raw_impl(py: Python<'_>, args: EvalManyRawArgs<'_>) -> P
                 other => lab_err(other),
             })
         })?;
-    let n_dates = raw.dates.len();
-    let n_codes = raw.codes.len();
-    let date_strs: Vec<String> = raw.dates.iter().map(fmt_trading_day).collect();
-    // AF-057: canonicalize column order to deterministic lexicographical symbol order
-    let perm = canonical_symbol_perm(&raw.codes);
-    let sorted_codes: Vec<String> = match &perm {
-        None => raw.codes,
-        Some(order) => order
-            .iter()
-            .filter_map(|&i| raw.codes.get(i).cloned())
-            .collect(),
-    };
     let values_dict = PyDict::new(py);
-    let succeeded = raw.values.len();
-    for (key, vals) in raw.values {
-        let sorted_vals = permute_matrix_cols(vals, n_dates, n_codes, perm.as_deref())?;
-        let matrix = Array2::from_shape_vec((n_dates, n_codes), sorted_vals)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let succeeded = matrices.len();
+    for (key, matrix) in matrices {
         values_dict.set_item(key, matrix.into_pyarray(py))?;
     }
     let failures_dict = PyDict::new(py);
-    let failed = raw.failures.len();
-    for (key, msg) in raw.failures {
+    let failed = raw_failures.len();
+    for (key, msg) in raw_failures {
         failures_dict.set_item(key, msg)?;
     }
     let out = PyDict::new(py);
@@ -781,10 +808,7 @@ pub(super) fn postprocess_impl(
     let symbols = factor.symbols.clone().or_else(|| {
         alfars_lab::execution::t2_weights::resolve_symbols(&lab, out.instruments()).ok()
     });
-    Ok(PyFactor {
-        inner: out,
-        symbols,
-    })
+    Ok(PyFactor::new(out, symbols))
 }
 
 pub(super) fn postprocess_many_impl<'py>(
@@ -838,7 +862,7 @@ pub(super) fn postprocess_many_impl<'py>(
 
     let factor_refs: Vec<(String, &alfars_lab::FactorValueRecord)> = named
         .iter()
-        .map(|(name, f)| (name.clone(), &f.inner))
+        .map(|(name, f)| (name.clone(), f.inner.as_ref()))
         .collect();
     let expanded_cache = opts.cache_dir.map(expand_tilde);
     let results = alfars_lab::factors::postprocess::postprocess_factors_many_with_extras(
@@ -871,14 +895,7 @@ pub(super) fn postprocess_many_impl<'py>(
 
     let out_dict = PyDict::new(py);
     for (name, rec, symbols) in resolved {
-        out_dict.set_item(
-            name,
-            PyFactor {
-                inner: rec,
-                symbols,
-            }
-            .into_pyobject(py)?,
-        )?;
+        out_dict.set_item(name, PyFactor::new(rec, symbols).into_pyobject(py)?)?;
     }
     Ok(out_dict)
 }

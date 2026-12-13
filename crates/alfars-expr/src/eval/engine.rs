@@ -5,15 +5,17 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::{FieldName, InstrumentId, stable_category_hash_i64};
 use alfars_data::{PanelCore, VectorSlice};
-use ndarray::Array2;
+use ndarray::{Array2, ArrayView2};
 
 use crate::ast::{Expr, Literal, ValueType, split_field};
 use crate::error::{FactorError, FactorVersion, RevisionReason};
+use crate::kernels::allow_inner_parallelism;
 use crate::kernels::ts as kernels;
 use crate::operator::OperatorRegistry;
 
@@ -22,11 +24,13 @@ use super::factor_value::{
     operator_output_hygiene, validate_neighbor_view, vector_binary, vector_conditional,
     vector_unary,
 };
+use super::ops_panel::PanelOpOutput;
 use super::types::{
-    EvalCtx, EvalEngine, EvalResult, ExprInput, PreparedEvalRequest, VecPanel, cached_result,
-    cached_scalar, cached_vector, data_contract_error, ensure_constructible_leaves,
-    evaluation_children, mask_nonmembers, memory_estimate_overflow, operator_kernel_error,
-    remaining_consumers, scalar_cache_slots,
+    EvalCtx, EvalEngine, EvalResult, ExprInput, PreparedEvalRequest, ScalarArg,
+    StringLiteralLookup, VecPanel, cached_result, cached_scalar_arg, cached_vector,
+    data_contract_error, ensure_constructible_leaves, evaluation_children, mask_nonmembers,
+    materialize_const, memory_estimate_overflow, operator_kernel_error, remaining_consumers,
+    scalar_cache_slots,
 };
 
 impl EvalEngine {
@@ -376,7 +380,11 @@ impl EvalEngine {
                 inst_to_col.insert(inst, c);
             }
             let mut dense = vec![0u8; n_rows_full * n_instr_full];
-            if n_instr_full > 0 && n_rows_full >= 16 && n_rows_full * n_instr_full >= 50_000 {
+            if n_instr_full > 0
+                && n_rows_full >= 16
+                && n_rows_full * n_instr_full >= 50_000
+                && allow_inner_parallelism()
+            {
                 use rayon::prelude::*;
                 dense
                         .par_chunks_mut(n_instr_full)
@@ -429,8 +437,8 @@ impl EvalEngine {
             partition_history: None,
             progress: None,
             calendar_days: request.calendar_days.clone(),
-            expression: &request.expression,
-            derived_labels: std::cell::RefCell::new(ahash::AHashMap::new()),
+            string_literals: StringLiteralLookup::Single(&request.expression),
+            derived_labels: RwLock::new(ahash::AHashMap::new()),
         })
     }
 
@@ -438,15 +446,19 @@ impl EvalEngine {
     // Tree evaluation (flat-backed ndarray = dates × instruments)
     // ------------------------------------------------------------------
 
-    pub(super) fn eval_panel(
+    pub(super) fn eval_panel<'a>(
         &self,
         expr: &Expr,
-        ctx: &EvalCtx,
+        ctx: &EvalCtx<'a>,
     ) -> Result<Array2<f64>, FactorError> {
+        let n_rows = ctx.rows.len();
+        let n_instr = ctx.instruments.len();
         match self.eval_expression(expr, ctx)? {
             EvalResult::Scalar(panel) => {
                 Ok(Arc::try_unwrap(panel).unwrap_or_else(|panel| (*panel).clone()))
             }
+            EvalResult::Borrowed(view) => Ok(view.to_owned()),
+            EvalResult::Const(val) => materialize_const(val, n_rows, n_instr),
             EvalResult::Vector(_) => Err(FactorError::ContractViolation {
                 detail: "bare vector expression cannot be a scalar factor output".to_string(),
             }),
@@ -456,21 +468,25 @@ impl EvalEngine {
     /// Explicit-worklist, request-local DAG evaluator. The cache key is the
     /// admitted allocation identity, so a demanded Let binding is computed at
     /// its first body reference and reused; an unused binding is never entered.
-    fn eval_expression(&self, expr: &Expr, ctx: &EvalCtx) -> Result<EvalResult, FactorError> {
+    fn eval_expression<'a>(
+        &self,
+        expr: &Expr,
+        ctx: &EvalCtx<'a>,
+    ) -> Result<EvalResult<'a>, FactorError> {
         self.eval_expression_with_cache::<true>(expr, ctx, |_, _| {})
     }
 
     // The retained-cache instantiation exists only in tests as the prior
     // allocation-lifetime regression anchor. Kernel order is shared verbatim.
-    fn eval_expression_with_cache<const RELEASE: bool>(
+    fn eval_expression_with_cache<'a, const RELEASE: bool>(
         &self,
         expr: &Expr,
-        ctx: &EvalCtx,
-        mut observe: impl FnMut(&Expr, &HashMap<*const Expr, EvalResult>),
-    ) -> Result<EvalResult, FactorError> {
-        enum Frame<'a> {
-            Enter(&'a Expr),
-            Exit(&'a Expr),
+        ctx: &EvalCtx<'a>,
+        mut observe: impl FnMut(&Expr, &HashMap<*const Expr, EvalResult<'a>>),
+    ) -> Result<EvalResult<'a>, FactorError> {
+        enum Frame<'e> {
+            Enter(&'e Expr),
+            Exit(&'e Expr),
         }
 
         let mut remaining = if RELEASE {
@@ -479,7 +495,7 @@ impl EvalEngine {
             HashMap::new()
         };
         let mut stack = vec![Frame::Enter(expr)];
-        let mut cache: HashMap<*const Expr, EvalResult> = HashMap::new();
+        let mut cache: HashMap<*const Expr, EvalResult<'a>> = HashMap::new();
         // Let bodies and native output signs preserve the terminal support.
         // Stop before any other consumer so its dependencies remain strict.
         let mut terminal = expr;
@@ -490,6 +506,8 @@ impl EvalEngine {
                 _ => break,
             };
         }
+        let n_rows = ctx.rows.len();
+        let n_instr = ctx.instruments.len();
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Enter(node) => {
@@ -504,37 +522,67 @@ impl EvalEngine {
                 }
                 Frame::Exit(node) => {
                     if let Some(progress) = ctx.progress {
-                        progress.set(progress.get() + 1);
+                        progress.fetch_add(1, Ordering::Relaxed);
                     }
                     let is_terminal = std::ptr::eq(node, terminal);
                     let mut result = self.eval_node(node, ctx, &cache, is_terminal)?;
                     let valid_from = ctx.valid_from(node);
-                    if valid_from > 0
-                        && let EvalResult::Scalar(panel) = &mut result
-                    {
-                        // Incomplete overlap is scratch, never an observation.
-                        // Clear it before a parent with finite-input assumptions.
-                        // Let aliases already point to the cleared body result.
-                        if !matches!(node, Expr::Let { .. }) {
-                            Arc::make_mut(panel)
-                                .slice_axis_mut(
+                    if valid_from > 0 && !matches!(node, Expr::Let { .. }) {
+                        match &mut result {
+                            EvalResult::Const(c) => {
+                                let mut mat = materialize_const(*c, n_rows, n_instr)?;
+                                mat.slice_axis_mut(
                                     ndarray::Axis(0),
                                     ndarray::Slice::from(0..valid_from),
                                 )
                                 .fill(f64::NAN);
+                                result = EvalResult::Scalar(Arc::new(mat));
+                            }
+                            EvalResult::Borrowed(view) => {
+                                let mut mat = view.to_owned();
+                                mat.slice_axis_mut(
+                                    ndarray::Axis(0),
+                                    ndarray::Slice::from(0..valid_from),
+                                )
+                                .fill(f64::NAN);
+                                result = EvalResult::Scalar(Arc::new(mat));
+                            }
+                            EvalResult::Scalar(panel) => {
+                                Arc::make_mut(panel)
+                                    .slice_axis_mut(
+                                        ndarray::Axis(0),
+                                        ndarray::Slice::from(0..valid_from),
+                                    )
+                                    .fill(f64::NAN);
+                            }
+                            EvalResult::Vector(_) => {}
                         }
                     }
-                    if is_terminal && let EvalResult::Scalar(panel) = &mut result {
-                        // A scalar producer owns a fresh output until cache
-                        // insertion; no consumer can observe an infinity.
-                        let panel =
-                            Arc::get_mut(panel).ok_or_else(|| FactorError::ContractViolation {
-                                detail:
-                                    "terminal scalar result was shared before numerical hygiene"
-                                        .into(),
-                            })?;
-                        mask_nonmembers(panel, ctx);
-                        operator_output_hygiene(panel.iter().copied())?;
+                    if is_terminal {
+                        match &mut result {
+                            EvalResult::Const(c) => {
+                                let mut mat = materialize_const(*c, n_rows, n_instr)?;
+                                mask_nonmembers(&mut mat, ctx);
+                                operator_output_hygiene(mat.iter().copied())?;
+                                result = EvalResult::Scalar(Arc::new(mat));
+                            }
+                            EvalResult::Borrowed(view) => {
+                                let mut mat = view.to_owned();
+                                mask_nonmembers(&mut mat, ctx);
+                                operator_output_hygiene(mat.iter().copied())?;
+                                result = EvalResult::Scalar(Arc::new(mat));
+                            }
+                            EvalResult::Scalar(panel) => {
+                                let panel = Arc::get_mut(panel).ok_or_else(|| {
+                                    FactorError::ContractViolation {
+                                        detail: "terminal scalar result was shared before numerical hygiene".into(),
+                                    }
+                                })?;
+                                mask_nonmembers(panel, ctx);
+                                operator_output_hygiene(panel.iter().copied())?;
+                            }
+                            EvalResult::Vector(_) => {}
+                        }
                     }
                     if cache.insert(node as *const Expr, result).is_some() {
                         return Err(FactorError::ContractViolation {
@@ -572,125 +620,248 @@ impl EvalEngine {
                 .ok_or_else(|| FactorError::ContractViolation {
                     detail: "expression evaluator produced no root result".to_string(),
                 })?;
-        // Release cached aliases before returning, allowing the root carrier
-        // to be unwrapped without a duplicate result-panel allocation.
         cache.clear();
         Ok(root)
     }
 
-    fn eval_node(
+    pub(super) fn eval_scalar_binary(
         &self,
-        expr: &Expr,
-        ctx: &EvalCtx,
-        cache: &HashMap<*const Expr, EvalResult>,
+        left: &ScalarArg<'_>,
+        right: &ScalarArg<'_>,
+        op: &str,
         is_terminal: bool,
-    ) -> Result<EvalResult, FactorError> {
+        valid_from: usize,
+    ) -> Result<PanelOpOutput, FactorError> {
+        let out = match (left.as_const(), right.as_const()) {
+            (Some(a), Some(b)) => {
+                let v = kernels::binary_value(a, b, op)
+                    .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
+                if !is_terminal && v.is_infinite() {
+                    return Err(FactorError::Numerical {
+                        detail: "inf produced by operator kernel".to_string(),
+                    });
+                }
+                return Ok(PanelOpOutput::Const(v));
+            }
+            (None, Some(b)) => {
+                let lv = left
+                    .as_panel_view()
+                    .ok_or_else(|| FactorError::ContractViolation {
+                        detail: "binary left operand missing panel view".into(),
+                    })?;
+                kernels::elementwise_binary_scalar_right(lv, b, op)
+                    .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?
+            }
+            (Some(a), None) => {
+                let rv = right
+                    .as_panel_view()
+                    .ok_or_else(|| FactorError::ContractViolation {
+                        detail: "binary right operand missing panel view".into(),
+                    })?;
+                kernels::elementwise_binary_scalar_left(a, rv, op)
+                    .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?
+            }
+            (None, None) => {
+                let lv = left
+                    .as_panel_view()
+                    .ok_or_else(|| FactorError::ContractViolation {
+                        detail: "binary left operand missing panel view".into(),
+                    })?;
+                let rv = right
+                    .as_panel_view()
+                    .ok_or_else(|| FactorError::ContractViolation {
+                        detail: "binary right operand missing panel view".into(),
+                    })?;
+                kernels::elementwise_binary(lv, rv, op)
+                    .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?
+            }
+        };
+        Self::hygiene(&out, is_terminal, valid_from)?;
+        Ok(PanelOpOutput::Panel(out))
+    }
+
+    pub(super) fn eval_scalar_unary(
+        &self,
+        val: &ScalarArg<'_>,
+        op: &str,
+        is_terminal: bool,
+        valid_from: usize,
+    ) -> Result<PanelOpOutput, FactorError> {
+        if let Some(c) = val.as_const() {
+            let v = kernels::unary_value(c, op)
+                .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
+            if !is_terminal && v.is_infinite() {
+                return Err(FactorError::Numerical {
+                    detail: "inf produced by operator kernel".to_string(),
+                });
+            }
+            return Ok(PanelOpOutput::Const(v));
+        }
+        let view = val
+            .as_panel_view()
+            .ok_or_else(|| FactorError::ContractViolation {
+                detail: "unary operand missing panel view".into(),
+            })?;
+        let out = kernels::elementwise_unary(view, op)
+            .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
+        Self::hygiene(&out, is_terminal, valid_from)?;
+        Ok(PanelOpOutput::Panel(out))
+    }
+
+    pub(super) fn eval_scalar_conditional<'a>(
+        condition: &ScalarArg<'_>,
+        then_val: &ScalarArg<'a>,
+        else_val: &ScalarArg<'a>,
+        n_rows: usize,
+        n_instr: usize,
+    ) -> Result<PanelOpOutput, FactorError> {
+        if let Some(cv) = condition.as_const() {
+            let chosen = if cv != 0.0 { then_val } else { else_val };
+            return match chosen {
+                ScalarArg::Const(c) => Ok(PanelOpOutput::Const(*c)),
+                ScalarArg::Borrowed(v) => Ok(PanelOpOutput::Panel(v.to_owned())),
+                ScalarArg::Owned(a) => Ok(PanelOpOutput::Panel((**a).clone())),
+            };
+        }
+        let cond_p = condition.as_panel(n_rows, n_instr)?;
+        let sc = crate::kernels::contiguous_row_major(cond_p.view());
+        let len = sc.len();
+        let mut buf = vec![0.0_f64; len];
+        match (then_val.as_const(), else_val.as_const()) {
+            (Some(tv), Some(ev)) => {
+                for idx in 0..len {
+                    buf[idx] = if sc[idx] != 0.0 { tv } else { ev };
+                }
+            }
+            (None, Some(ev)) => {
+                let tp = then_val.as_panel(n_rows, n_instr)?;
+                let st = crate::kernels::contiguous_row_major(tp.view());
+                for idx in 0..len {
+                    buf[idx] = if sc[idx] != 0.0 { st[idx] } else { ev };
+                }
+            }
+            (Some(tv), None) => {
+                let ep = else_val.as_panel(n_rows, n_instr)?;
+                let se = crate::kernels::contiguous_row_major(ep.view());
+                for idx in 0..len {
+                    buf[idx] = if sc[idx] != 0.0 { tv } else { se[idx] };
+                }
+            }
+            (None, None) => {
+                let tp = then_val.as_panel(n_rows, n_instr)?;
+                let ep = else_val.as_panel(n_rows, n_instr)?;
+                let st = crate::kernels::contiguous_row_major(tp.view());
+                let se = crate::kernels::contiguous_row_major(ep.view());
+                for idx in 0..len {
+                    buf[idx] = if sc[idx] != 0.0 { st[idx] } else { se[idx] };
+                }
+            }
+        }
+        let mat = Array2::from_shape_vec((n_rows, n_instr), buf).map_err(|err| {
+            FactorError::ContractViolation {
+                detail: format!("conditional output shape error: {err}"),
+            }
+        })?;
+        Ok(PanelOpOutput::Panel(mat))
+    }
+
+    pub(super) fn eval_column_leaf<'a>(
+        field: &str,
+        ctx: &EvalCtx<'a>,
+    ) -> Result<EvalResult<'a>, FactorError> {
         let n_rows = ctx.rows.len();
         let n_instr = ctx.instruments.len();
-        let valid_from = ctx.valid_from(expr);
-        let scalar = |child: &Expr| cached_scalar(cache, child);
-        let vector = |child: &Expr| cached_vector(cache, child);
-        let fill_const = |val: f64| -> Result<EvalResult, FactorError> {
+        let (_, name) = crate::ast::split_field(field);
+        if name == "symbol"
+            && ctx
+                .scalar_panel
+                .field_values(&FieldName::new(name))
+                .is_err()
+        {
+            let mut row_vals = Vec::with_capacity(n_instr);
+            for &inst in &ctx.instruments {
+                let v = ctx
+                    .scalar_panel
+                    .lookup_instrument_symbol(inst)
+                    .map(|s| {
+                        let h = stable_category_hash_i64(&s);
+                        ctx.record_derived_label(h, s);
+                        h as f64
+                    })
+                    .unwrap_or(f64::NAN);
+                row_vals.push(v);
+            }
             let total = n_rows * n_instr;
             let mut data = vec![0.0_f64; total];
-            if val != 0.0 || val.is_sign_negative() {
-                if total >= 131_072 {
+            if n_instr > 0 {
+                if total >= 131_072 && allow_inner_parallelism() {
                     use rayon::prelude::*;
-                    data.par_chunks_mut(65_536).for_each(|c| c.fill(val));
+                    data.par_chunks_mut(n_instr)
+                        .for_each(|row| row.copy_from_slice(&row_vals));
                 } else {
-                    data.fill(val);
+                    for row in data.chunks_mut(n_instr) {
+                        row.copy_from_slice(&row_vals);
+                    }
                 }
             }
             let panel = Array2::from_shape_vec((n_rows, n_instr), data).map_err(|error| {
                 FactorError::ContractViolation {
-                    detail: format!("literal panel shape mismatch: {error}"),
+                    detail: format!("symbol pseudo-field shape mismatch: {error}"),
                 }
             })?;
-            Ok(EvalResult::Scalar(Arc::new(panel)))
-        };
-        match expr {
-            Expr::Literal(Literal::Boolean(value)) => fill_const(if *value { 1.0 } else { 0.0 }),
-            Expr::Literal(Literal::Integer(value)) => fill_const(*value as f64),
-            Expr::Literal(Literal::Float(value)) => fill_const(*value),
-            Expr::Literal(Literal::Null) => fill_const(f64::NAN),
-            Expr::Column(field) => {
-                let (_, name) = crate::ast::split_field(field);
-                if name == "symbol"
-                    && ctx
-                        .scalar_panel
-                        .field_values(&FieldName::new(name))
-                        .is_err()
-                {
-                    let mut row_vals = Vec::with_capacity(n_instr);
-                    for &inst in &ctx.instruments {
-                        let v = ctx
-                            .scalar_panel
-                            .lookup_instrument_symbol(inst)
-                            .map(|s| {
-                                let h = stable_category_hash_i64(&s);
-                                ctx.record_derived_label(h, s);
-                                h as f64
-                            })
-                            .unwrap_or(f64::NAN);
-                        row_vals.push(v);
-                    }
-                    let total = n_rows * n_instr;
-                    let mut data = vec![0.0_f64; total];
-                    if n_instr > 0 {
-                        if total >= 131_072 {
-                            use rayon::prelude::*;
-                            data.par_chunks_mut(n_instr)
-                                .for_each(|row| row.copy_from_slice(&row_vals));
-                        } else {
-                            for row in data.chunks_mut(n_instr) {
-                                row.copy_from_slice(&row_vals);
-                            }
-                        }
-                    }
-                    let panel =
-                        Array2::from_shape_vec((n_rows, n_instr), data).map_err(|error| {
-                            FactorError::ContractViolation {
-                                detail: format!("symbol pseudo-field shape mismatch: {error}"),
-                            }
-                        })?;
-                    return Ok(EvalResult::Scalar(Arc::new(panel)));
+            return Ok(EvalResult::Scalar(Arc::new(panel)));
+        }
+        let values = ctx
+            .scalar_panel
+            .field_values(&FieldName::new(name))
+            .map_err(|_| FactorError::Lookup {
+                kind: crate::error::ReferenceKind::Contract,
+                key: format!("scalar field '{name}' not in inputs"),
+            })?;
+        let width = ctx.scalar_panel.instruments().len();
+        if ctx.column_offset == 0 && n_instr == width {
+            let src = &values[ctx.row_offset * width..(ctx.row_offset + n_rows) * width];
+            let view = ArrayView2::from_shape((n_rows, n_instr), src).map_err(|error| {
+                FactorError::ContractViolation {
+                    detail: format!("scalar field '{name}' shape mismatch: {error}"),
                 }
-                let values = ctx
-                    .scalar_panel
-                    .field_values(&FieldName::new(name))
-                    .map_err(|_| FactorError::Lookup {
-                        kind: crate::error::ReferenceKind::Contract,
-                        key: format!("scalar field '{name}' not in inputs"),
-                    })?;
-                let width = ctx.scalar_panel.instruments().len();
-                let selected = if ctx.column_offset == 0 && n_instr == width {
-                    let src = &values[ctx.row_offset * width..(ctx.row_offset + n_rows) * width];
-                    if src.len() >= 131_072 {
-                        use rayon::prelude::*;
-                        let mut dst = vec![0.0_f64; src.len()];
-                        dst.par_chunks_mut(65_536)
-                            .zip(src.par_chunks(65_536))
-                            .for_each(|(d, s)| d.copy_from_slice(s));
-                        dst
-                    } else {
-                        src.to_vec()
-                    }
-                } else {
-                    (ctx.row_offset..ctx.row_offset + n_rows)
-                        .flat_map(|row| {
-                            let start = row * width + ctx.column_offset;
-                            values[start..start + n_instr].iter().copied()
-                        })
-                        .collect()
-                };
-                let panel =
-                    Array2::from_shape_vec((n_rows, n_instr), selected).map_err(|error| {
-                        FactorError::ContractViolation {
-                            detail: format!("scalar field '{name}' shape mismatch: {error}"),
-                        }
-                    })?;
-                Ok(EvalResult::Scalar(Arc::new(panel)))
+            })?;
+            return Ok(EvalResult::Borrowed(view));
+        }
+        let selected: Vec<f64> = (ctx.row_offset..ctx.row_offset + n_rows)
+            .flat_map(|row| {
+                let start = row * width + ctx.column_offset;
+                values[start..start + n_instr].iter().copied()
+            })
+            .collect();
+        let panel = Array2::from_shape_vec((n_rows, n_instr), selected).map_err(|error| {
+            FactorError::ContractViolation {
+                detail: format!("scalar field '{name}' shape mismatch: {error}"),
             }
+        })?;
+        Ok(EvalResult::Scalar(Arc::new(panel)))
+    }
+
+    fn eval_node<'a>(
+        &self,
+        expr: &Expr,
+        ctx: &EvalCtx<'a>,
+        cache: &HashMap<*const Expr, EvalResult<'a>>,
+        is_terminal: bool,
+    ) -> Result<EvalResult<'a>, FactorError> {
+        let n_rows = ctx.rows.len();
+        let n_instr = ctx.instruments.len();
+        let valid_from = ctx.valid_from(expr);
+        let scalar_arg = |child: &Expr| cached_scalar_arg(cache, child);
+        let vector = |child: &Expr| cached_vector(cache, child);
+        match expr {
+            Expr::Literal(Literal::Boolean(value)) => {
+                Ok(EvalResult::Const(if *value { 1.0 } else { 0.0 }))
+            }
+            Expr::Literal(Literal::Integer(value)) => Ok(EvalResult::Const(*value as f64)),
+            Expr::Literal(Literal::Float(value)) => Ok(EvalResult::Const(*value)),
+            Expr::Literal(Literal::Null) => Ok(EvalResult::Const(f64::NAN)),
+            Expr::Column(field) => Self::eval_column_leaf(field, ctx),
             Expr::VectorInput(name) => {
                 let slices = ctx
                     .vector_fields
@@ -742,48 +913,65 @@ impl EvalEngine {
             }
             Expr::Binary { left, op, right } => {
                 match (cached_result(cache, left)?, cached_result(cache, right)?) {
-                    (EvalResult::Scalar(left), EvalResult::Scalar(right)) => {
-                        let out = kernels::elementwise_binary(left.view(), right.view(), op)
-                            .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
-                        Self::hygiene(&out, is_terminal, valid_from)?;
-                        Ok(EvalResult::Scalar(Arc::new(out)))
-                    }
                     (EvalResult::Vector(left), EvalResult::Vector(right)) => {
                         let out = vector_binary(&left, &right, op, &self.registry)?;
                         Self::hygiene_vec(&out)?;
                         Ok(EvalResult::Vector(Arc::new(out)))
                     }
-                    _ => Err(FactorError::ContractViolation {
-                        detail: "binary expression mixes scalar and vector channels".to_string(),
-                    }),
+                    (EvalResult::Vector(_), _) | (_, EvalResult::Vector(_)) => {
+                        Err(FactorError::ContractViolation {
+                            detail: "binary expression mixes scalar and vector channels"
+                                .to_string(),
+                        })
+                    }
+                    (l, r) => {
+                        let la = eval_result_to_scalar_arg(
+                            l,
+                            "binary expression mixes scalar and vector channels",
+                        )?;
+                        let ra = eval_result_to_scalar_arg(
+                            r,
+                            "binary expression mixes scalar and vector channels",
+                        )?;
+                        match self.eval_scalar_binary(&la, &ra, op, is_terminal, valid_from)? {
+                            PanelOpOutput::Const(c) => Ok(EvalResult::Const(c)),
+                            PanelOpOutput::Panel(p) => Ok(EvalResult::Scalar(Arc::new(p))),
+                        }
+                    }
                 }
             }
             Expr::Unary { op, expr } => match cached_result(cache, expr)? {
-                EvalResult::Scalar(value) => {
-                    let out = kernels::elementwise_unary(value.view(), op)
-                        .map_err(|detail| operator_kernel_error(&self.registry, op, detail))?;
-                    Self::hygiene(&out, is_terminal, valid_from)?;
-                    Ok(EvalResult::Scalar(Arc::new(out)))
-                }
                 EvalResult::Vector(value) => {
                     let out = vector_unary(&value, op, &self.registry)?;
                     Self::hygiene_vec(&out)?;
                     Ok(EvalResult::Vector(Arc::new(out)))
                 }
+                other => {
+                    let arg = match other {
+                        EvalResult::Const(v) => ScalarArg::Const(v),
+                        EvalResult::Borrowed(v) => ScalarArg::Borrowed(v),
+                        EvalResult::Scalar(a) => ScalarArg::Owned(a),
+                        EvalResult::Vector(_) => {
+                            return Err(FactorError::ContractViolation {
+                                detail: "unexpected vector channel in scalar unary".to_string(),
+                            });
+                        }
+                    };
+                    match self.eval_scalar_unary(&arg, op, is_terminal, valid_from)? {
+                        PanelOpOutput::Const(c) => Ok(EvalResult::Const(c)),
+                        PanelOpOutput::Panel(p) => Ok(EvalResult::Scalar(Arc::new(p))),
+                    }
+                }
             },
             Expr::Call { name, args } => {
-                let panels = args
+                let arg_vals = args
                     .iter()
-                    .map(|arg| scalar(arg))
+                    .map(|arg| scalar_arg(arg))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(EvalResult::Scalar(Arc::new(Self::eval_call(
-                    name,
-                    args,
-                    &panels,
-                    ctx,
-                    is_terminal,
-                    valid_from,
-                )?)))
+                match Self::eval_call_scalar(name, args, &arg_vals, ctx, is_terminal, valid_from)? {
+                    PanelOpOutput::Const(c) => Ok(EvalResult::Const(c)),
+                    PanelOpOutput::Panel(p) => Ok(EvalResult::Scalar(Arc::new(p))),
+                }
             }
             Expr::Let { body, .. } => cached_result(cache, body),
             Expr::Align { .. } => Err(FactorError::ContractViolation {
@@ -799,64 +987,50 @@ impl EvalEngine {
                 then_expr,
                 else_expr,
             } => {
-                let condition = scalar(condition)?;
+                let cond_arg = scalar_arg(condition)?;
                 match (
                     cached_result(cache, then_expr)?,
                     cached_result(cache, else_expr)?,
                 ) {
-                    (EvalResult::Scalar(then_value), EvalResult::Scalar(else_value)) => {
-                        let out = if let (Some(sc), Some(st), Some(se)) = (
-                            condition.as_slice(),
-                            then_value.as_slice(),
-                            else_value.as_slice(),
-                        ) {
-                            let len = sc.len();
-                            let mut buf = vec![0.0_f64; len];
-                            for idx in 0..len {
-                                buf[idx] = if sc[idx] != 0.0 { st[idx] } else { se[idx] };
-                            }
-                            Array2::from_shape_vec((n_rows, n_instr), buf).map_err(|err| {
-                                FactorError::ContractViolation {
-                                    detail: format!("conditional output shape error: {err}"),
-                                }
-                            })?
-                        } else {
-                            let mut out = Array2::from_elem((n_rows, n_instr), f64::NAN);
-                            for row in 0..n_rows {
-                                for instrument in 0..n_instr {
-                                    out[[row, instrument]] = if condition[[row, instrument]] != 0.0
-                                    {
-                                        then_value[[row, instrument]]
-                                    } else {
-                                        else_value[[row, instrument]]
-                                    };
-                                }
-                            }
-                            out
-                        };
-                        Ok(EvalResult::Scalar(Arc::new(out)))
-                    }
                     (EvalResult::Vector(then_value), EvalResult::Vector(else_value)) => {
-                        let out = vector_conditional(condition.view(), &then_value, &else_value)?;
+                        let cond_p = cond_arg.as_panel(n_rows, n_instr)?;
+                        let out = vector_conditional(cond_p.view(), &then_value, &else_value)?;
                         Self::hygiene_vec(&out)?;
                         Ok(EvalResult::Vector(Arc::new(out)))
                     }
-                    _ => Err(FactorError::ContractViolation {
-                        detail: "conditional branches mix scalar and vector channels".to_string(),
-                    }),
+                    (EvalResult::Vector(_), _) | (_, EvalResult::Vector(_)) => {
+                        Err(FactorError::ContractViolation {
+                            detail: "conditional branches mix scalar and vector channels"
+                                .to_string(),
+                        })
+                    }
+                    (tv, ev) => {
+                        let ta = eval_result_to_scalar_arg(
+                            tv,
+                            "conditional branches mix scalar and vector channels",
+                        )?;
+                        let ea = eval_result_to_scalar_arg(
+                            ev,
+                            "conditional branches mix scalar and vector channels",
+                        )?;
+                        match Self::eval_scalar_conditional(&cond_arg, &ta, &ea, n_rows, n_instr)? {
+                            PanelOpOutput::Const(c) => Ok(EvalResult::Const(c)),
+                            PanelOpOutput::Panel(p) => Ok(EvalResult::Scalar(Arc::new(p))),
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn eval_call(
+    pub(super) fn eval_call_scalar(
         name: &str,
         args: &[Arc<Expr>],
-        arg_panels: &[Arc<Array2<f64>>],
-        ctx: &EvalCtx,
+        arg_panels: &[ScalarArg<'_>],
+        ctx: &EvalCtx<'_>,
         is_terminal: bool,
         valid_from: usize,
-    ) -> Result<Array2<f64>, FactorError> {
+    ) -> Result<PanelOpOutput, FactorError> {
         let n_rows = ctx.rows.len();
         let n_instr = ctx.instruments.len();
         if name == "cs_zscore" && args.len() == 2 {
@@ -871,22 +1045,30 @@ impl EvalEngine {
                     .to_string(),
             });
         }
-        // Fast-path dispatch BEFORE allocating a fallback `(n_rows, n_instr)` matrix
-
-        if let Some(panel) = super::ops_panel::try_eval_fast_panel_op(name, args, arg_panels, ctx)?
-        {
-            Self::hygiene(&panel, is_terminal, valid_from)?;
-            return Ok(panel);
+        if let Some(out) = super::ops_panel::try_eval_fast_panel_op(name, args, arg_panels, ctx)? {
+            match &out {
+                PanelOpOutput::Const(c) => {
+                    if !is_terminal && c.is_infinite() {
+                        return Err(FactorError::Numerical {
+                            detail: "inf produced by operator kernel".to_string(),
+                        });
+                    }
+                }
+                PanelOpOutput::Panel(panel) => Self::hygiene(panel, is_terminal, valid_from)?,
+            }
+            return Ok(out);
         }
         if let Some(panel) =
             super::ops_cs::try_eval_fast_cs_op(name, args, arg_panels, ctx, valid_from)?
         {
             Self::hygiene(&panel, is_terminal, valid_from)?;
-            return Ok(panel);
+            return Ok(PanelOpOutput::Panel(panel));
         }
-        if let Some(panel) = super::ops_ts::try_eval_fast_ts_op(name, args, arg_panels)? {
+        if let Some(panel) =
+            super::ops_ts::try_eval_fast_ts_op(name, args, arg_panels, n_rows, n_instr)?
+        {
             Self::hygiene(&panel, is_terminal, valid_from)?;
-            return Ok(panel);
+            return Ok(PanelOpOutput::Panel(panel));
         }
         let mut panel = Array2::from_elem((n_rows, n_instr), f64::NAN);
         let handled =
@@ -903,22 +1085,20 @@ impl EvalEngine {
             });
         }
         Self::hygiene(&panel, is_terminal, valid_from)?;
-        Ok(panel)
+        Ok(PanelOpOutput::Panel(panel))
     }
 
-    fn hygiene(
+    pub(super) fn hygiene(
         panel: &Array2<f64>,
         is_terminal: bool,
         valid_from: usize,
     ) -> Result<(), FactorError> {
-        // The worklist scopes and checks a terminal scalar before caching it.
-        // Every intermediate is checked here before any parent can consume it.
         if is_terminal {
             Ok(())
         } else if let Some(slice) = panel.as_slice() {
             let start = (valid_from * panel.ncols()).min(slice.len());
             let tail = &slice[start..];
-            if tail.len() >= 131_072 {
+            if tail.len() >= 131_072 && allow_inner_parallelism() {
                 use rayon::prelude::*;
                 if tail
                     .par_chunks(65_536)
@@ -1029,6 +1209,20 @@ impl EvalEngine {
                 .map(|mask| mask.fingerprint.clone()),
         )?;
         Ok(value)
+    }
+}
+
+fn eval_result_to_scalar_arg<'a>(
+    res: EvalResult<'a>,
+    detail: &str,
+) -> Result<ScalarArg<'a>, FactorError> {
+    match res {
+        EvalResult::Const(v) => Ok(ScalarArg::Const(v)),
+        EvalResult::Borrowed(v) => Ok(ScalarArg::Borrowed(v)),
+        EvalResult::Scalar(a) => Ok(ScalarArg::Owned(a)),
+        EvalResult::Vector(_) => Err(FactorError::ContractViolation {
+            detail: detail.to_string(),
+        }),
     }
 }
 
@@ -1499,8 +1693,8 @@ mod evaluator_repair_tests {
                 partition_history: None,
                 progress: None,
                 calendar_days: None,
-                expression: &expression,
-                derived_labels: std::cell::RefCell::new(ahash::AHashMap::new()),
+                string_literals: StringLiteralLookup::Single(&expression),
+                derived_labels: RwLock::new(ahash::AHashMap::new()),
             };
             // Inspect the operator result before output finalization can conceal
             // a leaked broadcast value behind a final NotInUniverse marker.
@@ -1867,7 +2061,7 @@ mod evaluator_repair_tests {
                 let mut trace = Vec::new();
                 let mut peak_scalar_cache_bytes = 0;
                 let mut peak_cache_slots = 0;
-                let observe = |node: &Expr, cache: &HashMap<*const Expr, EvalResult>| {
+                let observe = |node: &Expr, cache: &HashMap<*const Expr, EvalResult<'_>>| {
                     peak_cache_slots = peak_cache_slots.max(cache.len());
                     dispatch.push(node as *const Expr);
                     trace.push(match node {
@@ -1911,6 +2105,14 @@ mod evaluator_repair_tests {
                         &request,
                         &ctx,
                         Arc::try_unwrap(matrix).unwrap_or_else(|matrix| (*matrix).clone()),
+                    ),
+                    EvalResult::Borrowed(view) => {
+                        EvalEngine::build_factor_value(&request, &ctx, view.to_owned())
+                    }
+                    EvalResult::Const(val) => EvalEngine::build_factor_value(
+                        &request,
+                        &ctx,
+                        materialize_const(val, ctx.rows.len(), ctx.instruments.len())?,
                     ),
                     EvalResult::Vector(_) => panic!("test expressions have scalar roots"),
                 });

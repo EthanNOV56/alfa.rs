@@ -208,42 +208,42 @@ pub(crate) fn parse_role_thresholds(
 pub(crate) fn extract_strat_factor_records(
     items: &[Bound<'_, PyAny>],
     fn_name: &str,
-) -> PyResult<Vec<FactorValueRecord>> {
+) -> PyResult<Vec<std::sync::Arc<FactorValueRecord>>> {
     let mut records = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         if let Ok(factor) = item.extract::<PyRef<'_, PyFactor>>() {
-            records.push(factor.inner.clone());
+            records.push(std::sync::Arc::clone(&factor.inner));
         } else if let Ok(preview) = item.extract::<PyRef<'_, PyStratPreview>>() {
             let name = format!("preview_{idx}_{}", preview.inner.method);
-            records.push(
+            records.push(std::sync::Arc::new(
                 preview
                     .inner
                     .to_factor_record(Some(&name))
                     .map_err(lab_err)?,
-            );
+            ));
         } else if let Ok(lgbm) = item.extract::<PyRef<'_, PyStratLgbmResearch>>() {
             let name = format!("lgbm_{idx}");
-            records.push(
+            records.push(std::sync::Arc::new(
                 lgbm.inner
                     .to_factor_record(Some(&name), false)
                     .map_err(lab_err)?,
-            );
+            ));
         } else if let Ok(linear) = item.extract::<PyRef<'_, PyStratLinearResearch>>() {
             let name = format!("linear_{idx}");
-            records.push(
+            records.push(std::sync::Arc::new(
                 linear
                     .inner
                     .to_factor_record(Some(&name), false)
                     .map_err(lab_err)?,
-            );
+            ));
         } else if let Ok(online) = item.extract::<PyRef<'_, PyOnlineExpertResult>>() {
             let name = format!("online_{idx}");
-            records.push(
+            records.push(std::sync::Arc::new(
                 online
                     .inner
                     .to_factor_record(Some(&name))
                     .map_err(lab_err)?,
-            );
+            ));
         } else {
             return Err(PyTypeError::new_err(format!(
                 "{fn_name} expects Factor, StratPreview, StratLgbmResearch, StratLinearResearch, or OnlineExpertResult items"
@@ -266,7 +266,7 @@ pub(crate) fn extract_mask_arg(
         return Ok((Some(s), None));
     }
     if let Ok(f) = obj.extract::<PyRef<'_, PyFactor>>() {
-        return Ok((None, Some(f.inner.clone())));
+        return Ok((None, Some((*f.inner).clone())));
     }
     Err(PyTypeError::new_err(
         "mask must be a str (field/Expr DSL/universe name), Factor, or None",

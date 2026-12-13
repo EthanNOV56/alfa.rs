@@ -3,6 +3,7 @@
 //! Daily batch evaluation consumes one data `Panel`; scalar columns are
 //! resolved through that panel's canonical field read surface.
 
+mod batch_cse;
 mod engine;
 mod factor_value;
 mod ops_cs;

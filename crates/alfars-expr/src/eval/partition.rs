@@ -1,7 +1,8 @@
 //! Private complete-owner evaluation in bounded scalar slices. No slice is a
 //! published factor or a Data panel, and no projected PanelVersion is minted.
-use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ndarray::Array2;
 
@@ -123,7 +124,7 @@ impl EvalEngine {
             let start = first.saturating_sub(partition.overlap);
             for column in (0..columns).step_by(asset_step) {
                 let column_end = column.saturating_add(asset_step).min(columns);
-                let progress = Cell::new(0);
+                let progress = AtomicUsize::new(0);
                 let ctx = EvalCtx {
                     rows: full.rows.get(start..end).unwrap_or_default().to_vec(),
                     instruments: full
@@ -143,8 +144,8 @@ impl EvalEngine {
                     partition_history: Some(&history),
                     progress: Some(&progress),
                     calendar_days: full.calendar_days.clone(),
-                    expression: full.expression,
-                    derived_labels: std::cell::RefCell::new(ahash::AHashMap::new()),
+                    string_literals: full.string_literals,
+                    derived_labels: RwLock::new(ahash::AHashMap::new()),
                 };
                 match self.eval_panel(request.expression.normalized(), &ctx) {
                     Ok(matrix) => {
@@ -163,7 +164,7 @@ impl EvalEngine {
                         // CS support validation precedes output hygiene over
                         // the entire node, even when its row is in a later block.
                         let phase = u8::from(matches!(error, FactorError::Numerical { .. }));
-                        let key = (progress.get(), phase, first, column);
+                        let key = (progress.load(Ordering::Relaxed), phase, first, column);
                         if failure.as_ref().is_none_or(|(prior, _)| key < *prior) {
                             failure = Some((key, error));
                         }

@@ -108,16 +108,7 @@ fn wrap_pipeline_run_outcome(
 
     let factors_dict = PyDict::new(py);
     for ((k, rec), f_syms) in outcome.factors.into_iter().zip(syms.factor_syms) {
-        factors_dict.set_item(
-            k,
-            Bound::new(
-                py,
-                PyFactor {
-                    inner: rec,
-                    symbols: f_syms,
-                },
-            )?,
-        )?;
+        factors_dict.set_item(k, Bound::new(py, PyFactor::new(rec, f_syms))?)?;
     }
     let n_factors = factors_dict.len();
 
@@ -160,15 +151,9 @@ fn wrap_pipeline_run_outcome(
             .get(idx)
             .ok_or_else(|| PyRuntimeError::new_err("missing single model signal"))?
             .clone_ref(py),
-        PipelineSignalOutput::Factor(rec) => Bound::new(
-            py,
-            PyFactor {
-                inner: *rec,
-                symbols: syms.signal_syms,
-            },
-        )?
-        .into_any()
-        .unbind(),
+        PipelineSignalOutput::Factor(rec) => Bound::new(py, PyFactor::new(*rec, syms.signal_syms))?
+            .into_any()
+            .unbind(),
         PipelineSignalOutput::Preview(prev) => Bound::new(
             py,
             PyStratPreview {

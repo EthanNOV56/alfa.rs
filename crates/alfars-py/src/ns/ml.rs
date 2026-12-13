@@ -522,7 +522,8 @@ impl PyMlNS {
         let (resolved_factors, feature_names) =
             resolve_bundle_factors(py, &self.lab, factors, eff_mask.as_ref())?;
         let owned_records = extract_strat_factor_records(&resolved_factors, "ml.export_bundle")?;
-        let factor_refs: Vec<&alfars_lab::FactorValueRecord> = owned_records.iter().collect();
+        let factor_refs: Vec<&alfars_lab::FactorValueRecord> =
+            owned_records.iter().map(std::sync::Arc::as_ref).collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
 
         let lab_ref = self.lab.borrow(py);

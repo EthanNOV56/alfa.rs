@@ -19,14 +19,15 @@ use crate::numerics::qr as ols_qr;
 
 use super::factor_value::ensure_neighbor_visibility_owned;
 use super::types::{
-    EvalCtx, arg_view, mask_cs_args, mask_nonmembers, nonnegative_parameter,
-    nonnegative_usize_parameter, positive_window, quantile_parameter, write_panel_row,
+    EvalCtx, ScalarArg, arg_panel, mask_cs_args, mask_nonmembers, masked_view,
+    nonnegative_parameter, nonnegative_usize_parameter, positive_window, quantile_parameter,
+    write_panel_row,
 };
 
 pub(super) fn try_eval_fast_cs_op(
     name: &str,
     args: &[Arc<Expr>],
-    arg_panels: &[Arc<Array2<f64>>],
+    arg_panels: &[ScalarArg<'_>],
     ctx: &EvalCtx<'_>,
     valid_from: usize,
 ) -> Result<Option<Array2<f64>>, FactorError> {
@@ -63,7 +64,8 @@ pub(super) fn try_eval_fast_cs_op(
                     (peer_graph::CorrGraphKind::TopKCsad { k }, mp)
                 }
             };
-            let ret_view = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let ret_view = p0.view();
             let active_mask = if ctx.has_participation() {
                 let min_count = ctx.min_participation_count();
                 let mut mask = vec![0u8; n_rows * n_instr];
@@ -108,7 +110,7 @@ pub(super) fn try_eval_fast_cs_op(
 pub(super) fn try_eval_cs_op(
     name: &str,
     args: &[Arc<Expr>],
-    arg_panels: &[Arc<Array2<f64>>],
+    arg_panels: &[ScalarArg<'_>],
     ctx: &EvalCtx<'_>,
     valid_from: usize,
     panel: &mut Array2<f64>,
@@ -117,14 +119,9 @@ pub(super) fn try_eval_cs_op(
     let n_instr = ctx.instruments.len();
     match name {
         "group_zscore" | "group_pct" | "group_median" => {
-            // CR-202 L2: grouped cross-sectional statistics. The key is an
-            // ordinary Value operand, so participation masks it like any
-            // other operand.
-            let masked = mask_cs_args(
-                &[arg_panels[0].view(), arg_panels[1].view()],
-                ctx,
-                valid_from,
-            )?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view(), p1.view()], ctx, valid_from)?;
             let x = masked[0].view();
             let key = masked[1].view();
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
@@ -166,10 +163,11 @@ pub(super) fn try_eval_cs_op(
             } else {
                 (None, 1usize)
             };
-            let mut views = vec![arg_panels[0].view()];
-            for p in &arg_panels[cov_start..] {
-                views.push(p.view());
+            let mut resolved = vec![arg_panel(arg_panels, 0, name, n_rows, n_instr)?];
+            for idx in cov_start..arg_panels.len() {
+                resolved.push(arg_panel(arg_panels, idx, name, n_rows, n_instr)?);
             }
+            let views: Vec<_> = resolved.iter().map(|p| p.view()).collect();
             let masked = mask_cs_args(&views, ctx, valid_from)?;
             let response = masked[0].view();
             let predictors: Vec<_> = masked[1..].iter().map(|m| m.view()).collect();
@@ -212,34 +210,42 @@ pub(super) fn try_eval_cs_op(
             mask_nonmembers(panel, ctx);
         }
         "cs_regresi_w" | "cs_regresi2" | "cs_regresi3" | "cs_regresi4" => {
-            // CR-202 L4: exact with-intercept residual. `_w` is the
-            // univariate weighted form; the numbered forms carry k = the
-            // suffix regressors and an optional trailing group key.
             let regressors = match name {
                 "cs_regresi_w" => 1,
                 "cs_regresi2" => 2,
                 "cs_regresi3" => 3,
                 _ => 4,
             };
-            let weights = (name == "cs_regresi_w").then(|| arg_panels[2].view());
-            let group = (name != "cs_regresi_w" && arg_panels.len() > regressors + 1)
-                .then(|| arg_panels[regressors + 1].view());
-            let mut views = vec![arg_panels[0].view()];
-            views.extend((1..=regressors).map(|index| arg_panels[index].view()));
-            if let Some(weights) = weights {
-                views.push(weights);
+            let has_weights = name == "cs_regresi_w";
+            let has_group = name != "cs_regresi_w" && arg_panels.len() > regressors + 1;
+            let mut resolved = Vec::with_capacity(
+                1 + regressors + usize::from(has_weights) + usize::from(has_group),
+            );
+            resolved.push(arg_panel(arg_panels, 0, name, n_rows, n_instr)?);
+            for index in 1..=regressors {
+                resolved.push(arg_panel(arg_panels, index, name, n_rows, n_instr)?);
             }
-            if let Some(group) = group {
-                views.push(group);
+            if has_weights {
+                resolved.push(arg_panel(arg_panels, 2, name, n_rows, n_instr)?);
             }
+            if has_group {
+                resolved.push(arg_panel(
+                    arg_panels,
+                    regressors + 1,
+                    name,
+                    n_rows,
+                    n_instr,
+                )?);
+            }
+            let views: Vec<_> = resolved.iter().map(|p| p.view()).collect();
             let masked = mask_cs_args(&views, ctx, valid_from)?;
             let response = masked[0].view();
             let predictors = (0..regressors)
                 .map(|index| masked[1 + index].view())
                 .collect::<Vec<_>>();
-            let weight_panel = weights.map(|_| masked[1 + regressors].view());
-            let group_offset = 1 + regressors + usize::from(weights.is_some());
-            let group_panel = group.map(|_| masked[group_offset].view());
+            let weight_panel = has_weights.then(|| masked[1 + regressors].view());
+            let group_offset = 1 + regressors + usize::from(has_weights);
+            let group_panel = has_group.then(|| masked[group_offset].view());
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
                 let min_count = ctx.min_participation_count();
                 for r in 0..n_rows {
@@ -289,26 +295,24 @@ pub(super) fn try_eval_cs_op(
             mask_nonmembers(panel, ctx);
         }
         "cs_regbeta3_1" | "cs_regbeta3_2" | "cs_regbeta3_3" => {
-            // CR-202 L4: through-origin slope broadcast to group members.
             let coefficient = match name {
                 "cs_regbeta3_1" => 0,
                 "cs_regbeta3_2" => 1,
                 _ => 2,
             };
-            let group = (arg_panels.len() > 4).then(|| arg_panels[4].view());
-            let mut views = vec![
-                arg_panels[0].view(),
-                arg_panels[1].view(),
-                arg_panels[2].view(),
-                arg_panels[3].view(),
-            ];
-            if let Some(group) = group {
-                views.push(group);
+            let has_group = arg_panels.len() > 4;
+            let mut resolved = Vec::with_capacity(4 + usize::from(has_group));
+            for idx in 0..4 {
+                resolved.push(arg_panel(arg_panels, idx, name, n_rows, n_instr)?);
             }
+            if has_group {
+                resolved.push(arg_panel(arg_panels, 4, name, n_rows, n_instr)?);
+            }
+            let views: Vec<_> = resolved.iter().map(|p| p.view()).collect();
             let masked = mask_cs_args(&views, ctx, valid_from)?;
             let response = masked[0].view();
             let predictors = [masked[1].view(), masked[2].view(), masked[3].view()];
-            let group_panel = group.map(|_| masked[4].view());
+            let group_panel = has_group.then(|| masked[4].view());
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
                 let min_count = ctx.min_participation_count();
                 for r in 0..n_rows {
@@ -356,15 +360,19 @@ pub(super) fn try_eval_cs_op(
 
         // --- cs family ---
         "cs_ols_slope" | "cs_ols_intercept" | "cs_ols_fitted" | "cs_ols_residual" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
             let selected = match name {
                 "cs_ols_slope" => cs::CsOlsOutput::Slope,
                 "cs_ols_intercept" => cs::CsOlsOutput::Intercept,
                 "cs_ols_fitted" => cs::CsOlsOutput::Fitted,
                 _ => cs::CsOlsOutput::Residual,
             };
+            let p0_view = p0.view();
+            let p1_view = p1.view();
             for r in 0..n_rows {
-                let y_row = arg_panels[0].row(r);
-                let x_row = arg_panels[1].row(r);
+                let y_row = p0_view.row(r);
+                let x_row = p1_view.row(r);
                 let mut y = y_row
                     .as_slice()
                     .map_or_else(|| Cow::Owned(y_row.to_vec()), Cow::Borrowed);
@@ -381,7 +389,6 @@ pub(super) fn try_eval_cs_op(
                             x[i] = f64::NAN;
                         }
                     }
-                    // Unlike older CS branches, support is jointly finite pairs.
                     let valid = y
                         .iter()
                         .zip(x.iter())
@@ -423,13 +430,10 @@ pub(super) fn try_eval_cs_op(
         | "cs_max"
         | "cs_min"
         | "cs_median" => {
-            // cr-064 (expr I-31): cross-sectional operators compute
-            // over the day's member set only — non-members are NaN'd
-            // before the kernel (they join no statistic) and stay NaN
-            // after (NotInUniverse at output); the run-level floor is
-            // per-row over VALID members, fail-closed.
-            let mut x_owned = arg_panels[0].view().to_owned();
-            if ctx.has_participation() {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let masked_owned;
+            let x = if ctx.has_participation() {
+                let mut x_owned = p0.view().to_owned();
                 let min_count = ctx.min_participation_count();
                 if let (Some(x_slice), Some(bits)) =
                     (x_owned.as_slice_mut(), ctx.participation_mask.as_deref())
@@ -468,8 +472,11 @@ pub(super) fn try_eval_cs_op(
                         }
                     }
                 }
-            }
-            let x = x_owned.view();
+                masked_owned = x_owned;
+                masked_owned.view()
+            } else {
+                p0.view()
+            };
             *panel = match name {
                 "cs_rank" => cs::panel_cs_rank(x),
                 "cs_rank_pct" => cs::panel_cs_rank_pct(x),
@@ -530,10 +537,6 @@ pub(super) fn try_eval_cs_op(
                 "cs_min" => cs::panel_cs_aggregate(x, cs::CsAgg::Min),
                 _ => cs::panel_cs_aggregate(x, cs::CsAgg::Median),
             };
-            // Scalar aggregates broadcast across participating members,
-            // including members whose own input is missing. They must not
-            // reintroduce values for non-members before an enclosing node
-            // (for example ts_delay) consumes this intermediate.
             if matches!(
                 name,
                 "cs_mean" | "cs_sum" | "cs_max" | "cs_min" | "cs_median"
@@ -542,24 +545,22 @@ pub(super) fn try_eval_cs_op(
             }
         }
         "cs_cap_neu" => {
-            let masked = mask_cs_args(
-                &[arg_panels[0].view(), arg_panels[1].view()],
-                ctx,
-                valid_from,
-            )?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view(), p1.view()], ctx, valid_from)?;
             *panel = cs::panel_cs_cap_neu(masked[0].view(), masked[1].view());
             mask_nonmembers(panel, ctx);
         }
         "cs_quantile" => {
-            let masked = mask_cs_args(&[arg_panels[0].view()], ctx, valid_from)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view()], ctx, valid_from)?;
             let q = quantile_parameter(args, 1, name)?;
             *panel = cs::panel_cs_aggregate(masked[0].view(), cs::CsAgg::Quantile(q));
             mask_nonmembers(panel, ctx);
         }
         "cs_neighbor_agg" => {
-            let masked = mask_cs_args(&[arg_panels[0].view()], ctx, valid_from)?;
-            // V1 consumes the weights carried by NeighborView; an absent
-            // weight has the frozen equal-weight value 1.0.
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view()], ctx, valid_from)?;
             let neighbor = ctx.neighbor.ok_or_else(|| FactorError::ContractViolation {
                 detail: "cs_neighbor_agg requires ExprInput::Neighbor".to_string(),
             })?;
@@ -590,11 +591,9 @@ pub(super) fn try_eval_cs_op(
             } else {
                 1
             };
-            let masked = mask_cs_args(
-                &[arg_panels[0].view(), arg_panels[1].view()],
-                ctx,
-                valid_from,
-            )?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view(), p1.view()], ctx, valid_from)?;
             let x = masked[0].view();
             let key = masked[1].view();
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
@@ -642,22 +641,18 @@ pub(super) fn try_eval_cs_op(
             } else {
                 1
             };
-            let masked = mask_cs_args(&[arg_view(arg_panels, 0, name)?], ctx, valid_from)?;
-            let x = arg_view(&masked, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view()], ctx, valid_from)?;
+            let x = masked_view(&masked, 0, name)?;
             *panel = cs::panel_cs_std(x, ddof);
             mask_nonmembers(panel, ctx);
         }
         "cs_wmean" => {
-            let masked = mask_cs_args(
-                &[
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                ],
-                ctx,
-                valid_from,
-            )?;
-            let x = arg_view(&masked, 0, name)?;
-            let w = arg_view(&masked, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view(), p1.view()], ctx, valid_from)?;
+            let x = masked_view(&masked, 0, name)?;
+            let w = masked_view(&masked, 1, name)?;
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
                 let min_count = ctx.min_participation_count();
                 for r in 0..n_rows {
@@ -686,8 +681,9 @@ pub(super) fn try_eval_cs_op(
         }
         "cs_qbucket" => {
             let k = positive_window(args, 1, name)?;
-            let masked = mask_cs_args(&[arg_view(arg_panels, 0, name)?], ctx, valid_from)?;
-            let x = arg_view(&masked, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view()], ctx, valid_from)?;
+            let x = masked_view(&masked, 0, name)?;
             *panel = cs::panel_cs_qbucket(x, k);
             mask_nonmembers(panel, ctx);
         }
@@ -695,10 +691,11 @@ pub(super) fn try_eval_cs_op(
             let coef_idx = nonnegative_usize_parameter(args, 1, name)?;
             let min_obs = positive_window(args, 2, name)?;
             let add_intercept = nonnegative_usize_parameter(args, 3, name)? != 0;
-            let mut views = vec![arg_view(arg_panels, 0, name)?];
+            let mut resolved = vec![arg_panel(arg_panels, 0, name, n_rows, n_instr)?];
             for p in arg_panels.get(4..).unwrap_or_default() {
-                views.push(p.view());
+                resolved.push(p.as_panel(n_rows, n_instr)?);
             }
+            let views: Vec<_> = resolved.iter().map(|p| p.view()).collect();
             let masked = mask_cs_args(&views, ctx, valid_from)?;
             let (resp_panel, pred_panels) =
                 masked
@@ -752,18 +749,13 @@ pub(super) fn try_eval_cs_op(
             } else {
                 30
             };
-            let masked = mask_cs_args(
-                &[
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                    arg_view(arg_panels, 2, name)?,
-                ],
-                ctx,
-                valid_from,
-            )?;
-            let y = arg_view(&masked, 0, name)?;
-            let cap = arg_view(&masked, 1, name)?;
-            let ind = arg_view(&masked, 2, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let p2 = arg_panel(arg_panels, 2, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view(), p1.view(), p2.view()], ctx, valid_from)?;
+            let y = masked_view(&masked, 0, name)?;
+            let cap = masked_view(&masked, 1, name)?;
+            let ind = masked_view(&masked, 2, name)?;
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
                 let min_count = ctx.min_participation_count();
                 for r in 0..n_rows {
@@ -805,16 +797,17 @@ pub(super) fn try_eval_cs_op(
                 true
             };
             let has_w = arg_panels.len() > 2;
-            let mut views = vec![
-                arg_view(arg_panels, 0, name)?,
-                arg_view(arg_panels, 1, name)?,
+            let mut resolved = vec![
+                arg_panel(arg_panels, 0, name, n_rows, n_instr)?,
+                arg_panel(arg_panels, 1, name, n_rows, n_instr)?,
             ];
             if has_w {
-                views.push(arg_view(arg_panels, 2, name)?);
+                resolved.push(arg_panel(arg_panels, 2, name, n_rows, n_instr)?);
             }
+            let views: Vec<_> = resolved.iter().map(|p| p.view()).collect();
             let masked = mask_cs_args(&views, ctx, valid_from)?;
-            let val = arg_view(&masked, 0, name)?;
-            let grp = arg_view(&masked, 1, name)?;
+            let val = masked_view(&masked, 0, name)?;
+            let grp = masked_view(&masked, 1, name)?;
             let w_panel = has_w.then(|| masked.get(2).map(|p| p.view())).flatten();
             for r in 0..n_rows {
                 let val_row = val.row(r).to_vec();

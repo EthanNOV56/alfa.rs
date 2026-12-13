@@ -25,7 +25,7 @@ use crate::data::panel_assembly::{
     resolve_factor_panel_inputs_key,
 };
 use crate::error::LabError;
-use crate::parallel::{ResearchPool, Workers};
+use crate::parallel::Workers;
 use crate::session::{AlfarsLab, resolve_symbols};
 
 /// Evaluate one expression without applying `lag_factor_panel_once`, returning
@@ -418,8 +418,9 @@ pub fn eval_raw_factor_matrix_many(
         )?);
     }
 
-    let mut prepared_list: Vec<(String, PreparedEvalRequest, u64)> =
-        Vec::with_capacity(parsed_items.len());
+    let mut keys: Vec<String> = Vec::with_capacity(parsed_items.len());
+    let mut prepared_reqs: Vec<PreparedEvalRequest> = Vec::with_capacity(parsed_items.len());
+    let mut max_job = 0_u64;
     let cells = (dates.len() as u64).saturating_mul(instruments.len() as u64);
     let out_bytes = cells.saturating_mul(8);
     for (key, checked) in parsed_items {
@@ -439,7 +440,9 @@ pub fn eval_raw_factor_matrix_many(
             }
         };
         let scratch = engine.estimate_memory(&prepared).unwrap_or(0) as u64;
-        prepared_list.push((key, prepared, scratch.saturating_add(out_bytes)));
+        max_job = max_job.max(scratch.saturating_add(out_bytes));
+        keys.push(key);
+        prepared_reqs.push(prepared);
     }
     let retained_now = lab
         .data_env()
@@ -447,8 +450,12 @@ pub fn eval_raw_factor_matrix_many(
         .saturating_add(lab.retained_session_cache_bytes())
         .saturating_add(panel_actual)
         .saturating_add(64 * 1024 * 1024);
-    let mut workers = Workers::resolve(max_threads, true)?.capped(prepared_list.len().max(1));
-    let max_job = prepared_list.iter().map(|x| x.2).max().unwrap_or(0);
+    let resolved_workers = Workers::resolve(max_threads, true)?;
+    let mut workers = if prepared_reqs.len() <= 1 {
+        resolved_workers
+    } else {
+        resolved_workers.capped(prepared_reqs.len())
+    };
     while workers.count() > 1
         && retained_now
             .saturating_add(workers.overhead()?)
@@ -457,33 +464,43 @@ pub fn eval_raw_factor_matrix_many(
     {
         workers = workers.capped(workers.count() - 1);
     }
-    let pool = ResearchPool::new(workers, retained_now, max_task_allocation_bytes)?;
-    let job_costs: Vec<Result<u64, LabError>> = prepared_list.iter().map(|x| Ok(x.2)).collect();
-    let mut values: Vec<(String, Vec<f64>)> = Vec::with_capacity(prepared_list.len());
-    pool.stream(
-        &job_costs,
-        |idx, _grant| {
-            let res = engine.evaluate_raw_matrix(&prepared_list[idx].1);
-            Ok(res)
-        },
-        |idx, res| {
-            let key = prepared_list[idx].0.clone();
-            match res {
-                Ok(mut vec) => {
-                    if let Some(ref present) = primary_present {
-                        for (v, &p) in vec.iter_mut().zip(present.iter()) {
-                            if !p {
-                                *v = f64::NAN;
-                            }
+    let base = workers.admit(retained_now, max_task_allocation_bytes)?;
+    if !prepared_reqs.is_empty() {
+        let singleton = base
+            .checked_add(max_job)
+            .ok_or_else(|| LabError::ResourceLimit {
+                detail: "parallel working allocation overflow".into(),
+            })?;
+        if singleton > max_task_allocation_bytes {
+            return Err(LabError::ResourceLimit {
+                detail: format!(
+                    "parallel singleton requires {singleton} bytes; cap {max_task_allocation_bytes}"
+                ),
+            });
+        }
+        if max_job > 0 && prepared_reqs.len() > 1 {
+            let budget_width =
+                ((max_task_allocation_bytes.saturating_sub(base)) / max_job).max(1) as usize;
+            workers = workers.capped(budget_width);
+        }
+    }
+    let raw_results = engine.evaluate_raw_batch_cse(&prepared_reqs, Some(workers.count()));
+    let mut values: Vec<(String, Vec<f64>)> = Vec::with_capacity(prepared_reqs.len());
+    for (key, res) in keys.into_iter().zip(raw_results) {
+        match res {
+            Ok(mut vec) => {
+                if let Some(ref present) = primary_present {
+                    for (v, &p) in vec.iter_mut().zip(present.iter()) {
+                        if !p {
+                            *v = f64::NAN;
                         }
                     }
-                    values.push((key, vec));
                 }
-                Err(error) => failures.push((key, format!("[evaluate] {error:?}"))),
+                values.push((key, vec));
             }
-            Ok(())
-        },
-    )?;
+            Err(error) => failures.push((key, format!("[evaluate] {error:?}"))),
+        }
+    }
     Ok(RawFactorMatrixManyOutput {
         dates,
         codes,

@@ -309,7 +309,7 @@ pub(super) fn corr_matrix_impl(
 
     let factor_refs: Vec<(String, &alfars_lab::FactorValueRecord)> = named
         .iter()
-        .map(|(name, f)| (name.clone(), &f.inner))
+        .map(|(name, f)| (name.clone(), f.inner.as_ref()))
         .collect();
     let req = FactorCorrRequest {
         method: corr_method,

@@ -42,11 +42,58 @@ pub(crate) fn quick_two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, e)
 }
 
+#[cfg(not(target_feature = "fma"))]
+#[inline(always)]
+fn veltkamp_split(a: f64) -> (f64, f64) {
+    // Veltkamp/Dekker exact 26-bit split (C = 2^27 + 1) for IEEE-754 binary64.
+    const SPLITTER: f64 = 134_217_729.0;
+    let c = SPLITTER * a;
+    let abig = c - a;
+    let ahi = c - abig;
+    let alo = a - ahi;
+    (ahi, alo)
+}
+
 #[inline(always)]
 pub(crate) fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
-    let e = a.mul_add(b, -p);
-    (p, e)
+    #[cfg(target_feature = "fma")]
+    {
+        let e = a.mul_add(b, -p);
+        (p, e)
+    }
+    #[cfg(not(target_feature = "fma"))]
+    {
+        // Dekker's exact error-free product (Shewchuk 1997 Theorem 18): exact for all
+        // |a|, |b| <= 2^995 (~6.7e299) without subnormal underflow; avoids 40-60 cycle
+        // software-emulated `libm::fma` calls on baseline x86_64 builds. Overflow/underflow
+        // produces NaN/subnormal caught fail-closed by `certify_f64` -> BigInt fallback.
+        let (ahi, alo) = veltkamp_split(a);
+        let (bhi, blo) = veltkamp_split(b);
+        let err1 = p - (ahi * bhi);
+        let err2 = err1 - (alo * bhi);
+        let err3 = err2 - (ahi * blo);
+        let e = (alo * blo) - err3;
+        (p, e)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn two_sqr(a: f64) -> (f64, f64) {
+    let p = a * a;
+    #[cfg(target_feature = "fma")]
+    {
+        let e = a.mul_add(a, -p);
+        (p, e)
+    }
+    #[cfg(not(target_feature = "fma"))]
+    {
+        let (ahi, alo) = veltkamp_split(a);
+        let err1 = p - (ahi * ahi);
+        let err2 = err1 - (2.0 * ahi * alo);
+        let e = (alo * alo) - err2;
+        (p, e)
+    }
 }
 
 #[inline(always)]
@@ -101,14 +148,14 @@ impl Dd {
     #[inline(always)]
     pub(crate) fn mul_f64(self, b: f64) -> Self {
         let (p, e) = two_prod(self.hi, b);
-        let (hi, lo) = quick_two_sum(p, self.lo.mul_add(b, e));
+        let (hi, lo) = quick_two_sum(p, self.lo * b + e);
         Self { hi, lo }
     }
 
     #[inline(always)]
     pub(crate) fn mul(self, other: Self) -> Self {
         let (p, e) = two_prod(self.hi, other.hi);
-        let c = self.hi.mul_add(other.lo, self.lo.mul_add(other.hi, e));
+        let c = self.hi * other.lo + (self.lo * other.hi + e);
         let (hi, lo) = quick_two_sum(p, c);
         Self { hi, lo }
     }
@@ -138,7 +185,7 @@ impl Dd {
     #[inline(always)]
     pub(crate) fn sqrt(self) -> Self {
         let s = self.hi.sqrt();
-        let (s2_hi, s2_lo) = two_prod(s, s);
+        let (s2_hi, s2_lo) = two_sqr(s);
         let rem = (self.hi - s2_hi) + (self.lo - s2_lo);
         let s_lo = rem / (2.0 * s);
         let (hi, lo) = two_sum(s, s_lo);
@@ -159,7 +206,9 @@ pub(crate) fn certify_f64(dd: Dd, err: f64) -> Option<f64> {
     {
         return None;
     }
-    let margin = err.mul_add(2.0, abs_hi * DD_UNIT);
+    // Conservative upper bound avoiding software `libm::fma` on baseline x86_64:
+    // `err * 2.0` is exact and `(1.0 + 1e-15)` dominates addition rounding.
+    let margin = (err * 2.0 + abs_hi * DD_UNIT) * (1.0 + 1e-15);
     let ulp = f64::from_bits(abs_hi.to_bits() + 1) - abs_hi;
     if !margin.is_finite() || margin >= 0.25 * ulp {
         return None;

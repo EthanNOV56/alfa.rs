@@ -4,22 +4,26 @@ use alfars_contracts::alpha::signal::SignalValues;
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::TradingDate;
-use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place};
+use alfars_expr::kernels::cs::{CsStandardizeMode, standardize_row_in_place_with_scratch};
+use rayon::prelude::*;
 
 use crate::error::{StratError, StratStage};
 use crate::preprocess::{
     FactorPanelView, FeatureTransformKind, ImputePolicy, transform_and_impute_cs_row,
-    transform_cs_row_in_place,
 };
 
-fn ordered_mean(values: impl Iterator<Item = f64>) -> f64 {
-    let mut sum = 0.0;
-    let mut count = 0.0;
-    for value in values {
-        sum += value;
-        count += 1.0;
+const FLAG_NOT_TRADABLE: u8 = 1;
+const FLAG_NOT_IN_UNIVERSE: u8 = 2;
+const FLAG_ZERO: u8 = 4;
+
+#[inline]
+fn missing_reason_flag(reason: &MissingReason) -> u8 {
+    match reason {
+        MissingReason::NotTradable => FLAG_NOT_TRADABLE,
+        MissingReason::NotInUniverse => FLAG_NOT_IN_UNIVERSE,
+        MissingReason::Zero => FLAG_ZERO,
+        _ => 0,
     }
-    if count > 0.0 { sum / count } else { f64::NAN }
 }
 
 fn validate_panel_views<'a>(
@@ -209,100 +213,208 @@ fn preview_ext_impl(
         });
     }
 
-    let mut values = Vec::with_capacity(cells);
-    let mut missing = Vec::with_capacity(cells);
-    let mut row = vec![f64::NAN; k * assets];
-
-    let transform = match method {
-        PreviewMethod::EqualWeight => FeatureTransformKind::None,
-        PreviewMethod::RankAverage => FeatureTransformKind::CsRank,
-        PreviewMethod::ZScoreAverage => FeatureTransformKind::CsZScore,
-        PreviewMethod::RankGaussAverage => FeatureTransformKind::CsRankGauss,
+    let mut values = vec![f64::NAN; cells];
+    let mut missing: Vec<Option<MissingReason>> = vec![None; cells];
+    let std_mode = match method {
+        PreviewMethod::EqualWeight => None,
+        PreviewMethod::RankAverage => Some(CsStandardizeMode::Rank {
+            lo: -0.5,
+            hi: 0.5,
+            singleton_zero: true,
+        }),
+        PreviewMethod::ZScoreAverage => Some(CsStandardizeMode::ZScore {
+            relative_floor: Some(1e-12),
+            singleton_zero: true,
+        }),
+        PreviewMethod::RankGaussAverage => Some(CsStandardizeMode::RankGauss {
+            singleton_zero: true,
+        }),
     };
 
-    for date in 0..n_dates {
-        let base = date * assets;
-        for (factor, panel) in panels.iter().enumerate() {
-            let factor_row = &mut row[factor * assets..(factor + 1) * assets];
-            for (asset, cell) in factor_row.iter_mut().enumerate().take(assets) {
-                let idx = base + asset;
-                let active = mask.is_none_or(|m| m[idx]);
-                *cell = if active && panel.missing[idx].is_none() {
-                    panel.values[idx]
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(f64::NAN)
+    struct ExtScratch {
+        num: Vec<f64>,
+        den: Vec<f64>,
+        state: Vec<u8>,
+        flags: Vec<u8>,
+        factor_buf: Vec<f64>,
+        rank_scratch: Vec<(f64, usize)>,
+    }
+    impl ExtScratch {
+        fn new(assets: usize, needs_buf: bool, needs_den: bool) -> Self {
+            Self {
+                num: vec![0.0; assets],
+                den: if needs_den {
+                    vec![0.0; assets]
                 } else {
-                    f64::NAN
-                };
+                    Vec::new()
+                },
+                state: if needs_den {
+                    Vec::new()
+                } else {
+                    vec![0u8; assets]
+                },
+                flags: vec![0u8; assets],
+                factor_buf: if needs_buf {
+                    vec![f64::NAN; assets]
+                } else {
+                    Vec::new()
+                },
+                rank_scratch: Vec::with_capacity(if needs_buf { assets } else { 0 }),
             }
-            transform_cs_row_in_place(factor_row, transform);
         }
-        for asset in 0..assets {
-            let index = base + asset;
-            let masked_out = mask.is_some_and(|m| !m[index]);
-            let has = |reason: MissingReason| {
-                panels
-                    .iter()
-                    .any(|panel| panel.missing[index] == Some(reason.clone()))
-            };
-            if masked_out {
-                values.push(f64::NAN);
-                missing.push(Some(MissingReason::NotInUniverse));
+    }
+
+    let needs_buf = std_mode.is_some();
+    let needs_den = matches!(missing_policy, MissingPolicy::Renormalize);
+    let process_date = |date: usize,
+                        out_vals: &mut [f64],
+                        out_miss: &mut [Option<MissingReason>],
+                        sc: &mut ExtScratch| {
+        let base = date * assets;
+        let mask_row = mask.map(|m| &m[base..base + assets]);
+        sc.num.fill(0.0);
+        sc.flags.fill(0);
+        match missing_policy {
+            MissingPolicy::Renormalize => sc.den.fill(0.0),
+            MissingPolicy::Zero => sc.state.fill(0),
+            MissingPolicy::Drop => sc.state.fill(1),
+        }
+
+        // Factor-outer, asset-inner unit-stride traversal preserves exact left-to-right IEEE
+        // accumulation order across `0..k` while keeping working accumulators L1-resident.
+        for (factor, panel) in panels.iter().enumerate() {
+            let vals_row = &panel.values[base..base + assets];
+            let miss_row = &panel.missing[base..base + assets];
+            let w = w_vec[factor];
+            let w_abs = w.abs();
+            if let Some(mode) = std_mode {
+                for a in 0..assets {
+                    if let Some(ref reason) = miss_row[a] {
+                        sc.flags[a] |= missing_reason_flag(reason);
+                        sc.factor_buf[a] = f64::NAN;
+                    } else if mask_row.is_none_or(|m| m[a]) {
+                        sc.factor_buf[a] =
+                            vals_row[a].filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+                    } else {
+                        sc.factor_buf[a] = f64::NAN;
+                    }
+                }
+                standardize_row_in_place_with_scratch(
+                    &mut sc.factor_buf,
+                    mode,
+                    None,
+                    &mut sc.rank_scratch,
+                );
+                match missing_policy {
+                    MissingPolicy::Renormalize => {
+                        for a in 0..assets {
+                            let v = sc.factor_buf[a];
+                            if v.is_finite() {
+                                sc.num[a] += w * v;
+                                sc.den[a] += w_abs;
+                            }
+                        }
+                    }
+                    MissingPolicy::Zero => {
+                        for a in 0..assets {
+                            let v = sc.factor_buf[a];
+                            if v.is_finite() {
+                                sc.state[a] = 1;
+                                sc.num[a] += w * v;
+                            }
+                        }
+                    }
+                    MissingPolicy::Drop => {
+                        for a in 0..assets {
+                            let v = sc.factor_buf[a];
+                            if v.is_finite() {
+                                if sc.state[a] != 0 {
+                                    sc.num[a] += w * v;
+                                }
+                            } else {
+                                sc.state[a] = 0;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // EqualWeight: fuse missing-flag update and weighted accumulation without `factor_buf`.
+                match missing_policy {
+                    MissingPolicy::Renormalize => {
+                        for a in 0..assets {
+                            if let Some(ref reason) = miss_row[a] {
+                                sc.flags[a] |= missing_reason_flag(reason);
+                            } else if mask_row.is_none_or(|m| m[a])
+                                && let Some(v) = vals_row[a]
+                                && v.is_finite()
+                            {
+                                sc.num[a] += w * v;
+                                sc.den[a] += w_abs;
+                            }
+                        }
+                    }
+                    MissingPolicy::Zero => {
+                        for a in 0..assets {
+                            if let Some(ref reason) = miss_row[a] {
+                                sc.flags[a] |= missing_reason_flag(reason);
+                            } else if mask_row.is_none_or(|m| m[a])
+                                && let Some(v) = vals_row[a]
+                                && v.is_finite()
+                            {
+                                sc.state[a] = 1;
+                                sc.num[a] += w * v;
+                            }
+                        }
+                    }
+                    MissingPolicy::Drop => {
+                        for a in 0..assets {
+                            if let Some(ref reason) = miss_row[a] {
+                                sc.flags[a] |= missing_reason_flag(reason);
+                                sc.state[a] = 0;
+                            } else if mask_row.is_none_or(|m| m[a])
+                                && let Some(v) = vals_row[a]
+                                && v.is_finite()
+                            {
+                                if sc.state[a] != 0 {
+                                    sc.num[a] += w * v;
+                                }
+                            } else {
+                                sc.state[a] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for a in 0..assets {
+            if mask_row.is_some_and(|m| !m[a]) {
+                out_vals[a] = f64::NAN;
+                out_miss[a] = Some(MissingReason::NotInUniverse);
                 continue;
             }
-            if has(MissingReason::NotTradable) {
-                values.push(f64::NAN);
-                missing.push(Some(MissingReason::NotTradable));
+            let f = sc.flags[a];
+            if (f & FLAG_NOT_TRADABLE) != 0 {
+                out_vals[a] = f64::NAN;
+                out_miss[a] = Some(MissingReason::NotTradable);
                 continue;
             }
-            if has(MissingReason::NotInUniverse) {
-                values.push(f64::NAN);
-                missing.push(Some(MissingReason::NotInUniverse));
+            if (f & FLAG_NOT_IN_UNIVERSE) != 0 {
+                out_vals[a] = f64::NAN;
+                out_miss[a] = Some(MissingReason::NotInUniverse);
                 continue;
             }
             let combined = match missing_policy {
                 MissingPolicy::Renormalize => {
-                    let mut num = 0.0;
-                    let mut den = 0.0;
-                    for factor in 0..k {
-                        let v = row[factor * assets + asset];
-                        if v.is_finite() {
-                            num += w_vec[factor] * v;
-                            den += w_vec[factor].abs();
-                        }
-                    }
-                    if den > 0.0 { num / den } else { f64::NAN }
-                }
-                MissingPolicy::Zero => {
-                    let mut any_finite = false;
-                    let mut num = 0.0;
-                    for factor in 0..k {
-                        let v = row[factor * assets + asset];
-                        if v.is_finite() {
-                            any_finite = true;
-                            num += w_vec[factor] * v;
-                        }
-                    }
-                    if any_finite {
-                        num / total_abs_w
+                    if sc.den[a] > 0.0 {
+                        sc.num[a] / sc.den[a]
                     } else {
                         f64::NAN
                     }
                 }
-                MissingPolicy::Drop => {
-                    let mut all_finite = true;
-                    let mut num = 0.0;
-                    for factor in 0..k {
-                        let v = row[factor * assets + asset];
-                        if v.is_finite() {
-                            num += w_vec[factor] * v;
-                        } else {
-                            all_finite = false;
-                            break;
-                        }
-                    }
-                    if all_finite {
-                        num / total_abs_w
+                MissingPolicy::Zero | MissingPolicy::Drop => {
+                    if sc.state[a] != 0 {
+                        sc.num[a] / total_abs_w
                     } else {
                         f64::NAN
                     }
@@ -310,13 +422,33 @@ fn preview_ext_impl(
             };
             let reason = if combined.is_finite() {
                 None
-            } else if has(MissingReason::Zero) {
+            } else if (f & FLAG_ZERO) != 0 {
                 Some(MissingReason::Zero)
             } else {
                 Some(MissingReason::Missing)
             };
-            values.push(if reason.is_none() { combined } else { f64::NAN });
-            missing.push(reason);
+            out_vals[a] = if reason.is_none() { combined } else { f64::NAN };
+            out_miss[a] = reason;
+        }
+    };
+
+    if assets > 0 && n_dates >= 4 && cells.saturating_mul(k) >= 32_768 {
+        values
+            .par_chunks_exact_mut(assets)
+            .zip(missing.par_chunks_exact_mut(assets))
+            .enumerate()
+            .for_each_init(
+                || ExtScratch::new(assets, needs_buf, needs_den),
+                |sc, (date, (out_vals, out_miss))| process_date(date, out_vals, out_miss, sc),
+            );
+    } else if assets > 0 {
+        let mut sc = ExtScratch::new(assets, needs_buf, needs_den);
+        for (date, (out_vals, out_miss)) in values
+            .chunks_exact_mut(assets)
+            .zip(missing.chunks_exact_mut(assets))
+            .enumerate()
+        {
+            process_date(date, out_vals, out_miss, &mut sc);
         }
     }
     let dates = first.dates.to_vec();
@@ -330,16 +462,16 @@ fn preview_unweighted_fast(
     max_bytes: usize,
 ) -> Result<SignalValues, StratError> {
     let (first, cells) = validate_panel_views(panels)?;
+    let n_dates = first.dates.len();
     let assets = first.instruments.len();
+    let k = panels.len();
     let ranked = matches!(method, PreviewMethod::RankAverage);
     let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let required = cells
         .checked_mul(std::mem::size_of::<f64>() + std::mem::size_of::<Option<MissingReason>>())
         .and_then(|n| {
             n.checked_add(
-                panels
-                    .len()
-                    .checked_mul(assets)?
+                k.checked_mul(assets)?
                     .checked_mul(std::mem::size_of::<f64>())?,
             )
         })
@@ -350,14 +482,7 @@ fn preview_unweighted_fast(
                 0
             })
         })
-        .and_then(|n| {
-            n.checked_add(
-                first
-                    .dates
-                    .len()
-                    .checked_mul(std::mem::size_of::<TradingDate>())?,
-            )
-        })
+        .and_then(|n| n.checked_add(n_dates.checked_mul(std::mem::size_of::<TradingDate>())?))
         .and_then(|n| n.checked_add(assets.checked_mul(std::mem::size_of::<InstrumentId>())?))
         .ok_or(StratError::ResourceLimit {
             requested: u64::MAX,
@@ -371,54 +496,133 @@ fn preview_unweighted_fast(
             stage: StratStage::SignalAssembly,
         });
     }
-    let mut values = Vec::with_capacity(cells);
-    let mut missing = Vec::with_capacity(cells);
-    let mut row = vec![f64::NAN; panels.len() * assets];
+    let mut values = vec![f64::NAN; cells];
+    let mut missing: Vec<Option<MissingReason>> = vec![None; cells];
     let rank_mode = CsStandardizeMode::Rank {
         lo: 0.0,
         hi: 1.0,
         singleton_zero: false,
     };
-    for date in 0..first.dates.len() {
-        for (factor, panel) in panels.iter().enumerate() {
-            let factor_row = &mut row[factor * assets..(factor + 1) * assets];
-            for (asset, target) in factor_row.iter_mut().enumerate() {
-                *target = panel.values[date * assets + asset].unwrap_or(f64::NAN);
-            }
-            if ranked {
-                standardize_row_in_place(factor_row, rank_mode, None);
+
+    struct FastScratch {
+        sum: Vec<f64>,
+        cnt: Vec<u32>,
+        flags: Vec<u8>,
+        factor_buf: Vec<f64>,
+        rank_scratch: Vec<(f64, usize)>,
+    }
+    impl FastScratch {
+        fn new(assets: usize, ranked: bool) -> Self {
+            Self {
+                sum: vec![0.0; assets],
+                cnt: vec![0u32; assets],
+                flags: vec![0u8; assets],
+                factor_buf: if ranked {
+                    vec![f64::NAN; assets]
+                } else {
+                    Vec::new()
+                },
+                rank_scratch: Vec::with_capacity(if ranked { assets } else { 0 }),
             }
         }
-        for asset in 0..assets {
-            let index = date * assets + asset;
-            let mut value = ordered_mean(
-                (0..panels.len())
-                    .map(|factor| row[factor * assets + asset])
-                    .filter(|value| value.is_finite()),
-            );
+    }
+
+    let process_date = |date: usize,
+                        out_vals: &mut [f64],
+                        out_miss: &mut [Option<MissingReason>],
+                        sc: &mut FastScratch| {
+        let base = date * assets;
+        sc.sum.fill(0.0);
+        sc.cnt.fill(0);
+        sc.flags.fill(0);
+
+        if ranked {
+            for panel in panels {
+                let vals_row = &panel.values[base..base + assets];
+                let miss_row = &panel.missing[base..base + assets];
+                for a in 0..assets {
+                    sc.factor_buf[a] = vals_row[a].unwrap_or(f64::NAN);
+                    if let Some(ref reason) = miss_row[a] {
+                        sc.flags[a] |= missing_reason_flag(reason);
+                    }
+                }
+                standardize_row_in_place_with_scratch(
+                    &mut sc.factor_buf,
+                    rank_mode,
+                    None,
+                    &mut sc.rank_scratch,
+                );
+                for a in 0..assets {
+                    let v = sc.factor_buf[a];
+                    if v.is_finite() {
+                        sc.sum[a] += v;
+                        sc.cnt[a] += 1;
+                    }
+                }
+            }
+        } else {
+            for panel in panels {
+                let vals_row = &panel.values[base..base + assets];
+                let miss_row = &panel.missing[base..base + assets];
+                for a in 0..assets {
+                    if let Some(v) = vals_row[a]
+                        && v.is_finite()
+                    {
+                        sc.sum[a] += v;
+                        sc.cnt[a] += 1;
+                    }
+                    if let Some(ref reason) = miss_row[a] {
+                        sc.flags[a] |= missing_reason_flag(reason);
+                    }
+                }
+            }
+        }
+
+        for a in 0..assets {
+            let mut value = if sc.cnt[a] > 0 {
+                sc.sum[a] / f64::from(sc.cnt[a])
+            } else {
+                f64::NAN
+            };
             if ranked {
                 value -= 0.5;
             }
-            let has = |reason: MissingReason| {
-                panels
-                    .iter()
-                    .any(|panel| panel.missing[index] == Some(reason.clone()))
-            };
-            let reason = if has(MissingReason::NotTradable) {
+            let f = sc.flags[a];
+            let reason = if (f & FLAG_NOT_TRADABLE) != 0 {
                 Some(MissingReason::NotTradable)
-            } else if has(MissingReason::NotInUniverse) {
+            } else if (f & FLAG_NOT_IN_UNIVERSE) != 0 {
                 Some(MissingReason::NotInUniverse)
             } else if value.is_finite() {
                 None
             } else if value.is_infinite() {
                 Some(MissingReason::Missing)
-            } else if has(MissingReason::Zero) {
+            } else if (f & FLAG_ZERO) != 0 {
                 Some(MissingReason::Zero)
             } else {
                 Some(MissingReason::Missing)
             };
-            values.push(if reason.is_none() { value } else { f64::NAN });
-            missing.push(reason);
+            out_vals[a] = if reason.is_none() { value } else { f64::NAN };
+            out_miss[a] = reason;
+        }
+    };
+
+    if assets > 0 && n_dates >= 4 && cells.saturating_mul(k) >= 32_768 {
+        values
+            .par_chunks_exact_mut(assets)
+            .zip(missing.par_chunks_exact_mut(assets))
+            .enumerate()
+            .for_each_init(
+                || FastScratch::new(assets, ranked),
+                |sc, (date, (out_vals, out_miss))| process_date(date, out_vals, out_miss, sc),
+            );
+    } else if assets > 0 {
+        let mut sc = FastScratch::new(assets, ranked);
+        for (date, (out_vals, out_miss)) in values
+            .chunks_exact_mut(assets)
+            .zip(missing.chunks_exact_mut(assets))
+            .enumerate()
+        {
+            process_date(date, out_vals, out_miss, &mut sc);
         }
     }
     let dates = first.dates.to_vec();

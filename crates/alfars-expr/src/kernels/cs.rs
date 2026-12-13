@@ -24,7 +24,7 @@ pub(crate) use neutralize::{
 };
 pub use transform::{
     CsStandardizeMode, CsWinsorizeMode, MAD_NORMAL_SCALE, sorted_quantile,
-    standardize_row_in_place, winsorize_row_in_place,
+    standardize_row_in_place, standardize_row_in_place_with_scratch, winsorize_row_in_place,
 };
 pub(crate) use transform::{
     panel_cs_count, panel_cs_demean, panel_cs_rank, panel_cs_rank_band, panel_cs_rank_desc,

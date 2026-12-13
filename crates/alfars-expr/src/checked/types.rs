@@ -147,6 +147,10 @@ impl CheckedExpr {
         self.string_literals.get(&hash).map(Arc::as_ref)
     }
 
+    pub(crate) fn string_literals(&self) -> &BTreeMap<i64, Arc<str>> {
+        &self.string_literals
+    }
+
     pub(crate) fn with_string_literals(mut self, literals: BTreeMap<i64, Arc<str>>) -> Self {
         self.string_literals = literals;
         self

@@ -9,9 +9,11 @@ use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_traits::One;
 
+use crate::kernels::{allow_inner_parallelism, contiguous_row_major};
+use crate::numerics::dd::Dd;
 use crate::numerics::exact::rounded_f64_from_big_ratio;
 
-use super::rolling::{bool01, nanmax, nanmean, nanmin, nanstd, nansum};
+use super::rolling::{bool01, nanmax, nanmean, nanmin, nanstd, nansum, shape_panel};
 
 pub(crate) fn vec_reduce(values: &[f64], op: crate::ast::VecReduceOp) -> f64 {
     match op {
@@ -50,7 +52,7 @@ pub(crate) fn elementwise_binary(
         let mut out = vec![0.0_f64; len];
         const PAR_THRESHOLD: usize = 131_072;
         const PAR_CHUNK: usize = 65_536;
-        if len >= PAR_THRESHOLD {
+        if len >= PAR_THRESHOLD && allow_inner_parallelism() {
             use rayon::prelude::*;
             match op {
                 "add" => out
@@ -307,6 +309,231 @@ pub(crate) fn elementwise_binary(
     Ok(out)
 }
 
+/// Zero-copy elementwise binary with a scalar right-hand operand (`a op b_scalar`).
+pub(crate) fn elementwise_binary_scalar_right(
+    a: ArrayView2<'_, f64>,
+    b: f64,
+    op: &str,
+) -> Result<Array2<f64>, String> {
+    let (rows, n) = a.dim();
+    let sa = contiguous_row_major(a);
+    let len = sa.len();
+    let mut out = vec![0.0_f64; len];
+    match op {
+        "add" => {
+            for idx in 0..len {
+                out[idx] = sa[idx] + b;
+            }
+        }
+        "sub" => {
+            for idx in 0..len {
+                out[idx] = sa[idx] - b;
+            }
+        }
+        "mul" => {
+            for idx in 0..len {
+                out[idx] = sa[idx] * b;
+            }
+        }
+        "div" => {
+            if b == 0.0 {
+                out.fill(f64::NAN);
+            } else {
+                for idx in 0..len {
+                    out[idx] = sa[idx] / b;
+                }
+            }
+        }
+        "pow" => {
+            for idx in 0..len {
+                out[idx] = power_value(sa[idx], b);
+            }
+        }
+        "gt" => {
+            for idx in 0..len {
+                out[idx] = bool01(sa[idx] > b);
+            }
+        }
+        "ge" => {
+            for idx in 0..len {
+                out[idx] = bool01(sa[idx] >= b);
+            }
+        }
+        "lt" => {
+            for idx in 0..len {
+                out[idx] = bool01(sa[idx] < b);
+            }
+        }
+        "le" => {
+            for idx in 0..len {
+                out[idx] = bool01(sa[idx] <= b);
+            }
+        }
+        "eq" => {
+            for idx in 0..len {
+                out[idx] = bool01(sa[idx] == b);
+            }
+        }
+        "ne" => {
+            for idx in 0..len {
+                out[idx] = bool01(sa[idx] != b);
+            }
+        }
+        "and" => {
+            if b == 0.0 {
+                out.fill(0.0);
+            } else {
+                for idx in 0..len {
+                    out[idx] = bool01(sa[idx] != 0.0);
+                }
+            }
+        }
+        "or" => {
+            if b != 0.0 {
+                out.fill(1.0);
+            } else {
+                for idx in 0..len {
+                    out[idx] = bool01(sa[idx] != 0.0);
+                }
+            }
+        }
+        "min" => {
+            if b.is_nan() {
+                out.fill(f64::NAN);
+            } else {
+                for idx in 0..len {
+                    let x = sa[idx];
+                    out[idx] = if x.is_nan() { f64::NAN } else { x.min(b) };
+                }
+            }
+        }
+        "max" => {
+            if b.is_nan() {
+                out.fill(f64::NAN);
+            } else {
+                for idx in 0..len {
+                    let x = sa[idx];
+                    out[idx] = if x.is_nan() { f64::NAN } else { x.max(b) };
+                }
+            }
+        }
+        other => return Err(format!("unknown binary op '{other}'")),
+    }
+    Array2::from_shape_vec((rows, n), out)
+        .map_err(|err| format!("binary scalar-right output shape error: {err}"))
+}
+
+/// Zero-copy elementwise binary with a scalar left-hand operand (`a_scalar op b`).
+pub(crate) fn elementwise_binary_scalar_left(
+    a: f64,
+    b: ArrayView2<'_, f64>,
+    op: &str,
+) -> Result<Array2<f64>, String> {
+    let (rows, n) = b.dim();
+    let sb = contiguous_row_major(b);
+    let len = sb.len();
+    let mut out = vec![0.0_f64; len];
+    match op {
+        "add" => {
+            for idx in 0..len {
+                out[idx] = a + sb[idx];
+            }
+        }
+        "sub" => {
+            for idx in 0..len {
+                out[idx] = a - sb[idx];
+            }
+        }
+        "mul" => {
+            for idx in 0..len {
+                out[idx] = a * sb[idx];
+            }
+        }
+        "div" => {
+            for idx in 0..len {
+                let y = sb[idx];
+                out[idx] = if y == 0.0 { f64::NAN } else { a / y };
+            }
+        }
+        "pow" => {
+            for idx in 0..len {
+                out[idx] = power_value(a, sb[idx]);
+            }
+        }
+        "gt" => {
+            for idx in 0..len {
+                out[idx] = bool01(a > sb[idx]);
+            }
+        }
+        "ge" => {
+            for idx in 0..len {
+                out[idx] = bool01(a >= sb[idx]);
+            }
+        }
+        "lt" => {
+            for idx in 0..len {
+                out[idx] = bool01(a < sb[idx]);
+            }
+        }
+        "le" => {
+            for idx in 0..len {
+                out[idx] = bool01(a <= sb[idx]);
+            }
+        }
+        "eq" => {
+            for idx in 0..len {
+                out[idx] = bool01(a == sb[idx]);
+            }
+        }
+        "ne" => {
+            for idx in 0..len {
+                out[idx] = bool01(a != sb[idx]);
+            }
+        }
+        "and" => {
+            if a == 0.0 {
+                out.fill(0.0);
+            } else {
+                for idx in 0..len {
+                    out[idx] = bool01(sb[idx] != 0.0);
+                }
+            }
+        }
+        "or" => {
+            if a != 0.0 {
+                out.fill(1.0);
+            } else {
+                for idx in 0..len {
+                    out[idx] = bool01(sb[idx] != 0.0);
+                }
+            }
+        }
+        "min" => {
+            if a.is_nan() {
+                out.fill(f64::NAN);
+            } else {
+                for idx in 0..len {
+                    let y = sb[idx];
+                    out[idx] = if y.is_nan() { f64::NAN } else { a.min(y) };
+                }
+            }
+        }
+        "max" => {
+            if a.is_nan() {
+                out.fill(f64::NAN);
+            } else {
+                for idx in 0..len {
+                    let y = sb[idx];
+                    out[idx] = if y.is_nan() { f64::NAN } else { a.max(y) };
+                }
+            }
+        }
+        other => return Err(format!("unknown binary op '{other}'")),
+    }
+    Array2::from_shape_vec((rows, n), out)
+        .map_err(|err| format!("binary scalar-left output shape error: {err}"))
+}
+
 pub(crate) fn fma_value(a: f64, b: f64, c: f64) -> f64 {
     if a.is_nan() || b.is_nan() || c.is_nan() {
         f64::NAN
@@ -340,7 +567,7 @@ pub(crate) fn elementwise_unary(a: ArrayView2<'_, f64>, op: &str) -> Result<Arra
         let mut out = vec![0.0_f64; len];
         const PAR_THRESHOLD: usize = 131_072;
         const PAR_CHUNK: usize = 65_536;
-        if len >= PAR_THRESHOLD {
+        if len >= PAR_THRESHOLD && allow_inner_parallelism() {
             use rayon::prelude::*;
             match op {
                 "neg" => out
@@ -849,6 +1076,191 @@ pub(crate) enum CondAggKind {
     Count,
     Max,
     Min,
+}
+
+/// Row-major O(1)-sliding `ts_cond_count` / `ts_cond_sum` / `ts_cond_mean` kernel.
+///
+/// Uses periodic DD re-anchoring every `max(256, 4 * w)` rows for `Sum`/`Mean` and
+/// tracks `nz_count` for exact `0.0` empty-nonzero windows. Supports an optional
+/// constant scalar `val_const` (e.g. `ts_cond_count(1.0, cond, w)`) with zero matrix alloc.
+pub(crate) fn panel_ts_cond_sliding(
+    val: Option<ArrayView2<'_, f64>>,
+    val_const: f64,
+    cond: ArrayView2<'_, f64>,
+    w: usize,
+    kind: CondAggKind,
+    min_samples: Option<usize>,
+) -> Array2<f64> {
+    let (n_rows, n_instr) = cond.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    if w == 0 {
+        return Array2::from_elem((n_rows, n_instr), f64::NAN);
+    }
+    let cond_data = contiguous_row_major(cond);
+    let val_data = val.map(contiguous_row_major);
+    let const_finite = val_const.is_finite();
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+
+    if kind == CondAggKind::Count {
+        let min_n = min_samples.unwrap_or(0);
+        let mut cnt = vec![0_usize; n_instr];
+        for r in 0..n_rows {
+            let row_off = r * n_instr;
+            let rc = &cond_data[row_off..row_off + n_instr];
+            let dst = &mut out[row_off..row_off + n_instr];
+            if r >= w {
+                let old_off = (r - w) * n_instr;
+                let oc = &cond_data[old_off..old_off + n_instr];
+                if let Some(ref vd) = val_data {
+                    let ov = &vd[old_off..old_off + n_instr];
+                    for i in 0..n_instr {
+                        let c = oc[i];
+                        if c.is_finite() && c != 0.0 && ov[i].is_finite() {
+                            cnt[i] -= 1;
+                        }
+                    }
+                } else if const_finite {
+                    for i in 0..n_instr {
+                        let c = oc[i];
+                        if c.is_finite() && c != 0.0 {
+                            cnt[i] -= 1;
+                        }
+                    }
+                }
+            }
+            if let Some(ref vd) = val_data {
+                let rv = &vd[row_off..row_off + n_instr];
+                for i in 0..n_instr {
+                    let c = rc[i];
+                    if c.is_finite() && c != 0.0 && rv[i].is_finite() {
+                        cnt[i] += 1;
+                    }
+                    if cnt[i] >= min_n {
+                        dst[i] = cnt[i] as f64;
+                    }
+                }
+            } else if const_finite {
+                for i in 0..n_instr {
+                    let c = rc[i];
+                    if c.is_finite() && c != 0.0 {
+                        cnt[i] += 1;
+                    }
+                    if cnt[i] >= min_n {
+                        dst[i] = cnt[i] as f64;
+                    }
+                }
+            } else if min_n == 0 {
+                dst.fill(0.0);
+            }
+        }
+        return shape_panel(n_rows, n_instr, out);
+    }
+
+    let is_mean = kind == CondAggKind::Mean;
+    let min_n = min_samples.unwrap_or(1).max(1);
+    let reanchor_interval = w.saturating_mul(4).max(256);
+    let mut sum_hi = vec![0.0_f64; n_instr];
+    let mut sum_lo = vec![0.0_f64; n_instr];
+    let mut cnt = vec![0_usize; n_instr];
+    let mut nz_count = vec![0_usize; n_instr];
+    let mut dirty = vec![false; n_instr];
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let rc = &cond_data[row_off..row_off + n_instr];
+        let dst = &mut out[row_off..row_off + n_instr];
+        let periodic_reanchor = r >= w && r % reanchor_interval == 0;
+        let start = r + 1 - w.min(r + 1);
+        if r >= w {
+            let old_off = (r - w) * n_instr;
+            let oc = &cond_data[old_off..old_off + n_instr];
+            for i in 0..n_instr {
+                let c = oc[i];
+                let ov = val_data.as_ref().map_or(val_const, |vd| vd[old_off + i]);
+                if c.is_finite() && c != 0.0 && ov.is_finite() {
+                    if ov != 0.0 {
+                        let next = Dd {
+                            hi: sum_hi[i],
+                            lo: sum_lo[i],
+                        }
+                        .add_f64(-ov);
+                        sum_hi[i] = next.hi;
+                        sum_lo[i] = next.lo;
+                        nz_count[i] -= 1;
+                        dirty[i] = true;
+                    }
+                    cnt[i] -= 1;
+                }
+            }
+        }
+        for i in 0..n_instr {
+            let c = rc[i];
+            let rv = val_data.as_ref().map_or(val_const, |vd| vd[row_off + i]);
+            if c.is_finite() && c != 0.0 && rv.is_finite() {
+                if rv != 0.0 {
+                    let next = Dd {
+                        hi: sum_hi[i],
+                        lo: sum_lo[i],
+                    }
+                    .add_f64(rv);
+                    sum_hi[i] = next.hi;
+                    sum_lo[i] = next.lo;
+                    nz_count[i] += 1;
+                }
+                cnt[i] += 1;
+            }
+            let c_u = cnt[i];
+            if c_u == 0 {
+                sum_hi[i] = 0.0;
+                sum_lo[i] = 0.0;
+                nz_count[i] = 0;
+                dirty[i] = false;
+                continue;
+            }
+            if nz_count[i] == 0 {
+                sum_hi[i] = 0.0;
+                sum_lo[i] = 0.0;
+                dirty[i] = false;
+                if c_u >= min_n {
+                    dst[i] = 0.0;
+                }
+                continue;
+            }
+            if periodic_reanchor && dirty[i] {
+                let mut rs = Dd::zero();
+                for rr in start..=r {
+                    let tc = cond_data[rr * n_instr + i];
+                    let tv = val_data
+                        .as_ref()
+                        .map_or(val_const, |vd| vd[rr * n_instr + i]);
+                    if tc.is_finite() && tc != 0.0 && tv.is_finite() && tv != 0.0 {
+                        rs = rs.add_f64(tv);
+                    }
+                }
+                sum_hi[i] = rs.hi;
+                sum_lo[i] = rs.lo;
+                dirty[i] = false;
+            }
+            if c_u >= min_n {
+                let s = Dd {
+                    hi: sum_hi[i],
+                    lo: sum_lo[i],
+                };
+                let res = if is_mean {
+                    let m = s.div_f64(c_u as f64);
+                    m.hi + m.lo
+                } else {
+                    s.hi + s.lo
+                };
+                if res.is_finite() {
+                    dst[i] = res;
+                }
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
 }
 
 /// Causal conditional rolling aggregation over bars in `[t - w + 1, t]` where

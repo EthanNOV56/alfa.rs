@@ -9,10 +9,12 @@ use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 
 use crate::kernels::contiguous_row_major;
-use crate::numerics::dd::{DD_UNIT, Dd, certify_f64, two_prod};
+use crate::numerics::dd::{DD_UNIT, Dd, SAFE_MAX, SAFE_MIN, certify_f64, two_prod};
 use crate::numerics::exact::{exact_finite_weighted_mean, finite_binary_integer};
 
-use super::rolling::{avg_rank_of_window, bool01, extract_col_window, shape_panel, windowed};
+#[cfg(test)]
+use super::rolling::{avg_rank_of_window, windowed};
+use super::rolling::{bool01, eval_column_blocks, fill_col_window, shape_panel};
 
 pub(super) fn exact_window_decay_linear(slice: &[f64], w: usize) -> f64 {
     let m = slice.len();
@@ -49,7 +51,6 @@ pub(super) fn exact_window_decay_linear(slice: &[f64], w: usize) -> f64 {
 /// Windows exceeding `2^52` bypass DD weight rounding and invoke the exact 35-limb
 /// superaccumulator directly.
 pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
-    const REANCHOR_INTERVAL: usize = 4096;
     const MAX_EXACT_DD_WEIGHT: usize = 1_usize << 52;
     let (n_rows, n_instr) = x.dim();
     if n_rows == 0 || n_instr == 0 {
@@ -58,12 +59,13 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
     let data = contiguous_row_major(x);
     let w = w.max(1);
     let mut out = vec![f64::NAN; n_rows * n_instr];
+    let mut col_win = Vec::with_capacity(w.min(n_rows));
     if w > MAX_EXACT_DD_WEIGHT {
         for r in 0..n_rows {
             let start = r + 1 - w.min(r + 1);
             let row_out = &mut out[r * n_instr..(r + 1) * n_instr];
             for i in 0..n_instr {
-                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                fill_col_window(&mut col_win, &data, n_instr, i, start, r);
                 row_out[i] = exact_window_decay_linear(&col_win, w);
             }
         }
@@ -72,6 +74,7 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
 
     let w_f = w as f64;
     let w_u128 = w as u128;
+    let reanchor_interval = w.saturating_mul(4).max(256);
 
     let mut s_hi = vec![0.0_f64; n_instr];
     let mut s_lo = vec![0.0_f64; n_instr];
@@ -81,37 +84,44 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
     let mut err_ws = vec![0.0_f64; n_instr];
     let mut cum_abs = vec![0.0_f64; n_instr];
     let mut count = vec![0_u128; n_instr];
+    let mut nz_count = vec![0_usize; n_instr];
     let mut den_sum = vec![0_u128; n_instr];
+    let mut dirty = vec![false; n_instr];
 
     for r in 0..n_rows {
         let row_off = r * n_instr;
         let row_in = &data[row_off..row_off + n_instr];
         let row_out = &mut out[row_off..row_off + n_instr];
-        let reanchor = r > 0 && r % REANCHOR_INTERVAL == 0;
+        let periodic_reanchor = r >= w && r % reanchor_interval == 0;
+        let start = r + 1 - w.min(r + 1);
         if r >= w {
             let old_in = &data[(r - w) * n_instr..(r - w + 1) * n_instr];
             for i in 0..n_instr {
                 let old = old_in[i];
                 if !old.is_nan() {
-                    let prev_s = Dd {
-                        hi: s_hi[i],
-                        lo: s_lo[i],
-                    };
-                    let ns = prev_s.add_f64(-old);
-                    err_s[i] += (prev_s.hi.abs() + old.abs() + ns.hi.abs()) * (4.0 * DD_UNIT);
-                    s_hi[i] = ns.hi;
-                    s_lo[i] = ns.lo;
+                    if old != 0.0 {
+                        let prev_s = Dd {
+                            hi: s_hi[i],
+                            lo: s_lo[i],
+                        };
+                        let ns = prev_s.add_f64(-old);
+                        err_s[i] += (prev_s.hi.abs() + old.abs() + ns.hi.abs()) * (4.0 * DD_UNIT);
+                        s_hi[i] = ns.hi;
+                        s_lo[i] = ns.lo;
 
-                    let prev_w = Dd {
-                        hi: w_hi[i],
-                        lo: w_lo[i],
-                    };
-                    let nw = prev_w.add_f64(-old);
-                    err_ws[i] += (prev_w.hi.abs() + old.abs() + nw.hi.abs()) * (4.0 * DD_UNIT);
-                    w_hi[i] = nw.hi;
-                    w_lo[i] = nw.lo;
+                        let prev_w = Dd {
+                            hi: w_hi[i],
+                            lo: w_lo[i],
+                        };
+                        let nw = prev_w.add_f64(-old);
+                        err_ws[i] += (prev_w.hi.abs() + old.abs() + nw.hi.abs()) * (4.0 * DD_UNIT);
+                        w_hi[i] = nw.hi;
+                        w_lo[i] = nw.lo;
 
-                    cum_abs[i] += old.abs();
+                        cum_abs[i] += old.abs();
+                        nz_count[i] -= 1;
+                        dirty[i] = true;
+                    }
                     count[i] -= 1;
                     den_sum[i] -= 1;
                 }
@@ -133,14 +143,17 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
             let mut d = den_sum[i] - count[i];
             let v = row_in[i];
             if !v.is_nan() {
-                let prev_s_abs = s.hi.abs();
-                s = s.add_f64(v);
-                es += (prev_s_abs + v.abs() + s.hi.abs()) * (4.0 * DD_UNIT);
-                let (p_hi, p_lo) = two_prod(v, w_f);
-                let prev_ws_abs = ws.hi.abs();
-                ws = ws.add(Dd { hi: p_hi, lo: p_lo });
-                ews += (prev_ws_abs + p_hi.abs() + ws.hi.abs()) * (4.0 * DD_UNIT);
-                cum_abs[i] += v.abs();
+                if v != 0.0 {
+                    let prev_s_abs = s.hi.abs();
+                    s = s.add_f64(v);
+                    es += (prev_s_abs + v.abs() + s.hi.abs()) * (4.0 * DD_UNIT);
+                    let (p_hi, p_lo) = two_prod(v, w_f);
+                    let prev_ws_abs = ws.hi.abs();
+                    ws = ws.add(Dd { hi: p_hi, lo: p_lo });
+                    ews += (prev_ws_abs + p_hi.abs() + ws.hi.abs()) * (4.0 * DD_UNIT);
+                    cum_abs[i] += v.abs();
+                    nz_count[i] += 1;
+                }
                 count[i] += 1;
                 d += w_u128;
             }
@@ -152,12 +165,28 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
                 err_s[i] = 0.0;
                 err_ws[i] = 0.0;
                 cum_abs[i] = 0.0;
+                nz_count[i] = 0;
                 den_sum[i] = 0;
+                dirty[i] = false;
                 row_out[i] = f64::NAN;
                 continue;
             }
-            if reanchor {
-                let start = r + 1 - w.min(r + 1);
+            // Exact O(1) fast path when every finite entry in the active window is 0.0
+            // (eliminates 35-limb fallback cascade on sparse / binary 0-1 inputs).
+            if nz_count[i] == 0 {
+                s_hi[i] = 0.0;
+                s_lo[i] = 0.0;
+                w_hi[i] = 0.0;
+                w_lo[i] = 0.0;
+                err_s[i] = 0.0;
+                err_ws[i] = 0.0;
+                cum_abs[i] = 0.0;
+                den_sum[i] = d;
+                dirty[i] = false;
+                row_out[i] = 0.0;
+                continue;
+            }
+            if periodic_reanchor && dirty[i] {
                 let m = r - start + 1;
                 let mut rs = Dd::zero();
                 let mut rws = Dd::zero();
@@ -166,7 +195,7 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
                 let mut rc = 0.0_f64;
                 for j in 0..m {
                     let val = data[(start + j) * n_instr + i];
-                    if !val.is_nan() {
+                    if !val.is_nan() && val != 0.0 {
                         let wt = (w - (m - 1 - j)) as f64;
                         let ps = rs.hi.abs();
                         rs = rs.add_f64(val);
@@ -183,6 +212,7 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
                 es = res;
                 ews = rews;
                 cum_abs[i] = rc;
+                dirty[i] = false;
             }
             s_hi[i] = s.hi;
             s_lo[i] = s.lo;
@@ -191,11 +221,7 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
             err_s[i] = es;
             err_ws[i] = ews;
             den_sum[i] = d;
-            if cum_abs[i] == 0.0 {
-                row_out[i] = 0.0;
-                continue;
-            }
-            let cert = if d <= (1_u128 << 53) {
+            let mut cert = if d <= (1_u128 << 53) {
                 let d_f = d as f64;
                 let q = ws.div_f64(d_f);
                 let total_err = ews + ws.hi.abs() * (2.0 * DD_UNIT);
@@ -203,11 +229,44 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
             } else {
                 None
             };
+            if cert.is_none() && dirty[i] && d <= (1_u128 << 53) {
+                let m = r - start + 1;
+                let mut rs = Dd::zero();
+                let mut rws = Dd::zero();
+                let mut res = 0.0_f64;
+                let mut rews = 0.0_f64;
+                let mut rc = 0.0_f64;
+                for j in 0..m {
+                    let val = data[(start + j) * n_instr + i];
+                    if !val.is_nan() && val != 0.0 {
+                        let wt = (w - (m - 1 - j)) as f64;
+                        let ps = rs.hi.abs();
+                        rs = rs.add_f64(val);
+                        res += (ps + val.abs() + rs.hi.abs()) * (4.0 * DD_UNIT);
+                        let (ph, pl) = two_prod(val, wt);
+                        let pw = rws.hi.abs();
+                        rws = rws.add(Dd { hi: ph, lo: pl });
+                        rews += (pw + ph.abs() + rws.hi.abs()) * (4.0 * DD_UNIT);
+                        rc += val.abs();
+                    }
+                }
+                s_hi[i] = rs.hi;
+                s_lo[i] = rs.lo;
+                w_hi[i] = rws.hi;
+                w_lo[i] = rws.lo;
+                err_s[i] = res;
+                err_ws[i] = rews;
+                cum_abs[i] = rc;
+                dirty[i] = false;
+                let d_f = d as f64;
+                let q = rws.div_f64(d_f);
+                let total_err = rews + rws.hi.abs() * (2.0 * DD_UNIT);
+                cert = certify_f64(q, total_err / d_f);
+            }
             if let Some(val) = cert {
                 row_out[i] = val;
             } else {
-                let start = r + 1 - w.min(r + 1);
-                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                fill_col_window(&mut col_win, &data, n_instr, i, start, r);
                 row_out[i] = exact_window_decay_linear(&col_win, w);
             }
         }
@@ -215,6 +274,50 @@ pub(crate) fn panel_ts_decay_linear(x: ArrayView2<'_, f64>, w: usize) -> Array2<
     shape_panel(n_rows, n_instr, out)
 }
 
+/// Column-blocked single-pass `ts_rank` (bit-exact with `avg_rank_of_window`).
+pub(crate) fn panel_ts_rank(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    let w = w.max(1);
+    eval_column_blocks(x, |col, out| {
+        let n_col = col.len();
+        for r in 0..n_col {
+            let value = col[r];
+            if value.is_nan() {
+                out[r] = f64::NAN;
+                continue;
+            }
+            let start = r + 1 - w.min(r + 1);
+            let mut n = 0_usize;
+            let mut less = 0_usize;
+            let mut equal = 0_usize;
+            for &v in &col[start..=r] {
+                if !v.is_nan() {
+                    n += 1;
+                    if v < value {
+                        less += 1;
+                    } else if v == value {
+                        equal += 1;
+                    }
+                }
+            }
+            out[r] = if n <= 1 {
+                0.5
+            } else {
+                let rank = (less as f64) + ((equal as f64) + 1.0) / 2.0;
+                (rank - 1.0) / ((n as f64) - 1.0)
+            };
+        }
+    })
+}
+
+/// Column-blocked exact sliding `ts_product` eliminating strided column copies.
+pub(crate) fn panel_ts_product(x: ArrayView2<'_, f64>, w: usize) -> Array2<f64> {
+    eval_column_blocks(x, |col, out| {
+        let res = ts_product(col, w);
+        out.copy_from_slice(&res);
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn ts_rank(x: &[f64], w: usize) -> Vec<f64> {
     windowed(x, w, 1, |win| {
         let n = win.iter().filter(|v| !v.is_nan()).count();
@@ -715,10 +818,95 @@ pub(crate) fn ts_mass_selection(
     result
 }
 
+/// Certified zero-allocation 106-bit Double-Double single SMA recurrence step
+/// `RN(alpha * current + previous - alpha * previous)`, bit-identical to
+/// `exact_sma_step` via `certify_f64` with exact dynamic-limb fallback on
+/// subnormal/overflow/half-ULP ties.
+#[inline]
+fn certified_sma_step(alpha: f64, current: f64, previous: f64) -> f64 {
+    if current == previous {
+        return if current == 0.0 { 0.0 } else { current };
+    }
+    if alpha == 0.0 {
+        return if previous == 0.0 { 0.0 } else { previous };
+    }
+    if alpha == 1.0 {
+        return if current == 0.0 { 0.0 } else { current };
+    }
+    if alpha.abs() <= SAFE_MAX && current.abs() <= SAFE_MAX && previous.abs() <= SAFE_MAX {
+        let (ax_hi, ax_lo) = two_prod(alpha, current);
+        let (as_hi, as_lo) = two_prod(alpha, previous);
+        let ax_exact = current == 0.0 || (ax_hi.abs() >= SAFE_MIN && ax_hi.abs() <= SAFE_MAX);
+        let as_exact = previous == 0.0 || (as_hi.abs() >= SAFE_MIN && as_hi.abs() <= SAFE_MAX);
+        if ax_exact && as_exact {
+            let diff = Dd {
+                hi: ax_hi,
+                lo: ax_lo,
+            }
+            .sub(Dd {
+                hi: as_hi,
+                lo: as_lo,
+            });
+            let res = Dd::from_f64(previous).add(diff);
+            let err = (ax_hi.abs() + as_hi.abs() + previous.abs() + diff.hi.abs() + res.hi.abs())
+                * (8.0 * DD_UNIT);
+            if let Some(val) = certify_f64(res, err) {
+                return val;
+            }
+        }
+    }
+    exact_sma_step(alpha, current, previous)
+}
+
+/// Unified row-major zero-allocation certified 106-bit DD `sma` / `ema` / `ts_ema_var` kernel.
+///
+/// Bit-for-bit identical to per-column `sma_with_min_samples` (`exact_sma_step`),
+/// streaming across all instruments in unit-stride row-major order.
+pub(crate) fn panel_ts_sma(x: ArrayView2<'_, f64>, alpha: f64, min_samples: usize) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    let mut state = vec![f64::NAN; n_instr];
+    let mut seen = vec![0_usize; n_instr];
+    let min_n = min_samples.max(1);
+    let alpha_finite = alpha.is_finite();
+
+    for r in 0..n_rows {
+        let row_off = r * n_instr;
+        let row_in = &data[row_off..row_off + n_instr];
+        let row_out = &mut out[row_off..row_off + n_instr];
+        for i in 0..n_instr {
+            let xi = row_in[i];
+            if xi.is_nan() {
+                row_out[i] = f64::NAN;
+            } else {
+                let cnt = seen[i] + 1;
+                seen[i] = cnt;
+                let prev = state[i];
+                let next = if prev.is_nan() {
+                    xi
+                } else if alpha_finite && xi.is_finite() && prev.is_finite() {
+                    certified_sma_step(alpha, xi, prev)
+                } else {
+                    alpha * xi + (1.0 - alpha) * prev
+                };
+                state[i] = next;
+                row_out[i] = if cnt >= min_n { next } else { f64::NAN };
+            }
+        }
+    }
+    shape_panel(n_rows, n_instr, out)
+}
+
+#[cfg(test)]
 pub(crate) fn sma(x: &[f64], w: usize, alpha: f64) -> Vec<f64> {
     sma_with_min_samples(x, w, alpha, 1)
 }
 
+#[cfg(test)]
 pub(crate) fn sma_with_min_samples(
     x: &[f64],
     w: usize,
@@ -742,7 +930,7 @@ pub(crate) fn sma_with_min_samples(
             s = if s.is_nan() {
                 x[i]
             } else if a.is_finite() && x[i].is_finite() && s.is_finite() {
-                exact_sma_step(a, x[i], s)
+                certified_sma_step(a, x[i], s)
             } else {
                 a * x[i] + (1.0 - a) * s
             };
@@ -756,6 +944,7 @@ pub(crate) fn sma_with_min_samples(
 /// Standard exponential moving average (`alpha = 2 / (span + 1)`, `adjust=False`,
 /// skipping NaNs without resetting state), emitting `NaN` until `min_samples`
 /// finite observations have been seen.
+#[cfg(test)]
 pub(crate) fn ema(x: &[f64], span: usize, min_samples: usize) -> Vec<f64> {
     let alpha = 2.0 / (span.max(1) as f64 + 1.0);
     sma_with_min_samples(x, span, alpha, min_samples)

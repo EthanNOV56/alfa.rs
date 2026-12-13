@@ -80,10 +80,7 @@ pub(crate) fn eval_factor_inner(args: EvalFactorArgs<'_>) -> PyResult<PyFactor> 
     if let Some(record) = records.pop() {
         let symbols =
             alfars_lab::execution::t2_weights::resolve_symbols(&lab, record.instruments()).ok();
-        Ok(PyFactor {
-            inner: record,
-            symbols,
-        })
+        Ok(PyFactor::new(record, symbols))
     } else {
         let reason = outcome
             .failures
@@ -130,13 +127,7 @@ fn emit_stream_batch(
     let (chunk_out, produced) = batch;
     for (key, record, syms) in produced {
         *succeeded += 1;
-        let py_fac = Py::new(
-            py,
-            PyFactor {
-                inner: record,
-                symbols: syms,
-            },
-        )?;
+        let py_fac = Py::new(py, PyFactor::new(record, syms))?;
         cb.call1(py, (key, py_fac, py.None()))?;
     }
     for (key, err_msg) in chunk_out.failures {
@@ -334,13 +325,7 @@ pub(crate) fn eval_factors_inner(py: Python<'_>, args: EvalFactorsArgs<'_>) -> P
 
     let factors_dict = PyDict::new(py);
     for (key, record, syms) in produced {
-        let py_fac = Py::new(
-            py,
-            PyFactor {
-                inner: record,
-                symbols: syms,
-            },
-        )?;
+        let py_fac = Py::new(py, PyFactor::new(record, syms))?;
         factors_dict.set_item(key, py_fac)?;
     }
     let failures_dict = PyDict::new(py);
@@ -495,8 +480,5 @@ pub(crate) fn factor_from_matrix_raw(args: FactorFromMatrixArgs<'_>) -> PyResult
         &calendar,
     )
     .map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    Ok(PyFactor {
-        inner: record,
-        symbols: Some(sorted_codes),
-    })
+    Ok(PyFactor::new(record, Some(sorted_codes)))
 }

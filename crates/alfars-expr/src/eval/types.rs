@@ -5,7 +5,8 @@
 )]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, RwLock};
 
 use alfars_contracts::domain_ids::expr::FactorId;
 use alfars_core::ids::{FieldName, InstrumentId};
@@ -315,9 +316,92 @@ fn validate_prepared_vector_indices(
 }
 
 #[derive(Clone)]
-pub(super) enum EvalResult {
+pub(super) enum EvalResult<'a> {
+    Const(f64),
+    Borrowed(ArrayView2<'a, f64>),
     Scalar(Arc<Array2<f64>>),
     Vector(Arc<VecPanel>),
+}
+
+/// Zero-copy scalar argument carrier passed to operator kernels (`ops_panel`, `ops_ts`, `ops_cs`).
+///
+/// Parameter literals stay `Const(f64)` without allocating `(n_rows x n_instr)` matrices,
+/// and full-panel input columns stay zero-copy `Borrowed(ArrayView2)`.
+#[derive(Clone)]
+pub(super) enum ScalarArg<'a> {
+    Const(f64),
+    Borrowed(ArrayView2<'a, f64>),
+    Owned(Arc<Array2<f64>>),
+}
+
+impl<'a> ScalarArg<'a> {
+    #[inline]
+    pub(super) fn as_const(&self) -> Option<f64> {
+        match self {
+            Self::Const(v) => Some(*v),
+            Self::Borrowed(_) | Self::Owned(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_panel_view(&self) -> Option<ArrayView2<'_, f64>> {
+        match self {
+            Self::Const(_) => None,
+            Self::Borrowed(v) => Some(*v),
+            Self::Owned(a) => Some(a.view()),
+        }
+    }
+
+    pub(super) fn as_panel(
+        &self,
+        n_rows: usize,
+        n_instr: usize,
+    ) -> Result<MaybeOwnedPanel<'_>, FactorError> {
+        match self {
+            Self::Borrowed(v) => Ok(MaybeOwnedPanel::Borrowed(*v)),
+            Self::Owned(a) => Ok(MaybeOwnedPanel::Borrowed(a.view())),
+            Self::Const(c) => Ok(MaybeOwnedPanel::Owned(materialize_const(
+                *c, n_rows, n_instr,
+            )?)),
+        }
+    }
+}
+
+pub(super) fn materialize_const(
+    val: f64,
+    n_rows: usize,
+    n_instr: usize,
+) -> Result<Array2<f64>, FactorError> {
+    let total = n_rows * n_instr;
+    let mut data = vec![0.0_f64; total];
+    if val != 0.0 || val.is_sign_negative() {
+        if total >= 131_072 && crate::kernels::allow_inner_parallelism() {
+            use rayon::prelude::*;
+            data.par_chunks_mut(65_536).for_each(|c| c.fill(val));
+        } else {
+            data.fill(val);
+        }
+    }
+    Array2::from_shape_vec((n_rows, n_instr), data).map_err(|error| {
+        FactorError::ContractViolation {
+            detail: format!("literal panel shape mismatch: {error}"),
+        }
+    })
+}
+
+pub(super) fn arg_panel<'s, 'a>(
+    panels: &'s [ScalarArg<'a>],
+    index: usize,
+    op: &str,
+    n_rows: usize,
+    n_instr: usize,
+) -> Result<MaybeOwnedPanel<'s>, FactorError> {
+    panels
+        .get(index)
+        .ok_or_else(|| FactorError::ContractViolation {
+            detail: format!("operator '{op}' missing argument at position {index}"),
+        })?
+        .as_panel(n_rows, n_instr)
 }
 
 /// Evaluation edges, in the existing deterministic demand order. A Let owns
@@ -425,6 +509,22 @@ pub struct EvalEngine {
     pub(super) registry: OperatorRegistry,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum StringLiteralLookup<'a> {
+    Single(&'a CheckedExpr),
+    Batch(&'a ahash::AHashMap<i64, Arc<str>>),
+}
+
+impl StringLiteralLookup<'_> {
+    #[inline]
+    fn get(&self, hash: i64) -> Option<Arc<str>> {
+        match self {
+            Self::Single(expr) => expr.string_literal(hash).map(Arc::from),
+            Self::Batch(map) => map.get(&hash).cloned(),
+        }
+    }
+}
+
 pub(super) struct EvalCtx<'a> {
     pub(super) rows: Vec<TradingDate>,
     pub(super) instruments: Vec<InstrumentId>,
@@ -441,30 +541,31 @@ pub(super) struct EvalCtx<'a> {
     pub(super) row_offset: usize,
     pub(super) column_offset: usize,
     pub(super) partition_history: Option<&'a HashMap<usize, usize>>,
-    pub(super) progress: Option<&'a std::cell::Cell<usize>>,
+    pub(super) progress: Option<&'a AtomicUsize>,
     /// Optional sorted exchange trading calendar epoch days (AF-066).
     pub(crate) calendar_days: Option<Arc<[i32]>>,
-    pub(super) expression: &'a CheckedExpr,
+    pub(super) string_literals: StringLiteralLookup<'a>,
     /// Evaluation-local derived string labels (from `str_slice` and synthetic `symbol`).
-    pub(super) derived_labels: std::cell::RefCell<ahash::AHashMap<i64, Arc<str>>>,
+    pub(super) derived_labels: RwLock<ahash::AHashMap<i64, Arc<str>>>,
 }
 
 impl EvalCtx<'_> {
     pub(super) fn lookup_label(&self, hash: i64) -> Option<Arc<str>> {
-        if let Some(label) = self.derived_labels.borrow().get(&hash) {
+        if let Ok(guard) = self.derived_labels.read()
+            && let Some(label) = guard.get(&hash)
+        {
             return Some(Arc::clone(label));
         }
-        if let Some(literal) = self.expression.string_literal(hash) {
-            return Some(Arc::from(literal));
+        if let Some(literal) = self.string_literals.get(hash) {
+            return Some(literal);
         }
         self.scalar_panel.lookup_category_label(hash)
     }
 
     pub(super) fn record_derived_label(&self, hash: i64, label: Arc<str>) {
-        self.derived_labels
-            .borrow_mut()
-            .entry(hash)
-            .or_insert(label);
+        if let Ok(mut guard) = self.derived_labels.write() {
+            guard.entry(hash).or_insert(label);
+        }
     }
     #[inline(always)]
     pub(super) fn has_participation(&self) -> bool {
@@ -512,19 +613,6 @@ pub(super) fn mask_nonmembers(panel: &mut Array2<f64>, ctx: &EvalCtx<'_>) {
     }
 }
 
-pub(super) fn arg_view<'a, T: std::borrow::Borrow<Array2<f64>>>(
-    panels: &'a [T],
-    index: usize,
-    op: &str,
-) -> Result<ndarray::ArrayView2<'a, f64>, FactorError> {
-    panels
-        .get(index)
-        .map(|p| p.borrow().view())
-        .ok_or_else(|| FactorError::ContractViolation {
-            detail: format!("operator '{op}' missing argument at position {index}"),
-        })
-}
-
 pub(super) fn write_panel_col(panel: &mut Array2<f64>, col_idx: usize, values: &[f64]) {
     for (dst, &src) in panel.column_mut(col_idx).iter_mut().zip(values.iter()) {
         *dst = src;
@@ -543,10 +631,10 @@ pub(super) fn memory_estimate_overflow() -> FactorError {
     }
 }
 
-pub(super) fn cached_result(
-    cache: &HashMap<*const Expr, EvalResult>,
+pub(super) fn cached_result<'a>(
+    cache: &HashMap<*const Expr, EvalResult<'a>>,
     expr: &Expr,
-) -> Result<EvalResult, FactorError> {
+) -> Result<EvalResult<'a>, FactorError> {
     cache
         .get(&(expr as *const Expr))
         .cloned()
@@ -555,27 +643,31 @@ pub(super) fn cached_result(
         })
 }
 
-pub(super) fn cached_scalar(
-    cache: &HashMap<*const Expr, EvalResult>,
+pub(super) fn cached_scalar_arg<'a>(
+    cache: &HashMap<*const Expr, EvalResult<'a>>,
     expr: &Expr,
-) -> Result<Arc<Array2<f64>>, FactorError> {
+) -> Result<ScalarArg<'a>, FactorError> {
     match cached_result(cache, expr)? {
-        EvalResult::Scalar(value) => Ok(value),
+        EvalResult::Const(v) => Ok(ScalarArg::Const(v)),
+        EvalResult::Borrowed(v) => Ok(ScalarArg::Borrowed(v)),
+        EvalResult::Scalar(value) => Ok(ScalarArg::Owned(value)),
         EvalResult::Vector(_) => Err(FactorError::ContractViolation {
             detail: "scalar channel received a vector expression".to_string(),
         }),
     }
 }
 
-pub(super) fn cached_vector(
-    cache: &HashMap<*const Expr, EvalResult>,
+pub(super) fn cached_vector<'a>(
+    cache: &HashMap<*const Expr, EvalResult<'a>>,
     expr: &Expr,
 ) -> Result<Arc<VecPanel>, FactorError> {
     match cached_result(cache, expr)? {
         EvalResult::Vector(value) => Ok(value),
-        EvalResult::Scalar(_) => Err(FactorError::ContractViolation {
-            detail: "vector channel received a scalar expression".to_string(),
-        }),
+        EvalResult::Const(_) | EvalResult::Borrowed(_) | EvalResult::Scalar(_) => {
+            Err(FactorError::ContractViolation {
+                detail: "vector channel received a scalar expression".to_string(),
+            })
+        }
     }
 }
 
@@ -816,41 +908,74 @@ pub(super) fn data_contract_error(error: alfars_data::DataError) -> FactorError 
     }
 }
 
-pub(super) fn mask_cs_args(
-    panels: &[ArrayView2<'_, f64>],
+pub(super) enum MaybeOwnedPanel<'a> {
+    Borrowed(ArrayView2<'a, f64>),
+    Owned(Array2<f64>),
+}
+
+impl MaybeOwnedPanel<'_> {
+    #[inline]
+    pub(super) fn view(&self) -> ArrayView2<'_, f64> {
+        match self {
+            Self::Borrowed(view) => *view,
+            Self::Owned(arr) => arr.view(),
+        }
+    }
+}
+
+pub(super) fn masked_view<'a>(
+    panels: &'a [MaybeOwnedPanel<'_>],
+    index: usize,
+    op: &str,
+) -> Result<ArrayView2<'a, f64>, FactorError> {
+    panels
+        .get(index)
+        .map(MaybeOwnedPanel::view)
+        .ok_or_else(|| FactorError::ContractViolation {
+            detail: format!("operator '{op}' missing argument at position {index}"),
+        })
+}
+
+pub(super) fn mask_cs_args<'a>(
+    panels: &[ArrayView2<'a, f64>],
     ctx: &EvalCtx<'_>,
     valid_from: usize,
-) -> Result<Vec<Array2<f64>>, FactorError> {
+) -> Result<Vec<MaybeOwnedPanel<'a>>, FactorError> {
+    if !ctx.has_participation() {
+        return Ok(panels
+            .iter()
+            .copied()
+            .map(MaybeOwnedPanel::Borrowed)
+            .collect());
+    }
     let mut owned: Vec<Array2<f64>> = panels.iter().map(|p| p.to_owned()).collect();
-    if ctx.has_participation() {
-        let min_count = ctx.min_participation_count();
-        for r in 0..ctx.rows.len() {
-            for i in 0..ctx.instruments.len() {
-                if !ctx.is_member(r, i) {
-                    for mat in &mut owned {
-                        mat[[r, i]] = f64::NAN;
-                    }
-                }
-            }
-        }
-        if min_count > 0 {
-            for r in 0..ctx.rows.len() {
-                let valid = (0..ctx.instruments.len())
-                    .filter(|&i| ctx.is_member(r, i) && owned[0][[r, i]].is_finite())
-                    .count();
-                if r >= valid_from && valid < min_count {
-                    return Err(FactorError::ContractViolation {
-                        detail: format!(
-                            "participation floor: row {} has {valid} valid members, min {}",
-                            ctx.row_offset + r,
-                            min_count
-                        ),
-                    });
+    let min_count = ctx.min_participation_count();
+    for r in 0..ctx.rows.len() {
+        for i in 0..ctx.instruments.len() {
+            if !ctx.is_member(r, i) {
+                for mat in &mut owned {
+                    mat[[r, i]] = f64::NAN;
                 }
             }
         }
     }
-    Ok(owned)
+    if min_count > 0 {
+        for r in 0..ctx.rows.len() {
+            let valid = (0..ctx.instruments.len())
+                .filter(|&i| ctx.is_member(r, i) && owned[0][[r, i]].is_finite())
+                .count();
+            if r >= valid_from && valid < min_count {
+                return Err(FactorError::ContractViolation {
+                    detail: format!(
+                        "participation floor: row {} has {valid} valid members, min {}",
+                        ctx.row_offset + r,
+                        min_count
+                    ),
+                });
+            }
+        }
+    }
+    Ok(owned.into_iter().map(MaybeOwnedPanel::Owned).collect())
 }
 
 /// CR-201 §3.3: construction-time leaf gate. A pure-Q1 checked expression

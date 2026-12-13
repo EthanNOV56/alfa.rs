@@ -8,7 +8,7 @@ use ndarray::{Array2, ArrayView2};
 use num_bigint::BigUint;
 use num_traits::Zero;
 
-use crate::kernels::contiguous_row_major;
+use crate::kernels::{allow_inner_parallelism, contiguous_row_major};
 use crate::numerics::dd::{DD_UNIT, Dd, certify_f64, exact_window_total};
 use crate::numerics::exact::{
     exact_finite_mean, exact_finite_sum, finite_moments, interpolate_finite,
@@ -166,6 +166,7 @@ pub(crate) fn nanquantile(x: &[f64], q: f64) -> f64 {
 }
 
 /// Average rank within the window for `x[i]` (TieRule::Average).
+#[cfg(test)]
 pub(super) fn avg_rank_of_window(window: &[f64], value: f64) -> f64 {
     let less = window.iter().filter(|v| !v.is_nan() && **v < value).count() as f64;
     let equal = window
@@ -296,18 +297,18 @@ pub(crate) fn apply_min_samples_bivariate(
 }
 
 #[inline]
-pub(super) fn extract_col_window(
+pub(super) fn fill_col_window(
+    buf: &mut Vec<f64>,
     data: &[f64],
     n_instr: usize,
     i: usize,
     start: usize,
     end_inclusive: usize,
-) -> Vec<f64> {
-    let mut buf = Vec::with_capacity(end_inclusive - start + 1);
+) {
+    buf.clear();
     for r in start..=end_inclusive {
         buf.push(data[r * n_instr + i]);
     }
-    buf
 }
 
 /// Unified row-major certified 106-bit DD `ts_mean` / `ts_sum` with exact fallback.
@@ -319,45 +320,58 @@ pub(crate) fn panel_ts_total(x: ArrayView2<'_, f64>, w: usize, mean: bool) -> Ar
     let data = contiguous_row_major(x);
     let w = w.max(1);
     let w_unit = (w.min(n_rows) as f64 + 1.0) * DD_UNIT;
+    let reanchor_interval = w.saturating_mul(4).max(256);
     let mut out = vec![f64::NAN; n_rows * n_instr];
     let mut sum_hi = vec![0.0_f64; n_instr];
     let mut sum_lo = vec![0.0_f64; n_instr];
     let mut cum_abs = vec![0.0_f64; n_instr];
     let mut count = vec![0_usize; n_instr];
+    let mut nz_count = vec![0_usize; n_instr];
+    let mut dirty = vec![false; n_instr];
+    let mut col_win = Vec::with_capacity(w.min(n_rows));
 
     for r in 0..n_rows {
         let row_off = r * n_instr;
         let row_in = &data[row_off..row_off + n_instr];
         let row_out = &mut out[row_off..row_off + n_instr];
+        let periodic_reanchor = r >= w && r % reanchor_interval == 0;
         if r >= w {
             let old_off = (r - w) * n_instr;
             let old_in = &data[old_off..old_off + n_instr];
             for i in 0..n_instr {
                 let old = old_in[i];
                 if !old.is_nan() {
-                    let next = Dd {
-                        hi: sum_hi[i],
-                        lo: sum_lo[i],
+                    if old != 0.0 {
+                        let next = Dd {
+                            hi: sum_hi[i],
+                            lo: sum_lo[i],
+                        }
+                        .add_f64(-old);
+                        sum_hi[i] = next.hi;
+                        sum_lo[i] = next.lo;
+                        cum_abs[i] += old.abs();
+                        nz_count[i] -= 1;
+                        dirty[i] = true;
                     }
-                    .add_f64(-old);
-                    sum_hi[i] = next.hi;
-                    sum_lo[i] = next.lo;
-                    cum_abs[i] += old.abs();
                     count[i] -= 1;
                 }
             }
         }
+        let start = r + 1 - w.min(r + 1);
         for i in 0..n_instr {
             let v = row_in[i];
             if !v.is_nan() {
-                let next = Dd {
-                    hi: sum_hi[i],
-                    lo: sum_lo[i],
+                if v != 0.0 {
+                    let next = Dd {
+                        hi: sum_hi[i],
+                        lo: sum_lo[i],
+                    }
+                    .add_f64(v);
+                    sum_hi[i] = next.hi;
+                    sum_lo[i] = next.lo;
+                    cum_abs[i] += v.abs();
+                    nz_count[i] += 1;
                 }
-                .add_f64(v);
-                sum_hi[i] = next.hi;
-                sum_lo[i] = next.lo;
-                cum_abs[i] += v.abs();
                 count[i] += 1;
             }
             let c = count[i];
@@ -365,29 +379,72 @@ pub(crate) fn panel_ts_total(x: ArrayView2<'_, f64>, w: usize, mean: bool) -> Ar
                 sum_hi[i] = 0.0;
                 sum_lo[i] = 0.0;
                 cum_abs[i] = 0.0;
+                nz_count[i] = 0;
+                dirty[i] = false;
                 row_out[i] = f64::NAN;
                 continue;
             }
-            if cum_abs[i] == 0.0 {
+            if nz_count[i] == 0 {
+                sum_hi[i] = 0.0;
+                sum_lo[i] = 0.0;
+                cum_abs[i] = 0.0;
+                dirty[i] = false;
                 row_out[i] = 0.0;
                 continue;
             }
-            let s = Dd {
+            if periodic_reanchor && dirty[i] {
+                let mut rs = Dd::zero();
+                let mut rc = 0.0_f64;
+                for rr in start..=r {
+                    let val = data[rr * n_instr + i];
+                    if !val.is_nan() && val != 0.0 {
+                        rs = rs.add_f64(val);
+                        rc += val.abs();
+                    }
+                }
+                sum_hi[i] = rs.hi;
+                sum_lo[i] = rs.lo;
+                cum_abs[i] = rc;
+                dirty[i] = false;
+            }
+            let mut s = Dd {
                 hi: sum_hi[i],
                 lo: sum_lo[i],
             };
             let err_sum = cum_abs[i] * w_unit;
-            let cert = if mean {
+            let mut cert = if mean {
                 let m = s.div_f64(c as f64);
                 certify_f64(m, (err_sum + s.hi.abs() * DD_UNIT) / (c as f64))
             } else {
                 certify_f64(s, err_sum)
             };
+            if cert.is_none() && dirty[i] {
+                let mut rs = Dd::zero();
+                let mut rc = 0.0_f64;
+                for rr in start..=r {
+                    let val = data[rr * n_instr + i];
+                    if !val.is_nan() && val != 0.0 {
+                        rs = rs.add_f64(val);
+                        rc += val.abs();
+                    }
+                }
+                sum_hi[i] = rs.hi;
+                sum_lo[i] = rs.lo;
+                cum_abs[i] = rc;
+                dirty[i] = false;
+                s = rs;
+                let fresh_err = rc * w_unit;
+                cert = if mean {
+                    let m = s.div_f64(c as f64);
+                    certify_f64(m, (fresh_err + s.hi.abs() * DD_UNIT) / (c as f64))
+                } else {
+                    certify_f64(s, fresh_err)
+                };
+            }
             if let Some(val) = cert {
                 row_out[i] = val;
             } else {
-                let start = r + 1 - w.min(r + 1);
-                let col_win = extract_col_window(&data, n_instr, i, start, r);
+                fill_col_window(&mut col_win, &data, n_instr, i, start, r);
                 row_out[i] = exact_window_total(&col_win, mean);
             }
         }
@@ -525,11 +582,12 @@ where
         (c0, b_len, row_block)
     };
 
-    let blocks: Vec<(usize, usize, Vec<f64>)> = if n_rows * n_instr >= 50_000 && n_blocks >= 2 {
-        (0..n_blocks).into_par_iter().map(run_block).collect()
-    } else {
-        (0..n_blocks).map(run_block).collect()
-    };
+    let blocks: Vec<(usize, usize, Vec<f64>)> =
+        if n_rows * n_instr >= 50_000 && n_blocks >= 2 && allow_inner_parallelism() {
+            (0..n_blocks).into_par_iter().map(run_block).collect()
+        } else {
+            (0..n_blocks).map(run_block).collect()
+        };
 
     let mut out = vec![f64::NAN; n_rows * n_instr];
     for (c0, b_len, row_block) in blocks {

@@ -4,8 +4,9 @@ use ndarray::{Array2, ArrayView2};
 use num_bigint::{BigInt, BigUint};
 use num_traits::{Signed, Zero};
 
-use crate::kernels::contiguous_row_major;
 use crate::kernels::ts::nanstd;
+use crate::kernels::{allow_inner_parallelism, contiguous_row_major};
+use crate::numerics::dd::{DD_UNIT, Dd, SAFE_MAX, SAFE_MIN, certify_f64};
 use crate::numerics::exact::{
     finite_binary_integer, finite_moments, rounded_f64_from_big_sqrt_ratio,
 };
@@ -144,6 +145,18 @@ pub fn standardize_row_in_place(
     mode: CsStandardizeMode,
     scale_override: Option<f64>,
 ) {
+    let mut scratch = Vec::new();
+    standardize_row_in_place_with_scratch(row, mode, scale_override, &mut scratch);
+}
+
+/// Apply cross-sectional standardization in place reusing caller-owned rank sort scratch
+/// to eliminate per-row heap allocations in multi-date synthesis loops.
+pub fn standardize_row_in_place_with_scratch(
+    row: &mut [f64],
+    mode: CsStandardizeMode,
+    scale_override: Option<f64>,
+    order: &mut Vec<(f64, usize)>,
+) {
     match mode {
         CsStandardizeMode::ZScore {
             relative_floor,
@@ -210,7 +223,10 @@ pub fn standardize_row_in_place(
                 CsStandardizeMode::Rank { lo, hi, .. } => (lo, hi),
                 _ => (0.0, 0.0),
             };
-            let mut order: Vec<(f64, usize)> = Vec::new();
+            order.clear();
+            if order.capacity() < row.len() {
+                order.reserve(row.len() - order.capacity());
+            }
             for (idx, v) in row.iter_mut().enumerate() {
                 if v.is_finite() {
                     order.push((if *v == 0.0 { 0.0 } else { *v }, idx));
@@ -236,13 +252,13 @@ pub fn standardize_row_in_place(
                 let sd = var.sqrt();
                 let eps = if y_scale == 0.0 { 0.0 } else { 1e-12 * y_scale };
                 if sd <= eps {
-                    for &(_, idx) in &order {
+                    for &(_, idx) in order.iter() {
                         row[idx] = 0.0;
                     }
                     return;
                 }
             }
-            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut i = 0usize;
             while i < m {
                 let mut j = i + 1;
@@ -341,7 +357,8 @@ pub(crate) fn panel_cs_rank(x: ArrayView2<'_, f64>) -> Array2<f64> {
             row_out[ordered[0].1] = 0.5;
             return;
         }
-        ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
+        ordered
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
         let denom = (n - 1) as f64;
         let mut start = 0;
         while start < n {
@@ -359,7 +376,7 @@ pub(crate) fn panel_cs_rank(x: ArrayView2<'_, f64>) -> Array2<f64> {
             start = end;
         }
     };
-    if n_rows * n_instr >= 100_000 && n_rows >= 8 {
+    if n_rows * n_instr >= 100_000 && n_rows >= 8 && allow_inner_parallelism() {
         let data_ref: &[f64] = &data;
         out.par_chunks_mut(n_instr).enumerate().for_each_init(
             || Vec::with_capacity(n_instr),
@@ -401,7 +418,8 @@ pub(crate) fn panel_cs_rank_pct(x: ArrayView2<'_, f64>) -> Array2<f64> {
         if n == 0 {
             return;
         }
-        ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
+        ordered
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
         let n_f64 = n as f64;
         let mut start = 0;
         while start < n {
@@ -419,7 +437,7 @@ pub(crate) fn panel_cs_rank_pct(x: ArrayView2<'_, f64>) -> Array2<f64> {
             start = end;
         }
     };
-    if n_rows * n_instr >= 100_000 && n_rows >= 8 {
+    if n_rows * n_instr >= 100_000 && n_rows >= 8 && allow_inner_parallelism() {
         let data_ref: &[f64] = &data;
         out.par_chunks_mut(n_instr).enumerate().for_each_init(
             || Vec::with_capacity(n_instr),
@@ -463,11 +481,8 @@ pub(crate) fn panel_cs_rank_min_percentile(x: ArrayView2<'_, f64>) -> Array2<f64
         if n == 0 {
             continue;
         }
-        ordered.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or_else(|| a.0.total_cmp(&b.0))
-                .then_with(|| a.1.cmp(&b.1))
-        });
+        ordered
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or_else(|| a.0.total_cmp(&b.0)));
         let n_f64 = n as f64;
         let mut start = 0;
         while start < n {
@@ -801,50 +816,127 @@ pub(crate) fn panel_cs_scale(x: ArrayView2<'_, f64>) -> Array2<f64> {
     shape_panel(n_rows, n_instr, out)
 }
 
-/// Row-major cross-sectional exact-moment Z-score (`ddof=1`).
-pub(crate) fn panel_cs_zscore(x: ArrayView2<'_, f64>) -> Array2<f64> {
-    let (n_rows, n_instr) = x.dim();
-    if n_rows == 0 || n_instr == 0 {
-        return shape_panel(n_rows, n_instr, Vec::new());
+fn cs_zscore_row(row_in: &[f64], row_out: &mut [f64], valid_buf: &mut Vec<f64>) {
+    let mut n = 0_usize;
+    let mut all_finite = true;
+    let mut sx = Dd::zero();
+    let mut cum_ax = 0.0_f64;
+    let mut first_val = 0.0_f64;
+    let mut all_equal = true;
+
+    for &v in row_in {
+        if !v.is_nan() {
+            if !v.is_finite() {
+                all_finite = false;
+            } else {
+                if n == 0 {
+                    first_val = v;
+                } else if v != first_val {
+                    all_equal = false;
+                }
+                sx = sx.add_f64(v);
+                cum_ax += v.abs();
+            }
+            n += 1;
+        }
     }
-    let data = contiguous_row_major(x);
-    let mut out = vec![f64::NAN; n_rows * n_instr];
-    let mut valid: Vec<f64> = Vec::with_capacity(n_instr);
-    for (row_in, row_out) in data
-        .chunks_exact(n_instr)
-        .zip(out.chunks_exact_mut(n_instr))
-    {
-        valid.clear();
-        for &v in row_in {
-            if !v.is_nan() {
-                valid.push(v);
+    if n < 2 {
+        return;
+    }
+    if all_finite {
+        if all_equal {
+            // Exact dispersion == 0 -> all NaN (row_out is pre-filled with NaN).
+            return;
+        }
+        let nf = n as f64;
+        let n_unit = (nf + 1.0) * DD_UNIT;
+        let mean_dd = sx.div_f64(nf);
+        let err_mean = (cum_ax * n_unit + sx.hi.abs() * (2.0 * DD_UNIT)) / nf;
+        let mean_ok = mean_dd.hi.is_finite()
+            && mean_dd.lo.is_finite()
+            && err_mean.is_finite()
+            && mean_dd.hi.abs() <= SAFE_MAX;
+        let mut certified_sd: Option<(Dd, f64)> = None;
+        if mean_ok {
+            let mut m2 = Dd::zero();
+            let mut err_m2 = 0.0_f64;
+            let mut m2_ok = true;
+            for &v in row_in {
+                if !v.is_nan() {
+                    if v.abs() > SAFE_MAX {
+                        m2_ok = false;
+                        break;
+                    }
+                    let d = Dd::from_f64(v).sub(mean_dd);
+                    let err_d = err_mean + (v.abs() + mean_dd.hi.abs()) * (4.0 * DD_UNIT);
+                    let sq = d.mul(d);
+                    m2 = m2.add(sq);
+                    err_m2 +=
+                        2.0 * d.hi.abs() * err_d + err_d * err_d + sq.hi.abs() * (8.0 * DD_UNIT);
+                }
+            }
+            if m2_ok {
+                err_m2 += m2.hi.abs() * (4.0 * n_unit);
+                if m2.hi > err_m2 * 4.0 && m2.hi > SAFE_MIN && m2.hi < SAFE_MAX {
+                    let denom = (n - 1) as f64;
+                    let var = m2.div_f64(denom);
+                    let err_var = (err_m2 + m2.hi * (2.0 * DD_UNIT)) / denom;
+                    if var.hi > err_var * 4.0 && var.hi > SAFE_MIN && var.hi < SAFE_MAX {
+                        let sd = var.sqrt();
+                        let err_sd = err_var / (2.0 * sd.hi) + sd.hi * (4.0 * DD_UNIT);
+                        if sd.hi.is_finite() && err_sd.is_finite() {
+                            certified_sd = Some((sd, err_sd));
+                        }
+                    }
+                }
             }
         }
-        if valid.len() < 2 {
-            continue;
-        }
-        if valid.iter().all(|value| value.is_finite()) {
-            let moments = finite_moments(&valid);
-            let dispersion = moments.centered_numerator();
-            if dispersion.is_zero() {
-                continue;
-            }
-            let count = BigUint::from(valid.len());
-            let denominator = &count * &dispersion;
-            let count_integer = BigInt::from(valid.len());
-            let mut valid_index = 0;
+        if let Some((sd, err_sd)) = certified_sd {
+            let mut any_uncertified = false;
             for (dst, &v) in row_out.iter_mut().zip(row_in.iter()) {
                 if v.is_nan() {
                     continue;
                 }
-                let value = finite_binary_integer(valid[valid_index]);
+                let d = Dd::from_f64(v).sub(mean_dd);
+                let err_d = err_mean + (v.abs() + mean_dd.hi.abs()) * (4.0 * DD_UNIT);
+                let z = d.div(sd);
+                let err_z = (err_d + z.hi.abs() * err_sd) / sd.hi + z.hi.abs() * (8.0 * DD_UNIT);
+                if let Some(val) = certify_f64(z, err_z) {
+                    *dst = val;
+                } else {
+                    any_uncertified = true;
+                }
+            }
+            if !any_uncertified {
+                return;
+            }
+            // Exact BigInt fallback ONLY for the rare uncertified cell(s) in this row.
+            valid_buf.clear();
+            for &v in row_in {
+                if !v.is_nan() {
+                    valid_buf.push(v);
+                }
+            }
+            let moments = finite_moments(valid_buf);
+            let dispersion = moments.centered_numerator();
+            if dispersion.is_zero() {
+                row_out.fill(f64::NAN);
+                return;
+            }
+            let count = BigUint::from(valid_buf.len());
+            let denominator = &count * &dispersion;
+            let count_integer = BigInt::from(valid_buf.len());
+            let n_minus_1 = BigUint::from(valid_buf.len() - 1);
+            for (dst, &v) in row_out.iter_mut().zip(row_in.iter()) {
+                if v.is_nan() || !dst.is_nan() {
+                    continue;
+                }
+                let value = finite_binary_integer(v);
                 let centered = &count_integer * value - &moments.sum;
                 if centered.is_zero() {
                     *dst = 0.0;
                 } else {
-                    let numerator = centered.magnitude()
-                        * centered.magnitude()
-                        * BigUint::from(valid.len() - 1);
+                    let numerator = centered.magnitude() * centered.magnitude() * &n_minus_1;
                     *dst = rounded_f64_from_big_sqrt_ratio(
                         &numerator,
                         &denominator,
@@ -852,25 +944,97 @@ pub(crate) fn panel_cs_zscore(x: ArrayView2<'_, f64>) -> Array2<f64> {
                         centered.is_negative(),
                     );
                 }
-                valid_index += 1;
             }
-            continue;
+            return;
         }
-        let (normalized, difference_scale, _) = normalized_centered(&valid);
-        if difference_scale == 0.0 {
-            continue;
-        }
-        let mean = normalized.iter().sum::<f64>() / normalized.len() as f64;
-        let sd = nanstd(&normalized);
-        if sd.is_nan() || sd == 0.0 {
-            continue;
-        }
-        let mut valid_index = 0;
-        for (dst, &v) in row_out.iter_mut().zip(row_in.iter()) {
+        // Full-row exact BigInt fallback when row variance/mean could not be DD-certified.
+        valid_buf.clear();
+        for &v in row_in {
             if !v.is_nan() {
-                *dst = (normalized[valid_index] - mean) / sd;
-                valid_index += 1;
+                valid_buf.push(v);
             }
+        }
+        let moments = finite_moments(valid_buf);
+        let dispersion = moments.centered_numerator();
+        if dispersion.is_zero() {
+            return;
+        }
+        let count = BigUint::from(valid_buf.len());
+        let denominator = &count * &dispersion;
+        let count_integer = BigInt::from(valid_buf.len());
+        let n_minus_1 = BigUint::from(valid_buf.len() - 1);
+        for (dst, &v) in row_out.iter_mut().zip(row_in.iter()) {
+            if v.is_nan() {
+                continue;
+            }
+            let value = finite_binary_integer(v);
+            let centered = &count_integer * value - &moments.sum;
+            if centered.is_zero() {
+                *dst = 0.0;
+            } else {
+                let numerator = centered.magnitude() * centered.magnitude() * &n_minus_1;
+                *dst = rounded_f64_from_big_sqrt_ratio(
+                    &numerator,
+                    &denominator,
+                    0,
+                    centered.is_negative(),
+                );
+            }
+        }
+        return;
+    }
+
+    // Non-finite (Inf) fallback preserving exact existing semantics.
+    valid_buf.clear();
+    for &v in row_in {
+        if !v.is_nan() {
+            valid_buf.push(v);
+        }
+    }
+    let (normalized, difference_scale, _) = normalized_centered(valid_buf);
+    if difference_scale == 0.0 {
+        return;
+    }
+    let mean = normalized.iter().sum::<f64>() / normalized.len() as f64;
+    let sd = nanstd(&normalized);
+    if sd.is_nan() || sd == 0.0 {
+        return;
+    }
+    let mut valid_index = 0;
+    for (dst, &v) in row_out.iter_mut().zip(row_in.iter()) {
+        if !v.is_nan() {
+            *dst = (normalized[valid_index] - mean) / sd;
+            valid_index += 1;
+        }
+    }
+}
+
+/// Row-major cross-sectional certified 106-bit DD Z-score (`ddof=1`) with exact BigInt fallback.
+pub(crate) fn panel_cs_zscore(x: ArrayView2<'_, f64>) -> Array2<f64> {
+    let (n_rows, n_instr) = x.dim();
+    if n_rows == 0 || n_instr == 0 {
+        return shape_panel(n_rows, n_instr, Vec::new());
+    }
+    let data = contiguous_row_major(x);
+    let mut out = vec![f64::NAN; n_rows * n_instr];
+    if n_rows * n_instr >= 50_000 && n_rows >= 4 && allow_inner_parallelism() {
+        use rayon::prelude::*;
+        let data_ref: &[f64] = &data;
+        out.par_chunks_exact_mut(n_instr)
+            .zip(data_ref.par_chunks_exact(n_instr))
+            .for_each_init(
+                || Vec::with_capacity(n_instr),
+                |valid_buf, (row_out, row_in)| {
+                    cs_zscore_row(row_in, row_out, valid_buf);
+                },
+            );
+    } else {
+        let mut valid_buf: Vec<f64> = Vec::with_capacity(n_instr);
+        for (row_in, row_out) in data
+            .chunks_exact(n_instr)
+            .zip(out.chunks_exact_mut(n_instr))
+        {
+            cs_zscore_row(row_in, row_out, &mut valid_buf);
         }
     }
     shape_panel(n_rows, n_instr, out)

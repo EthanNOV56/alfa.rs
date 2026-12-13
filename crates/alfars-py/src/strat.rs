@@ -267,10 +267,7 @@ impl PyStratLgbmResearch {
             .inner
             .to_factor_record(name, include_fitted)
             .map_err(lab_err)?;
-        Ok(PyFactor {
-            inner: record,
-            symbols: self.symbols.clone(),
-        })
+        Ok(PyFactor::new(record, self.symbols.clone()))
     }
     #[pyo3(signature = (*, symbols=None, include_fitted=false))]
     fn to_polars(
@@ -535,10 +532,7 @@ impl PyStratLinearResearch {
             .inner
             .to_factor_record(name, include_fitted)
             .map_err(lab_err)?;
-        Ok(PyFactor {
-            inner: record,
-            symbols: self.symbols.clone(),
-        })
+        Ok(PyFactor::new(record, self.symbols.clone()))
     }
     #[pyo3(signature = (*, symbols=None, include_fitted=false))]
     fn to_polars(
@@ -676,10 +670,7 @@ impl PyStratPreview {
     #[pyo3(signature = (name=None))]
     fn to_factor(&self, name: Option<&str>) -> PyResult<PyFactor> {
         let record = self.inner.to_factor_record(name).map_err(lab_err)?;
-        Ok(PyFactor {
-            inner: record,
-            symbols: self.symbols.clone(),
-        })
+        Ok(PyFactor::new(record, self.symbols.clone()))
     }
 
     #[pyo3(signature = (*, symbols=None, align="lagged"))]

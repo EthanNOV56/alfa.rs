@@ -19,23 +19,24 @@ use crate::numerics::qr as ols_qr;
 use crate::numerics::regression as regression_exact;
 
 use super::types::{
-    EvalCtx, arg_view, finite_parameter, integer_parameter, mask_cs_args, mask_nonmembers,
-    nonnegative_usize_parameter, positive_window, quantile_parameter, ts_window_argument_index,
-    write_panel_col, write_panel_row,
+    EvalCtx, ScalarArg, arg_panel, finite_parameter, integer_parameter, mask_cs_args,
+    mask_nonmembers, masked_view, nonnegative_usize_parameter, positive_window, quantile_parameter,
+    ts_window_argument_index, write_panel_col, write_panel_row,
 };
 
 pub(super) fn try_eval_fast_ts_op(
     name: &str,
     args: &[Arc<Expr>],
-    arg_panels: &[Arc<Array2<f64>>],
+    arg_panels: &[ScalarArg<'_>],
+    n_rows: usize,
+    n_instr: usize,
 ) -> Result<Option<Array2<f64>>, FactorError> {
     let fast_result: Option<Array2<f64>> = match name {
         "ts_mean" | "ts_sum" | "ts_std" | "ts_max" | "ts_min" | "ts_argmax" | "ts_argmin"
         | "ts_delay" | "ts_delta" | "ts_count" | "ts_decay_linear" | "ts_wma" => {
-            let (x, w) = (
-                arg_view(arg_panels, 0, name)?,
-                positive_window(args, 1, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
+            let w = positive_window(args, 1, name)?;
             let min_samples = if args.len() > 2 {
                 Some(positive_window(args, 2, name)?)
             } else {
@@ -60,10 +61,9 @@ pub(super) fn try_eval_fast_ts_op(
             Some(out)
         }
         "ts_median" => {
-            let (x, w) = (
-                arg_view(arg_panels, 0, name)?,
-                positive_window(args, 1, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
+            let w = positive_window(args, 1, name)?;
             let min_samples = if args.len() > 2 {
                 Some(positive_window(args, 2, name)?)
             } else {
@@ -76,11 +76,10 @@ pub(super) fn try_eval_fast_ts_op(
             Some(out)
         }
         "ts_quantile" => {
-            let (x, w, q) = (
-                arg_view(arg_panels, 0, name)?,
-                positive_window(args, 1, name)?,
-                quantile_parameter(args, 2, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
+            let w = positive_window(args, 1, name)?;
+            let q = quantile_parameter(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 Some(positive_window(args, 3, name)?)
             } else {
@@ -93,7 +92,8 @@ pub(super) fn try_eval_fast_ts_op(
             Some(out)
         }
         "ts_skew" | "ts_kurt" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let window = positive_window(args, 1, name)?;
             let min_samples = if args.len() > 2 {
                 positive_window(args, 2, name)?
@@ -110,11 +110,9 @@ pub(super) fn try_eval_fast_ts_op(
             ))
         }
         "ts_correlation" | "ts_cov" => {
-            let (x, y, w) = (
-                arg_view(arg_panels, 0, name)?,
-                arg_view(arg_panels, 1, name)?,
-                positive_window(args, 2, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (x, y, w) = (p0.view(), p1.view(), positive_window(args, 2, name)?);
             let min_samples = if args.len() > 3 {
                 Some(positive_window(args, 3, name)?)
             } else {
@@ -127,7 +125,8 @@ pub(super) fn try_eval_fast_ts_op(
             Some(out)
         }
         "ts_decay_exp" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let decay = finite_parameter(args, 2, name)?;
             if !(decay.is_finite() && decay > 0.0 && decay <= 1.0) {
@@ -145,10 +144,8 @@ pub(super) fn try_eval_fast_ts_op(
             Some(kernels::panel_ts_decay_exp(x, w, decay, min_samples))
         }
         "ts_slope" if args.len() == 2 => {
-            let (x, w) = (
-                arg_view(arg_panels, 0, name)?,
-                positive_window(args, 1, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let (x, w) = (p0.view(), positive_window(args, 1, name)?);
             Some(kernels::panel_ts_regression(
                 x,
                 w,
@@ -156,10 +153,8 @@ pub(super) fn try_eval_fast_ts_op(
             ))
         }
         "ts_resi" => {
-            let (x, w) = (
-                arg_view(arg_panels, 0, name)?,
-                positive_window(args, 1, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let (x, w) = (p0.view(), positive_window(args, 1, name)?);
             let min_samples = if args.len() > 2 {
                 Some(positive_window(args, 2, name)?.max(2))
             } else {
@@ -172,10 +167,8 @@ pub(super) fn try_eval_fast_ts_op(
             Some(out)
         }
         "ts_rsquare" if !crate::checked::is_ts_rsquare_bivariate(args) => {
-            let (x, w) = (
-                arg_view(arg_panels, 0, name)?,
-                positive_window(args, 1, name)?,
-            );
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let (x, w) = (p0.view(), positive_window(args, 1, name)?);
             let min_samples = if args.len() > 2 {
                 Some(positive_window(args, 2, name)?.max(2))
             } else {
@@ -187,6 +180,120 @@ pub(super) fn try_eval_fast_ts_op(
             }
             Some(out)
         }
+        "ts_rank" | "ts_product" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let (x, w) = (p0.view(), positive_window(args, 1, name)?);
+            let min_samples = if args.len() > 2 {
+                Some(positive_window(args, 2, name)?)
+            } else {
+                None
+            };
+            let mut out = if name == "ts_rank" {
+                kernels::panel_ts_rank(x, w)
+            } else {
+                kernels::panel_ts_product(x, w)
+            };
+            if let Some(mp) = min_samples {
+                kernels::apply_min_samples_unary(&mut out, x, w, mp);
+            }
+            Some(out)
+        }
+        "sma" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let (x, w) = (p0.view(), positive_window(args, 1, name)?);
+            let m = if args.len() > 2 {
+                finite_parameter(args, 2, name)?
+            } else {
+                1.0
+            };
+            let min_samples = if args.len() > 3 {
+                positive_window(args, 3, name)?
+            } else {
+                1
+            };
+            let alpha = m / w as f64;
+            Some(kernels::panel_ts_sma(x, alpha, min_samples))
+        }
+        "ema" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
+            let span = positive_window(args, 1, name)?;
+            let min_samples = if args.len() > 2 {
+                positive_window(args, 2, name)?
+            } else {
+                1
+            };
+            let alpha = 2.0 / (span.max(1) as f64 + 1.0);
+            Some(kernels::panel_ts_sma(x, alpha, min_samples))
+        }
+        "ts_ema_var" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
+            let alpha = finite_parameter(args, 1, name)?;
+            if !(0.0..=1.0).contains(&alpha) {
+                return Err(FactorError::ContractViolation {
+                    detail: format!("operator '{name}' alpha must be in [0,1], got {alpha}"),
+                });
+            }
+            Some(kernels::panel_ts_sma(x, alpha, 1))
+        }
+        "ts_regbeta" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let window = positive_window(args, 2, name)?;
+            let min_samples = if args.len() > 3 {
+                positive_window(args, 3, name)?
+            } else {
+                2
+            };
+            Some(kernels::panel_ts_regbeta(
+                p0.view(),
+                p1.view(),
+                window,
+                min_samples,
+            ))
+        }
+        "ts_regresi" if args.len() == 3 => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let window = positive_window(args, 2, name)?;
+            Some(kernels::panel_ts_regresi_1(p0.view(), p1.view(), window)?)
+        }
+        "ts_cond_count" | "ts_cond_sum" | "ts_cond_mean" => {
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let cond = p1.view();
+            let w = positive_window(args, 2, name)?;
+            let min_samples = if args.len() > 3 {
+                Some(positive_window(args, 3, name)?)
+            } else {
+                None
+            };
+            let kind = match name {
+                "ts_cond_count" => kernels::CondAggKind::Count,
+                "ts_cond_sum" => kernels::CondAggKind::Sum,
+                _ => kernels::CondAggKind::Mean,
+            };
+            if let Some(c) = arg_panels.first().and_then(ScalarArg::as_const) {
+                Some(kernels::panel_ts_cond_sliding(
+                    None,
+                    c,
+                    cond,
+                    w,
+                    kind,
+                    min_samples,
+                ))
+            } else {
+                let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+                Some(kernels::panel_ts_cond_sliding(
+                    Some(p0.view()),
+                    f64::NAN,
+                    cond,
+                    w,
+                    kind,
+                    min_samples,
+                ))
+            }
+        }
 
         _ => None,
     };
@@ -196,7 +303,7 @@ pub(super) fn try_eval_fast_ts_op(
 pub(super) fn try_eval_ts_op(
     name: &str,
     args: &[Arc<Expr>],
-    arg_panels: &[Arc<Array2<f64>>],
+    arg_panels: &[ScalarArg<'_>],
     ctx: &EvalCtx<'_>,
     valid_from: usize,
     panel: &mut Array2<f64>,
@@ -206,7 +313,8 @@ pub(super) fn try_eval_ts_op(
     match name {
         // --- ts family ---
         "ts_mad" => {
-            let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let (x, w) = (p0.view(), positive_window(args, 1, name)?);
             let min_samples = if args.len() > 2 {
                 Some(positive_window(args, 2, name)?)
             } else {
@@ -224,62 +332,9 @@ pub(super) fn try_eval_ts_op(
                 }
             }
         }
-        "ts_rank" | "ts_product" => {
-            let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
-            let min_samples = if args.len() > 2 {
-                Some(positive_window(args, 2, name)?)
-            } else {
-                None
-            };
-            for i in 0..n_instr {
-                let col = x.column(i).to_vec();
-                let out = if name == "ts_rank" {
-                    kernels::ts_rank(&col, w)
-                } else {
-                    kernels::ts_product(&col, w)
-                };
-                for r in 0..n_rows {
-                    panel[[r, i]] = out[r];
-                }
-            }
-            if let Some(mp) = min_samples {
-                kernels::apply_min_samples_unary(panel, x, w, mp);
-            }
-        }
-        "ts_regbeta" => {
-            let window = positive_window(args, 2, name)?;
-            let min_samples = if args.len() > 3 {
-                positive_window(args, 3, name)?
-            } else {
-                2
-            };
-            for instrument in 0..n_instr {
-                let response = arg_panels[0].column(instrument).to_vec();
-                let predictor = arg_panels[1].column(instrument).to_vec();
-                let output = kernels::ts_regbeta(&response, &predictor, window, min_samples);
-                for row in 0..n_rows {
-                    panel[[row, instrument]] = output[row];
-                }
-            }
-        }
-        "ema" => {
-            let x = arg_panels[0].view();
-            let span = positive_window(args, 1, name)?;
-            let min_samples = if args.len() > 2 {
-                positive_window(args, 2, name)?
-            } else {
-                1
-            };
-            for i in 0..n_instr {
-                let col = x.column(i).to_vec();
-                let out = kernels::ema(&col, span, min_samples);
-                for r in 0..n_rows {
-                    panel[[r, i]] = out[r];
-                }
-            }
-        }
         "ffill" => {
-            let x = arg_panels[0].view();
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let limit = if args.len() > 1 {
                 Some(positive_window(args, 1, name)?)
             } else {
@@ -294,10 +349,12 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_ols_slope" | "ts_ols_intercept" => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
             let window = positive_window(args, 2, name)?;
             for instrument in 0..n_instr {
-                let response = arg_panels[0].column(instrument).to_vec();
-                let predictor = arg_panels[1].column(instrument).to_vec();
+                let response = p0.view().column(instrument).to_vec();
+                let predictor = p1.view().column(instrument).to_vec();
                 let output = if name == "ts_ols_slope" {
                     kernels::ts_ols_slope(&response, &predictor, window)?
                 } else {
@@ -309,15 +366,14 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_regresi" | "ts_regresi2" | "ts_regresi3" | "ts_regbeta2" | "ts_regbeta3" => {
-            // CR-202 L1: the window is not always argument 2; the schema
-            // order is y, x1..xk, w. Single-X `ts_regbeta` is a
-            // definition-layer desugar to `ts_ols_slope` and has no row.
             let window = positive_window(args, ts_window_argument_index(name), name)?;
             if name == "ts_regresi" && args.len() > 3 {
+                let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+                let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
                 let min_samples = positive_window(args, 3, name)?.max(2);
                 for instrument in 0..n_instr {
-                    let response = arg_panels[0].column(instrument).to_vec();
-                    let predictor = arg_panels[1].column(instrument).to_vec();
+                    let response = p0.view().column(instrument).to_vec();
+                    let predictor = p1.view().column(instrument).to_vec();
                     let output =
                         kernels::ts_regresi_min_samples(&response, &predictor, window, min_samples);
                     for row in 0..n_rows {
@@ -330,10 +386,15 @@ pub(super) fn try_eval_ts_op(
                     "ts_regresi2" | "ts_regbeta2" => 2,
                     _ => 3,
                 };
+                let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+                let pred_panels: Vec<_> = (1..=regressors)
+                    .map(|idx| arg_panel(arg_panels, idx, name, n_rows, n_instr))
+                    .collect::<Result<_, _>>()?;
                 for instrument in 0..n_instr {
-                    let response = arg_panels[0].column(instrument).to_vec();
-                    let predictors = (1..=regressors)
-                        .map(|index| arg_panels[index].column(instrument).to_vec())
+                    let response = p0.view().column(instrument).to_vec();
+                    let predictors = pred_panels
+                        .iter()
+                        .map(|p| p.view().column(instrument).to_vec())
                         .collect::<Vec<_>>();
                     let predictor_views = predictors.iter().map(Vec::as_slice).collect::<Vec<_>>();
                     let output = match name {
@@ -356,10 +417,19 @@ pub(super) fn try_eval_ts_op(
             let window = positive_window(args, offset + 2, name)?;
             let numerator = positive_window(args, offset + 3, name)?;
             let denominator = positive_window(args, offset + 4, name)?;
+            let p_score = arg_panel(arg_panels, offset, name, n_rows, n_instr)?;
+            let p_mass = arg_panel(arg_panels, offset + 1, name, n_rows, n_instr)?;
+            let p_payload = if offset == 1 {
+                Some(arg_panel(arg_panels, 0, name, n_rows, n_instr)?)
+            } else {
+                None
+            };
             for instrument in 0..n_instr {
-                let score = arg_panels[offset].column(instrument).to_vec();
-                let mass = arg_panels[offset + 1].column(instrument).to_vec();
-                let payload = (offset == 1).then(|| arg_panels[0].column(instrument).to_vec());
+                let score = p_score.view().column(instrument).to_vec();
+                let mass = p_mass.view().column(instrument).to_vec();
+                let payload = p_payload
+                    .as_ref()
+                    .map(|p| p.view().column(instrument).to_vec());
                 let output = kernels::ts_mass_selection(
                     &score,
                     &mass,
@@ -374,6 +444,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_rsquare" if crate::checked::is_ts_rsquare_bivariate(args) => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
             let w = positive_window(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 positive_window(args, 3, name)?.max(2)
@@ -381,8 +453,8 @@ pub(super) fn try_eval_ts_op(
                 2
             };
             for i in 0..n_instr {
-                let y_col = arg_panels[0].column(i).to_vec();
-                let x_col = arg_panels[1].column(i).to_vec();
+                let y_col = p0.view().column(i).to_vec();
+                let x_col = p1.view().column(i).to_vec();
                 let out = kernels::ts_rsquare_bivariate(&y_col, &x_col, w, min_samples);
                 for r in 0..n_rows {
                     panel[[r, i]] = out[r];
@@ -390,55 +462,20 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_slope" if args.len() > 2 => {
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
             let w = positive_window(args, 1, name)?;
             let min_samples = positive_window(args, 2, name)?.max(2);
             for i in 0..n_instr {
-                let col = arg_panels[0].column(i).to_vec();
+                let col = p0.view().column(i).to_vec();
                 let out = kernels::ts_slope_min_samples(&col, w, min_samples);
                 for r in 0..n_rows {
                     panel[[r, i]] = out[r];
                 }
             }
         }
-        "sma" => {
-            let (x, w) = (arg_panels[0].view(), positive_window(args, 1, name)?);
-            let m = if arg_panels.len() > 2 {
-                finite_parameter(args, 2, name)?
-            } else {
-                1.0
-            };
-            let min_samples = if args.len() > 3 {
-                positive_window(args, 3, name)?
-            } else {
-                1
-            };
-            let alpha = m / w as f64;
-            for i in 0..n_instr {
-                let col = x.column(i).to_vec();
-                let out = kernels::sma_with_min_samples(&col, w, alpha, min_samples);
-                for r in 0..n_rows {
-                    panel[[r, i]] = out[r];
-                }
-            }
-        }
-        "ts_ema_var" => {
-            let x = arg_panels[0].view();
-            let alpha = finite_parameter(args, 1, name)?;
-            if !(0.0..=1.0).contains(&alpha) {
-                return Err(FactorError::ContractViolation {
-                    detail: format!("operator '{name}' alpha must be in [0,1], got {alpha}"),
-                });
-            }
-            for i in 0..n_instr {
-                let col = x.column(i).to_vec();
-                let out = kernels::sma(&col, 1, alpha);
-                for r in 0..n_rows {
-                    panel[[r, i]] = out[r];
-                }
-            }
-        }
         "ts_ewm_mean" => {
-            let x = arg_panels[0].view();
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let alpha = finite_parameter(args, 1, name)?;
             for i in 0..n_instr {
                 let out = kernels::source_ewm_mean(&x.column(i).to_vec(), alpha)?;
@@ -448,7 +485,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "cumsum" => {
-            let x = arg_panels[0].view();
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             for i in 0..n_instr {
                 let col = x.column(i).to_vec();
                 let out = kernels::cumulative_sum(&col);
@@ -459,7 +497,8 @@ pub(super) fn try_eval_ts_op(
         }
 
         "ts_var" | "ts_zscore" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let min_samples = if args.len() > 2 {
                 positive_window(args, 2, name)?
@@ -477,8 +516,9 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_rankcorr" => {
-            let y = arg_view(arg_panels, 0, name)?;
-            let x = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (y, x) = (p0.view(), p1.view());
             let w = positive_window(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 positive_window(args, 3, name)?
@@ -493,7 +533,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_streak" => {
-            let c = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let c = p0.view();
             for i in 0..n_instr {
                 let col = c.column(i).to_vec();
                 let out = kernels::ts_streak(&col);
@@ -502,8 +543,9 @@ pub(super) fn try_eval_ts_op(
         }
         "ts_cond_mean" | "ts_cond_sum" | "ts_cond_std" | "ts_cond_count" | "ts_cond_max"
         | "ts_cond_min" => {
-            let val = arg_view(arg_panels, 0, name)?;
-            let cond = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (val, cond) = (p0.view(), p1.view());
             let w = positive_window(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 Some(positive_window(args, 3, name)?)
@@ -526,7 +568,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_topk_mean" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let k = positive_window(args, 2, name)?;
             let largest = if args.len() > 3 {
@@ -546,7 +589,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_cumprod" | "ts_cummax" | "ts_cummin" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             for i in 0..n_instr {
                 let col = x.column(i).to_vec();
                 let out = match name {
@@ -558,7 +602,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_expanding_mean" | "ts_expanding_std" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let min_samples = if args.len() > 1 {
                 positive_window(args, 1, name)?
             } else if name == "ts_expanding_mean" {
@@ -577,8 +622,9 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_ema_dynamic" => {
-            let x = arg_view(arg_panels, 0, name)?;
-            let alpha = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (x, alpha) = (p0.view(), p1.view());
             let clamp = if args.len() > 2 {
                 nonnegative_usize_parameter(args, 2, name)? != 0
             } else {
@@ -597,7 +643,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_ewm_var" | "ts_ewm_std" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let halflife = finite_parameter(args, 1, name)?;
             let min_samples = if args.len() > 2 {
                 positive_window(args, 2, name)?
@@ -617,8 +664,9 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_ewm_cov" => {
-            let y = arg_view(arg_panels, 0, name)?;
-            let x = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (y, x) = (p0.view(), p1.view());
             let halflife = finite_parameter(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 positive_window(args, 3, name)?
@@ -638,8 +686,9 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_ewm_beta" | "ts_ewm_alpha" | "ts_ewm_resid" => {
-            let y = arg_view(arg_panels, 0, name)?;
-            let x = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (y, x) = (p0.view(), p1.view());
             let halflife = finite_parameter(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 positive_window(args, 3, name)?
@@ -686,17 +735,25 @@ pub(super) fn try_eval_ts_op(
             };
             let min_samples = positive_window(args, min_pos, name)?;
             let add_intercept = nonnegative_usize_parameter(args, ai_pos, name)? != 0;
-            let y_panel = arg_view(arg_panels, 0, name)?;
-            let w_panel = if weighted {
-                Some(arg_view(arg_panels, 1, name)?)
+            let p_y = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p_w = if weighted {
+                Some(arg_panel(arg_panels, 1, name, n_rows, n_instr)?)
             } else {
                 None
             };
-            let x_panels = arg_panels.get(x_start..).unwrap_or_default();
+            let x_resolved: Vec<_> = arg_panels
+                .get(x_start..)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.as_panel(n_rows, n_instr))
+                .collect::<Result<_, _>>()?;
             for i in 0..n_instr {
-                let cy = y_panel.column(i).to_vec();
-                let cw = w_panel.map(|wp| wp.column(i).to_vec());
-                let cxs: Vec<Vec<f64>> = x_panels.iter().map(|p| p.column(i).to_vec()).collect();
+                let cy = p_y.view().column(i).to_vec();
+                let cw = p_w.as_ref().map(|wp| wp.view().column(i).to_vec());
+                let cxs: Vec<Vec<f64>> = x_resolved
+                    .iter()
+                    .map(|p| p.view().column(i).to_vec())
+                    .collect();
                 let x_views: Vec<&[f64]> = cxs.iter().map(Vec::as_slice).collect();
                 let out = ols_qr::ts_multi_ols(
                     &cy,
@@ -711,7 +768,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_poly_coef" | "ts_poly_resid" | "ts_poly_rsquare" | "ts_poly_ols" => {
-            let y = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let y = p0.view();
             let w = positive_window(args, 1, name)?;
             let degree = nonnegative_usize_parameter(args, 2, name)?;
             let (output, mp_idx) = if name == "ts_poly_coef" {
@@ -737,7 +795,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_arma_resi" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let p = if args.len() > 2 {
                 nonnegative_usize_parameter(args, 2, name)?
@@ -761,7 +820,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_hill" | "ts_gpd_gamma" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let tail_frac = finite_parameter(args, 2, name)?;
             let min_samples = if args.len() > 3 {
@@ -780,7 +840,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_es" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let alpha = finite_parameter(args, 2, name)?;
             let min_samples = if args.len() > 3 {
@@ -795,7 +856,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ts_mdd" | "ts_mdd_dur" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let w = positive_window(args, 1, name)?;
             let min_samples = if args.len() > 2 {
                 positive_window(args, 2, name)?
@@ -818,16 +880,11 @@ pub(super) fn try_eval_ts_op(
             } else {
                 None
             };
-            let masked = mask_cs_args(
-                &[
-                    arg_view(arg_panels, 0, name)?,
-                    arg_view(arg_panels, 1, name)?,
-                ],
-                ctx,
-                valid_from,
-            )?;
-            let x = arg_view(&masked, 0, name)?;
-            let b = arg_view(&masked, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let masked = mask_cs_args(&[p0.view(), p1.view()], ctx, valid_from)?;
+            let x = masked_view(&masked, 0, name)?;
+            let b = masked_view(&masked, 1, name)?;
             if ctx.has_participation() && ctx.min_participation_count() > 0 {
                 let min_count = ctx.min_participation_count();
                 for r in 0..n_rows {
@@ -858,8 +915,9 @@ pub(super) fn try_eval_ts_op(
             mask_nonmembers(panel, ctx);
         }
         "volume_clock_vpin" => {
-            let price = arg_view(arg_panels, 0, name)?;
-            let volume = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (price, volume) = (p0.view(), p1.view());
             let n_buckets = if args.len() > 2 {
                 positive_window(args, 2, name)?
             } else {
@@ -895,8 +953,9 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "ekop_pin_mle" => {
-            let buy = arg_view(arg_panels, 0, name)?;
-            let sell = arg_view(arg_panels, 1, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let p1 = arg_panel(arg_panels, 1, name, n_rows, n_instr)?;
+            let (buy, sell) = (p0.view(), p1.view());
             let window = positive_window(args, 2, name)?;
             let min_samples = if args.len() > 3 {
                 positive_window(args, 3, name)?
@@ -928,7 +987,8 @@ pub(super) fn try_eval_ts_op(
             }
         }
         "resample_calendar" => {
-            let x = arg_view(arg_panels, 0, name)?;
+            let p0 = arg_panel(arg_panels, 0, name, n_rows, n_instr)?;
+            let x = p0.view();
             let freq_hash = integer_parameter(args, 1, name)?;
             let agg_hash = integer_parameter(args, 2, name)?;
             let lag_periods = if args.len() > 3 {

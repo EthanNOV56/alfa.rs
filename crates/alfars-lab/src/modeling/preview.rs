@@ -1,6 +1,7 @@
 //! Stateless research signal preview (`StratPreview`) over zero-legacy core
 //! `FactorValueRecord` panels (`CR-122` / `ADR-020` Stage 1a-ii).
 
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 
 use alfars_contracts::alpha::signal::SignalValues;
@@ -10,6 +11,7 @@ use alfars_core::time::TradingDate;
 use alfars_strat::{
     FactorPanelView, MissingPolicy, PreviewMethod, StratError, preview, preview_ext,
 };
+use rayon::prelude::*;
 
 use crate::data::{
     FactorValueRecord, NamedPanelInputLineage, StableCalendarLineage, research_panel_query,
@@ -164,7 +166,8 @@ fn preview_strat_ext_inner(
     let mut lineage_count = 0usize;
     let mut metadata_bytes = name.len();
     let ref_non_synthetic = factors.iter().copied().find(|f| !is_synthetic_factor(f));
-    for (index, factor) in factors.iter().enumerate() {
+    let mut seen_defs: HashSet<(&str, &str, &str)> = HashSet::with_capacity(factors.len());
+    for factor in factors {
         let input = factor.input_version();
         if factor.dates() != first.dates() || factor.instruments() != first.instruments() {
             return Err(invalid("preview factor date/instrument axes differ"));
@@ -188,29 +191,16 @@ fn preview_strat_ext_inner(
                 ));
             }
         }
-        if factors[..index].iter().any(|other| {
-            (
-                factor.expression(),
-                factor.direction(),
-                factor.normalization(),
-            ) == (other.expression(), other.direction(), other.normalization())
-        }) {
+        if !seen_defs.insert((
+            factor.expression(),
+            factor.direction(),
+            factor.normalization(),
+        )) {
             return Err(invalid("preview contains a duplicate factor definition"));
         }
         let panel = factor.panel();
         if panel.channel_count != 1 || panel.values.len() != cells || panel.missing.len() != cells {
             return Err(invalid("preview factor panel shape is invalid"));
-        }
-        if panel
-            .values
-            .iter()
-            .zip(&panel.missing)
-            .any(|(value, reason)| match value {
-                Some(value) => !value.is_finite() || reason.is_some(),
-                None => reason.is_none(),
-            })
-        {
-            return Err(invalid("preview factor value/missing pair is invalid"));
         }
         lineage_count = lineage_count
             .checked_add(input.inputs.len())
@@ -219,6 +209,25 @@ fn preview_strat_ext_inner(
             .checked_add(factor.deterministic_fingerprint().len())
             .and_then(|n| n.checked_add(factor.stable_input_version().fingerprint.len()))
             .ok_or_else(|| resource("metadata size overflow"))?;
+    }
+    let has_invalid_pair = |factor: &&FactorValueRecord| {
+        let panel = factor.panel();
+        panel
+            .values
+            .iter()
+            .zip(&panel.missing)
+            .any(|(value, reason)| match value {
+                Some(value) => !value.is_finite() || reason.is_some(),
+                None => reason.is_none(),
+            })
+    };
+    let invalid_pair = if factors.len() >= 4 && cells.saturating_mul(factors.len()) >= 32_768 {
+        factors.par_iter().any(has_invalid_pair)
+    } else {
+        factors.iter().any(has_invalid_pair)
+    };
+    if invalid_pair {
+        return Err(invalid("preview factor value/missing pair is invalid"));
     }
 
     let row_cells = factors
@@ -257,36 +266,60 @@ fn preview_strat_ext_inner(
             "requires {estimate} bytes, cap is {max_task_allocation_bytes}"
         )));
     }
-    let mut lineage = Vec::with_capacity(lineage_count);
-    for factor in factors {
-        lineage.extend(factor.input_version().inputs.iter());
+    let mut seen_versions: HashMap<(u64, &str), &NamedPanelInputLineage> =
+        HashMap::with_capacity(assets);
+    let mut needs_full_lineage_check = false;
+    'fast_lineage: for factor in factors {
+        for entry in &factor.input_version().inputs {
+            let key = (entry.instrument, entry.version.dataset.as_str());
+            if let Some(prev) = seen_versions.get(&key) {
+                if entry.version != prev.version {
+                    needs_full_lineage_check = true;
+                    break 'fast_lineage;
+                }
+            } else {
+                seen_versions.insert(key, entry);
+            }
+        }
     }
-    lineage.sort_unstable_by(|a, b| {
-        (a.instrument, &a.version.dataset).cmp(&(b.instrument, &b.version.dataset))
-    });
-    if lineage.windows(2).any(|pair| {
-        if pair[0].instrument != pair[1].instrument
-            || pair[0].version.dataset != pair[1].version.dataset
-            || pair[0].version == pair[1].version
-        {
-            return false;
+    if needs_full_lineage_check {
+        let mut lineage = Vec::with_capacity(lineage_count);
+        for factor in factors {
+            lineage.extend(factor.input_version().inputs.iter());
         }
-        if pair[0].version.schema_major != pair[1].version.schema_major
-            || pair[0].version.schema_minor != pair[1].version.schema_minor
-        {
-            return true;
+        if lineage.len() >= 10_000 {
+            lineage.par_sort_unstable_by(|a, b| {
+                (a.instrument, &a.version.dataset).cmp(&(b.instrument, &b.version.dataset))
+            });
+        } else {
+            lineage.sort_unstable_by(|a, b| {
+                (a.instrument, &a.version.dataset).cmp(&(b.instrument, &b.version.dataset))
+            });
         }
-        let in_session_projection = lab.data_env().is_some_and(|env| {
-            env.pool.versions_compatible_under_projection(
-                &pair[0].version.dataset,
-                &pair[0].version.fingerprint,
-                &pair[1].version.fingerprint,
-            )
-        });
-        let distinct_field_projection = pair[0].fields != pair[1].fields;
-        !(in_session_projection || distinct_field_projection)
-    }) {
-        return Err(invalid("preview shared Data input versions differ"));
+        if lineage.windows(2).any(|pair| {
+            if pair[0].instrument != pair[1].instrument
+                || pair[0].version.dataset != pair[1].version.dataset
+                || pair[0].version == pair[1].version
+            {
+                return false;
+            }
+            if pair[0].version.schema_major != pair[1].version.schema_major
+                || pair[0].version.schema_minor != pair[1].version.schema_minor
+            {
+                return true;
+            }
+            let in_session_projection = lab.data_env().is_some_and(|env| {
+                env.pool.versions_compatible_under_projection(
+                    &pair[0].version.dataset,
+                    &pair[0].version.fingerprint,
+                    &pair[1].version.fingerprint,
+                )
+            });
+            let distinct_field_projection = pair[0].fields != pair[1].fields;
+            !(in_session_projection || distinct_field_projection)
+        }) {
+            return Err(invalid("preview shared Data input versions differ"));
+        }
     }
     let mut panels = Vec::with_capacity(factors.len());
     panels.extend(factors.iter().map(|factor| {

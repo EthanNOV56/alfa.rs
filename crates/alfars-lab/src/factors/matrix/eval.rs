@@ -31,7 +31,7 @@ use crate::data::panel_assembly::{
 use crate::data::panel_lineage::FactorPanelLineage;
 use crate::error::LabError;
 use crate::factors::cache as factor_cache;
-use crate::parallel::{ResearchPool, Workers};
+use crate::parallel::Workers;
 use crate::session::AlfarsLab;
 
 /// Evaluate N checked expressions against one shared panel.
@@ -849,25 +849,22 @@ pub fn run_factor_matrix(
     }
 
     if !admitted.is_empty() {
-        let job_costs: Vec<Result<u64, LabError>> = admitted
-            .iter()
-            .map(|item| {
+        let mut max_job_cost = 0_u64;
+        for item in &admitted {
+            let job_cost =
                 item.scratch
                     .checked_add(output_bytes)
                     .ok_or_else(|| LabError::ResourceLimit {
                         detail: "factor matrix job cost overflow".into(),
-                    })
-            })
-            .collect();
-        let max_job_cost = job_costs
-            .iter()
-            .filter_map(|r| r.as_ref().ok().copied())
-            .max()
-            .unwrap_or(0);
-        let mut workers =
-            Workers::resolve(request.max_threads, true)?.capped(admitted.len().max(1));
-        // Ensure even the heaviest admitted job fits alongside worker stacks;
-        // single-candidate requests keep workers=1 with zero pool spawn cost.
+                    })?;
+            max_job_cost = max_job_cost.max(job_cost);
+        }
+        let resolved_workers = Workers::resolve(request.max_threads, true)?;
+        let mut workers = if admitted.len() <= 1 {
+            resolved_workers
+        } else {
+            resolved_workers.capped(admitted.len())
+        };
         while workers.count() > 1 {
             let needed = shared_eval_base
                 .saturating_add(workers.overhead()?)
@@ -877,7 +874,26 @@ pub fn run_factor_matrix(
             }
             workers = workers.capped(workers.count() - 1);
         }
-        let pool = ResearchPool::new(workers, shared_eval_base, request.max_task_allocation_bytes)?;
+        let base = workers.admit(shared_eval_base, request.max_task_allocation_bytes)?;
+        let singleton = base
+            .checked_add(max_job_cost)
+            .ok_or_else(|| LabError::ResourceLimit {
+                detail: "parallel working allocation overflow".into(),
+            })?;
+        if singleton > request.max_task_allocation_bytes {
+            return Err(LabError::ResourceLimit {
+                detail: format!(
+                    "parallel singleton requires {singleton} bytes; cap {}",
+                    request.max_task_allocation_bytes
+                ),
+            });
+        }
+        if max_job_cost > 0 && admitted.len() > 1 {
+            let budget_width = ((request.max_task_allocation_bytes.saturating_sub(base))
+                / max_job_cost)
+                .max(1) as usize;
+            workers = workers.capped(budget_width);
+        }
         let registry = &lab
             .data_env()
             .ok_or_else(|| {
@@ -890,16 +906,13 @@ pub fn run_factor_matrix(
 
         enum WorkerOutcome {
             EvalErr {
-                eval_seconds: f64,
                 message: String,
             },
             RecordErr {
-                eval_seconds: f64,
                 record_seconds: f64,
                 message: String,
             },
             Ready {
-                eval_seconds: f64,
                 record_seconds: f64,
                 record: Box<FactorValueRecord>,
                 meta: Box<FactorMatrixValueMeta>,
@@ -910,19 +923,19 @@ pub fn run_factor_matrix(
         let frequency_shared = request.frequency;
         let refs_shared = &refs;
         let primary_present_ref = primary_present.as_deref();
+        let prepared_reqs: Vec<PreparedEvalRequest> =
+            admitted.iter().map(|item| item.prepared.clone()).collect();
+        let cse_started = Instant::now();
 
-        pool.stream(
-            &job_costs,
-            |idx, _grant| {
+        engine.evaluate_batch_cse_stream(
+            &prepared_reqs,
+            Some(workers.count()),
+            |idx, eval_res| {
                 let candidate = &admitted[idx].candidate;
-                let eval_started = Instant::now();
-                let eval_res = engine.evaluate_batch(&admitted[idx].prepared);
-                let eval_seconds = eval_started.elapsed().as_secs_f64();
                 let mut value = match eval_res {
                     Ok(value) => value,
                     Err(error) => {
-                        return Ok(WorkerOutcome::EvalErr {
-                            eval_seconds,
+                        return Ok::<_, LabError>(WorkerOutcome::EvalErr {
                             message: format!("{error:?}"),
                         });
                     }
@@ -933,7 +946,6 @@ pub fn run_factor_matrix(
                         Ok(None) => {}
                         Err(error) => {
                             return Ok(WorkerOutcome::RecordErr {
-                                eval_seconds,
                                 record_seconds: 0.0,
                                 message: format!("{error}"),
                             });
@@ -1033,20 +1045,18 @@ pub fn run_factor_matrix(
                         dates: record.dates().len(),
                         instruments: record.instruments().len(),
                         finite_cells,
-                        eval_seconds,
+                        eval_seconds: 0.0,
                         record_seconds,
                     };
                     Ok((record, meta))
                 })();
                 match wrapped {
                     Ok((record, meta)) => Ok(WorkerOutcome::Ready {
-                        eval_seconds,
                         record_seconds: meta.record_seconds,
                         record: Box::new(record),
                         meta: Box::new(meta),
                     }),
                     Err(error) => Ok(WorkerOutcome::RecordErr {
-                        eval_seconds,
                         record_seconds: record_started.elapsed().as_secs_f64(),
                         message: format!("{error}"),
                     }),
@@ -1055,29 +1065,21 @@ pub fn run_factor_matrix(
             |idx, outcome| {
                 let candidate = &admitted[idx].candidate;
                 match outcome {
-                    WorkerOutcome::EvalErr {
-                        eval_seconds,
-                        message,
-                    } => {
-                        eval_seconds_total += eval_seconds;
+                    WorkerOutcome::EvalErr { message } => {
                         failures.push(failure(&candidate.candidate, "evaluate", message));
                     }
                     WorkerOutcome::RecordErr {
-                        eval_seconds,
                         record_seconds,
                         message,
                     } => {
-                        eval_seconds_total += eval_seconds;
                         record_seconds_total += record_seconds;
                         failures.push(failure(&candidate.candidate, "record", message));
                     }
                     WorkerOutcome::Ready {
-                        eval_seconds,
                         record_seconds,
                         record,
                         meta,
                     } => {
-                        eval_seconds_total += eval_seconds;
                         record_seconds_total += record_seconds;
                         if let Some(cache_dir) = request.cache_dir
                             && let Some(cache_key) = candidate.raw_cache_key.as_deref()
@@ -1095,6 +1097,7 @@ pub fn run_factor_matrix(
                 Ok(())
             },
         )?;
+        eval_seconds_total = cse_started.elapsed().as_secs_f64();
     }
     let peak_bytes = retained_after
         .checked_add(panel_actual)

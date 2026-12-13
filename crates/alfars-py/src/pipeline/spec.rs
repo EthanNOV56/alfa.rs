@@ -36,8 +36,9 @@ pub(crate) struct ExternalFactorEntry {
 }
 
 fn build_external_factor_entry(pf: &PyFactor, name: &str) -> PyResult<ExternalFactorEntry> {
-    let panel = ExternalFactorPanel::from_factor_record(pf.inner.clone(), pf.symbols.clone(), name)
-        .map_err(lab_err)?;
+    let panel =
+        ExternalFactorPanel::from_factor_record((*pf.inner).clone(), pf.symbols.clone(), name)
+            .map_err(lab_err)?;
     Ok(ExternalFactorEntry {
         factor: pf.clone(),
         panel,

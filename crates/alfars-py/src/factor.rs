@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
@@ -12,8 +14,17 @@ use super::conversions::{canonical_symbol_perm, fmt_trading_day, permute_matrix_
 #[pyclass(name = "Factor", from_py_object)]
 #[derive(Clone)]
 pub(crate) struct PyFactor {
-    pub inner: FactorValueRecord,
+    pub inner: Arc<FactorValueRecord>,
     pub symbols: Option<Vec<String>>,
+}
+
+impl PyFactor {
+    pub(crate) fn new(inner: FactorValueRecord, symbols: Option<Vec<String>>) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            symbols,
+        }
+    }
 }
 
 #[pymethods]
