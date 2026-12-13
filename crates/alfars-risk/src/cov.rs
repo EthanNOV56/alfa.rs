@@ -19,12 +19,12 @@ pub mod masked;
 
 pub use compact::{CompactCovarianceView, compact_ledoit_wolf_from_view};
 pub use dense::{
-    diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_from_view,
-    ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
+    LowRankCovariance, diagonal_variance_masked, ewma_covariance_pairwise_psd,
+    ledoit_wolf_from_view, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
 };
 pub use masked::{
     MaskedCovarianceEstimate, MaskedCovarianceMethod, count_finite_returns_in_window,
-    estimate_masked_covariance, expand_to_dense,
+    estimate_masked_covariance, estimate_masked_covariance_factorized, expand_to_dense,
 };
 
 const COVARIANCE_DOMAIN: &[u8] = b"alfars.opt-covariance\0";

@@ -580,4 +580,87 @@ mod tests {
         assert!(err.to_string().contains("exceeded"));
         bg.join().unwrap();
     }
+
+    #[test]
+    fn akshare_parallel_writer_multi_partition_incremental_merge_is_deterministic_and_clean() {
+        let lake_dir = tempfile::tempdir().unwrap();
+        let writer = AkShareLakeWriter::new(lake_dir.path());
+        let dates: Vec<String> = (1..=64)
+            .map(|idx| format!("2024{:02}{:02}", 1 + ((idx - 1) / 28), 1 + ((idx - 1) % 28)))
+            .collect();
+
+        let make_bars = |syms: &[&str], px_offset: f64| -> Vec<DailyBar> {
+            let mut bars = Vec::with_capacity(dates.len() * syms.len());
+            for (d_idx, date) in dates.iter().enumerate() {
+                for (s_idx, &sym) in syms.iter().enumerate() {
+                    let close = 10.0 + px_offset + (d_idx as f64) * 0.1 + (s_idx as f64);
+                    bars.push(DailyBar {
+                        ts_code: sym.to_string(),
+                        trade_date: date.clone(),
+                        open: close - 0.05,
+                        high: close + 0.10,
+                        low: close - 0.10,
+                        close,
+                        prev_close: close - 0.02,
+                        volume: 100_000.0 + (s_idx as f64) * 1_000.0,
+                        amount: close * 100_000.0,
+                        adj_factor: 1.0,
+                        turnover_rate: 0.01,
+                    });
+                }
+            }
+            bars
+        };
+
+        let wave1 = make_bars(&["600519.SH", "000858.SZ", "601318.SH"], 0.0);
+        let sum1 = writer
+            .write_daily_bars(AkShareProduct::Stock, &wave1)
+            .unwrap();
+        assert_eq!(sum1.partitions_updated, 64);
+        assert_eq!(sum1.symbols_updated, 3);
+        assert_eq!(sum1.rows_written, 64 * 3);
+
+        // Second incremental merge adds 2 new symbols and updates 1 existing symbol across all 64 dates.
+        let wave2 = make_bars(&["601318.SH", "300750.SZ", "688981.SH"], 0.5);
+        let sum2 = writer
+            .write_daily_bars(AkShareProduct::Stock, &wave2)
+            .unwrap();
+        assert_eq!(sum2.partitions_updated, 64);
+        assert_eq!(sum2.symbols_updated, 3);
+
+        // Verify every single partition has exactly 5 deduplicated symbols and zero leftover .tmp files.
+        let table_dir = lake_dir.path().join("hive/stock_daily");
+        for date in &dates {
+            let part_dir = table_dir.join(format!("trade_date={date}"));
+            let entries: Vec<String> = std::fs::read_dir(&part_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                entries,
+                vec![format!("{date}.parquet")],
+                "unexpected temp/foreign file in {part_dir:?}"
+            );
+            let batch = read_parquet(&part_dir.join(format!("{date}.parquet"))).unwrap();
+            assert_eq!(batch.num_rows(), 5);
+        }
+
+        let cal = read_parquet(&lake_dir.path().join("hive/trade_cal/trade_cal.parquet")).unwrap();
+        assert_eq!(cal.num_rows(), 64);
+
+        let state_text = std::fs::read_to_string(writer.state_path()).unwrap();
+        let state_json: serde_json::Value = serde_json::from_str(&state_text).unwrap();
+        assert!(
+            state_json["tables"]["stock_daily"]
+                .get("pending_run")
+                .is_none()
+        );
+        assert_eq!(
+            state_json["tables"]["stock_daily"]["symbols"]
+                .as_object()
+                .unwrap()
+                .len(),
+            5
+        );
+    }
 }

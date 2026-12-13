@@ -21,7 +21,7 @@ use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp,
 use alfars_data::PanelPriceBasis;
 use alfars_risk::cov::masked::{
     MaskedCovarianceEstimate, count_finite_returns_in_window, estimate_masked_covariance,
-    expand_to_dense,
+    estimate_masked_covariance_factorized, expand_to_dense,
 };
 
 use super::spec::{
@@ -1183,17 +1183,19 @@ pub(super) fn solve_single_date(
             (w, "solved".to_string(), res)
         }
         ResearchOptSolver::Qp => {
-            // Assemble strictly prior trailing return matrix (rows < t, i.e., <= dates[t - 1])
-            let (cov_diag, cov_dense) = match spec
+            // Assemble strictly prior trailing return matrix (rows < t, i.e., <= dates[t - 1]).
+            // Prefer exact low-rank factorization (`Sigma = diag(d) + B^T B`) when complete-case
+            // and `k < m / 2`, reducing Clarabel QDLDL KKT factorization from O(N^3) to O(N * K^2).
+            let cov_est = match spec
                 .covariance
                 .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
             {
-                None => (None, None),
+                None => None,
                 Some(method) => {
                     let rets = ctx.returns_plane.as_ref().ok_or_else(|| {
                         LabError::Internal("QP covariance requires returns plane".into())
                     })?;
-                    match estimate_masked_covariance(
+                    match estimate_masked_covariance_factorized(
                         method,
                         rets,
                         n,
@@ -1216,17 +1218,23 @@ pub(super) fn solve_single_date(
                                 "QP covariance on {date_label}: {msg}"
                             )));
                         }
-                        MaskedCovarianceEstimate::Diagonal(vars) => (Some(vars), None),
-                        MaskedCovarianceEstimate::Dense(sigma) => (None, Some(sigma)),
+                        est => Some(est),
                     }
                 }
             };
-            let cov_arg = if let Some(ref d) = cov_dense {
-                ResearchQpCovariance::Dense(d.as_slice())
-            } else if let Some(ref v) = cov_diag {
-                ResearchQpCovariance::Diagonal(v.as_slice())
-            } else {
-                ResearchQpCovariance::None
+            let cov_arg = match cov_est.as_ref() {
+                Some(MaskedCovarianceEstimate::Dense(d)) => {
+                    ResearchQpCovariance::Dense(d.as_slice())
+                }
+                Some(MaskedCovarianceEstimate::Diagonal(v)) => {
+                    ResearchQpCovariance::Diagonal(v.as_slice())
+                }
+                Some(MaskedCovarianceEstimate::LowRank(lr)) => ResearchQpCovariance::LowRank {
+                    diag: lr.diag.as_slice(),
+                    factors_k_by_n: lr.factors_k_by_n.as_slice(),
+                    k: lr.n_factors,
+                },
+                Some(MaskedCovarianceEstimate::Warmup(_)) | None => ResearchQpCovariance::None,
             };
 
             let n_styles = ctx.style_planes.len();

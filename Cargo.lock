@@ -92,6 +92,7 @@ dependencies = [
  "arrow",
  "chrono",
  "parquet",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",
@@ -333,6 +334,7 @@ dependencies = [
  "alfars-contracts",
  "alfars-core",
  "nalgebra",
+ "rayon",
  "serde",
 ]
 

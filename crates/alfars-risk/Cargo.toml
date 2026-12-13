@@ -11,6 +11,7 @@ repository.workspace = true
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 nalgebra.workspace = true
+rayon.workspace = true
 serde.workspace = true
 
 [lints]

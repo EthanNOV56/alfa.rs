@@ -31,11 +31,11 @@ pub use attribution::{
 };
 pub use cov::{
     CompactCovarianceView, CovarianceMatrix, CovarianceRef, CovarianceView, LedoitWolfDeclaration,
-    MaskedCovarianceEstimate, MaskedCovarianceMethod, RiskModelId, compact_ledoit_wolf_from_view,
-    compact_lw_workspace_bytes, count_finite_returns_in_window, dense_lw_workspace_bytes,
-    diagonal_variance_masked, estimate_masked_covariance, ewma_covariance_pairwise_psd,
-    expand_to_dense, ledoit_wolf_from_view, ledoit_wolf_pairwise_psd,
-    sample_covariance_complete_case,
+    LowRankCovariance, MaskedCovarianceEstimate, MaskedCovarianceMethod, RiskModelId,
+    compact_ledoit_wolf_from_view, compact_lw_workspace_bytes, count_finite_returns_in_window,
+    dense_lw_workspace_bytes, diagonal_variance_masked, estimate_masked_covariance,
+    estimate_masked_covariance_factorized, ewma_covariance_pairwise_psd, expand_to_dense,
+    ledoit_wolf_from_view, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
 };
 pub use error::RiskError;
 pub use spectral::{

@@ -94,6 +94,33 @@ pub fn project_psd_in_place(
     }
 
     symmetrize_in_place(matrix, dim);
+
+    // Fast O(N^3 / 6) Cholesky certificate: if `A - (conservative_floor + margin) * I`
+    // is strictly positive definite, then every eigenvalue of `A` already exceeds
+    // `eff_floor`, so `SymmetricEigen` is a provable no-op and can be skipped.
+    if dim >= 16 {
+        let mut gershgorin_max = 0.0_f64;
+        for row in matrix.chunks_exact(dim) {
+            let row_abs_sum: f64 = row.iter().map(|v| v.abs()).sum();
+            gershgorin_max = gershgorin_max.max(row_abs_sum);
+        }
+        let rel_upper = gershgorin_max * rel_floor;
+        if rel_upper.is_finite() {
+            let conservative_floor = rel_upper.max(abs_floor);
+            let margin = 1e-12 * gershgorin_max.max(1.0);
+            let shift = conservative_floor + margin;
+            if shift.is_finite() {
+                let mut shifted = nalgebra::DMatrix::from_row_slice(dim, dim, matrix);
+                for i in 0..dim {
+                    shifted[(i, i)] -= shift;
+                }
+                if nalgebra::Cholesky::new(shifted).is_some() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     let mat = nalgebra::DMatrix::from_row_slice(dim, dim, matrix);
     let eig = mat.symmetric_eigen();
     let mut min_eig = f64::INFINITY;
@@ -118,25 +145,44 @@ pub fn project_psd_in_place(
         return Ok(());
     }
 
-    let clamped: Vec<f64> = eig
+    // Build row-major scaled eigenvector rows `w[k, i] = sqrt(max(lam_k, eff_floor)) * V[i, k]`
+    // so reconstruction `W^T W` executes as contiguous unit-stride FMA updates.
+    let vecs = &eig.eigenvectors;
+    let mut scaled_vecs = vec![0.0_f64; dim * dim];
+    for (k, (&lam, row_dst)) in eig
         .eigenvalues
         .iter()
-        .map(|&lam| lam.max(eff_floor))
-        .collect();
-    let vecs = &eig.eigenvectors;
-    for i in 0..dim {
-        for j in i..dim {
-            let mut sum = 0.0_f64;
-            for (k, &lam) in clamped.iter().enumerate() {
-                sum += vecs[(i, k)] * lam * vecs[(j, k)];
+        .zip(scaled_vecs.chunks_exact_mut(dim))
+        .enumerate()
+    {
+        let root = lam.max(eff_floor).sqrt();
+        for (i, slot) in row_dst.iter_mut().enumerate() {
+            *slot = vecs[(i, k)] * root;
+        }
+    }
+    matrix.fill(0.0);
+    for w_row in scaled_vecs.chunks_exact(dim) {
+        for (i, dst_row) in matrix.chunks_exact_mut(dim).enumerate() {
+            let wi = w_row[i];
+            for (dst, &wj) in dst_row[i..dim].iter_mut().zip(&w_row[i..dim]) {
+                *dst += wi * wj;
             }
-            if !sum.is_finite() {
+        }
+    }
+    for i in 0..dim {
+        if !matrix[i * dim + i].is_finite() {
+            return Err(RiskError::ComputationFailed(
+                "project_psd_in_place reconstruction produced non-finite entry".into(),
+            ));
+        }
+        for j in (i + 1)..dim {
+            let val = matrix[i * dim + j];
+            if !val.is_finite() {
                 return Err(RiskError::ComputationFailed(
                     "project_psd_in_place reconstruction produced non-finite entry".into(),
                 ));
             }
-            matrix[i * dim + j] = sum;
-            matrix[j * dim + i] = sum;
+            matrix[j * dim + i] = val;
         }
     }
     Ok(())

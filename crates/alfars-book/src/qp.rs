@@ -128,7 +128,9 @@ pub(crate) fn build_csc(
     let mut nzval = Vec::with_capacity(total_nnz);
     colptr.push(0);
     for mut entries in cols {
-        entries.sort_by_key(|(r, _)| *r);
+        if !entries.windows(2).all(|w| w[0].0 < w[1].0) {
+            entries.sort_by_key(|(r, _)| *r);
+        }
         for (r, v) in entries {
             if v != 0.0 {
                 rowval.push(r);
@@ -209,6 +211,13 @@ pub enum ResearchQpCovariance<'a> {
     Diagonal(&'a [f64]),
     /// Row-major symmetric PSD covariance matrix (length `n * n`).
     Dense(&'a [f64]),
+    /// Exact low-rank-plus-diagonal covariance `Sigma = diag(diag) + B^T B`,
+    /// where `diag` has length `n` and `factors_k_by_n` stores row-major `(k, n)` matrix `B`.
+    LowRank {
+        diag: &'a [f64],
+        factors_k_by_n: &'a [f64],
+        k: usize,
+    },
 }
 
 /// Complete single-section QP specification.
@@ -412,16 +421,54 @@ fn solve_research_qp_once(
         ub_safe.push(ub_i.max(lb_i));
     }
 
+    // Validate low-rank covariance and decide whether to use auxiliary variables `y = B (w - w_b)`
+    // (purely diagonal P, O(N * K^2) QDLDL complexity when k < n / 2).
+    let low_rank_aux: Option<(&[f64], &[f64], usize)> = match prob.covariance {
+        ResearchQpCovariance::LowRank {
+            diag,
+            factors_k_by_n,
+            k,
+        } => {
+            let expected = k
+                .checked_mul(n)
+                .ok_or_else(|| FeasibilityError::Declaration {
+                    reason: "QP low-rank covariance dimensions overflow".into(),
+                })?;
+            if diag.len() != n || factors_k_by_n.len() != expected {
+                return Err(FeasibilityError::Declaration {
+                    reason:
+                        "QP low-rank covariance dimensions must match n_assets and k * n_assets"
+                            .into(),
+                });
+            }
+            if diag.iter().any(|v| !v.is_finite()) || factors_k_by_n.iter().any(|v| !v.is_finite())
+            {
+                return Err(FeasibilityError::Declaration {
+                    reason: "QP low-rank covariance contains non-finite entries".into(),
+                });
+            }
+            if prob.risk_aversion > 0.0 && k > 0 && k.saturating_mul(2) < n {
+                Some((diag, factors_k_by_n, k))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
     // Variable layout:
     //   [0..n)             : w
     //   [u_off..u_off+n)   : u >= |w - h_prev|  (if turnover_l1 > 0 or max_turnover_1way.is_some())
     //   [v_off..v_off+n)   : v >= |w|           (if gross_limit.is_some() and (MarketNeutral or !enforce_target_sum))
+    //   [y_off..y_off+k)   : y = B (w - w_b)    (if low_rank_aux is Some)
     let need_u = prob.turnover_l1 > 0.0 || prob.max_turnover_1way.is_some();
     let need_v = prob.gross_limit.is_some()
         && (prob.mode == ResearchQpMode::MarketNeutral || !prob.enforce_target_sum);
     let u_off = n;
     let v_off = if need_u { 2 * n } else { n };
-    let n_vars = v_off + if need_v { n } else { 0 };
+    let y_off = v_off + if need_v { n } else { 0 };
+    let k_aux = low_rank_aux.map_or(0, |(_, _, k)| k);
+    let n_vars = y_off + k_aux;
 
     // Build upper-triangular P in CSC (Clarabel minimizes 0.5 * z^T P z + q^T z).
     let diag_extra = prob.regularization_l2 + prob.turnover_l2;
@@ -469,6 +516,50 @@ fn solve_research_qp_once(
                 }
             }
         }
+        ResearchQpCovariance::LowRank {
+            diag,
+            factors_k_by_n,
+            k,
+        } => {
+            if low_rank_aux.is_some() {
+                for (i, (col, &d_i)) in p_cols.iter_mut().zip(diag).enumerate().take(n) {
+                    let d = prob.risk_aversion * d_i.max(0.0) + diag_extra;
+                    if d > 0.0 {
+                        col.push((i, d));
+                    }
+                }
+                for r in 0..k_aux {
+                    if let Some(col) = p_cols.get_mut(y_off + r) {
+                        col.push((y_off + r, prob.risk_aversion));
+                    }
+                }
+            } else if prob.risk_aversion == 0.0 || k == 0 {
+                for (i, (col, &d_i)) in p_cols.iter_mut().zip(diag).enumerate().take(n) {
+                    let d = prob.risk_aversion * d_i.max(0.0) + diag_extra;
+                    if d > 0.0 {
+                        col.push((i, d));
+                    }
+                }
+            } else {
+                // Small-N fallback (2 * k >= n): expand diag + B^T B directly into upper-triangular P.
+                for (col, col_vec) in p_cols.iter_mut().enumerate().take(n) {
+                    col_vec.reserve(col + 1);
+                    for row in 0..=col {
+                        let mut dot = 0.0_f64;
+                        for f_row in factors_k_by_n.chunks_exact(n).take(k) {
+                            dot += f_row[row] * f_row[col];
+                        }
+                        let mut val = prob.risk_aversion * dot;
+                        if row == col {
+                            val += prob.risk_aversion * diag[col].max(0.0) + diag_extra;
+                        }
+                        if val != 0.0 {
+                            col_vec.push((row, val));
+                        }
+                    }
+                }
+            }
+        }
     }
     let p_mat = build_csc(n_vars, n_vars, p_cols);
 
@@ -506,6 +597,29 @@ fn solve_research_qp_once(
                         *qi -= prob.risk_aversion * swb;
                     }
                 }
+                ResearchQpCovariance::LowRank {
+                    diag,
+                    factors_k_by_n,
+                    k,
+                } => {
+                    for ((qi, &di), &wbi) in q.iter_mut().zip(diag).zip(wb).take(n) {
+                        *qi -= prob.risk_aversion * di.max(0.0) * wbi;
+                    }
+                    // When using auxiliary `y = B (w - w_b)`, the low-rank cross term is
+                    // absorbed into the equality RHS `B w - y = B w_b`. In the dense fallback
+                    // (`low_rank_aux.is_none()`), shift `q` by `-risk_aversion * B^T (B w_b)`.
+                    if low_rank_aux.is_none() && k > 0 {
+                        for f_row in factors_k_by_n.chunks_exact(n).take(k) {
+                            let b_wb: f64 = f_row.iter().zip(wb).map(|(f, w)| f * w).sum();
+                            let scaled = prob.risk_aversion * b_wb;
+                            if scaled != 0.0 {
+                                for (qi, &f_ri) in q.iter_mut().zip(f_row).take(n) {
+                                    *qi -= scaled * f_ri;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -523,7 +637,24 @@ fn solve_research_qp_once(
     };
 
     // Assemble constraints A z + s = b (equalities first in ZeroConeT, inequalities in NonnegativeConeT).
-    let mut a_cols: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_vars];
+    let mut a_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n_vars);
+    let w_col_cap = k_aux + 8 + 2 * prob.n_styles;
+    for _ in 0..n {
+        a_cols.push(Vec::with_capacity(w_col_cap));
+    }
+    if need_u {
+        for _ in 0..n {
+            a_cols.push(Vec::with_capacity(3));
+        }
+    }
+    if need_v {
+        for _ in 0..n {
+            a_cols.push(Vec::with_capacity(3));
+        }
+    }
+    for _ in 0..k_aux {
+        a_cols.push(Vec::with_capacity(1));
+    }
     let mut b: Vec<f64> = Vec::new();
 
     // --- Equality constraints (ZeroConeT) ---
@@ -564,6 +695,30 @@ fn solve_research_qp_once(
                     col.push((row, x_ik));
                     rhs += x_ik * bench(i);
                 }
+            }
+            b.push(rhs);
+        }
+    }
+    // 3b. Low-rank covariance auxiliary equalities: (B w)_r - y_r = (B w_b)_r
+    if let Some((_, factors_k_by_n, k)) = low_rank_aux {
+        let active_wb = if prob.active_risk {
+            prob.benchmark_weights
+        } else {
+            None
+        };
+        for (r, f_row) in factors_k_by_n.chunks_exact(n).take(k).enumerate() {
+            let row = b.len();
+            let mut rhs = 0.0_f64;
+            for (i, (col, &f_ri)) in a_cols.iter_mut().take(n).zip(f_row).enumerate() {
+                if f_ri != 0.0 {
+                    col.push((row, f_ri));
+                    if let Some(wb) = active_wb {
+                        rhs += f_ri * wb[i];
+                    }
+                }
+            }
+            if let Some(y_col) = a_cols.get_mut(y_off + r) {
+                y_col.push((row, -1.0));
             }
             b.push(rhs);
         }
@@ -1773,5 +1928,263 @@ mod tests {
             "all-positive alpha should saturate upper net_bound=0.4, got {net}"
         );
         assert!(gross <= 1.0 + 1e-6, "gross={gross}");
+    }
+
+    #[test]
+    fn wave6b_qp_low_rank_covariance_matches_dense_across_modes_and_active_risk() {
+        let build_problem_data = |n: usize, k: usize, seed: u64| {
+            let mut state = seed;
+            let mut next_u = || -> f64 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5
+            };
+            let alpha: Vec<f64> = (0..n).map(|_| next_u() * 2.0).collect();
+            let h_prev: Vec<f64> = (0..n).map(|_| 1.0 / (n as f64)).collect();
+            let diag: Vec<f64> = (0..n)
+                .map(|i| 0.0001 + 0.00005 * ((i % 5) as f64))
+                .collect();
+            let factors: Vec<f64> = (0..k * n).map(|_| next_u() * 0.015).collect();
+            let mut dense = vec![0.0_f64; n * n];
+            for i in 0..n {
+                dense[i * n + i] = diag[i];
+                for j in i..n {
+                    let mut dot = 0.0_f64;
+                    for r in 0..k {
+                        dot += factors[r * n + i] * factors[r * n + j];
+                    }
+                    dense[i * n + j] += dot;
+                    if i != j {
+                        dense[j * n + i] = dense[i * n + j];
+                    }
+                }
+            }
+            let groups: Vec<i64> = (0..n).map(|i| (i % 5) as i64).collect();
+            let styles: Vec<f64> = (0..n * 2).map(|_| next_u()).collect();
+            let wb: Vec<f64> = (0..n).map(|_| 1.0 / (n as f64)).collect();
+            (alpha, h_prev, diag, factors, dense, groups, styles, wb)
+        };
+
+        // 1. Wide regime (N=120, K=25 -> 2*K < N, auxiliary-y diagonal-P formulation):
+        //    (a) LongOnly + L1/L2 turnover + group cap + style bounds
+        //    (b) LongOnly + active_risk + benchmark + max_active_weight + group_neutral
+        //    (c) MarketNeutral + gross_limit + style_neutral
+        let (alpha, h_prev, diag, factors, dense, groups, styles, wb) =
+            build_problem_data(120, 25, 0x6B_0001);
+        let lb_lo = vec![0.0_f64; 120];
+        let ub_lo = vec![0.05_f64; 120];
+        let lb_mn = vec![-0.04_f64; 120];
+        let ub_mn = vec![0.04_f64; 120];
+        let style_bounds = [0.15_f64, 0.15];
+
+        let sol_lo_lr = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::LongOnly,
+            alpha: &alpha,
+            h_prev: &h_prev,
+            lb: &lb_lo,
+            ub: &ub_lo,
+            covariance: ResearchQpCovariance::LowRank {
+                diag: &diag,
+                factors_k_by_n: &factors,
+                k: 25,
+            },
+            risk_aversion: 4.0,
+            regularization_l2: 0.05,
+            turnover_l1: 0.002,
+            turnover_l2: 0.01,
+            max_group_weight: Some(0.30),
+            group_ids: Some(&groups),
+            styles: Some(&styles),
+            n_styles: 2,
+            style_bounds: Some(&style_bounds),
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let sol_lo_dense = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::LongOnly,
+            alpha: &alpha,
+            h_prev: &h_prev,
+            lb: &lb_lo,
+            ub: &ub_lo,
+            covariance: ResearchQpCovariance::Dense(&dense),
+            risk_aversion: 4.0,
+            regularization_l2: 0.05,
+            turnover_l1: 0.002,
+            turnover_l2: 0.01,
+            max_group_weight: Some(0.30),
+            group_ids: Some(&groups),
+            styles: Some(&styles),
+            n_styles: 2,
+            style_bounds: Some(&style_bounds),
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let max_diff_lo = sol_lo_lr
+            .weights
+            .iter()
+            .zip(&sol_lo_dense.weights)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_lo <= 1e-7,
+            "LongOnly LowRank vs Dense QP weight diff {max_diff_lo} > 1e-7"
+        );
+
+        // (b) Active risk around benchmark + group_neutral + max_active_weight
+        let sol_act_lr = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::LongOnly,
+            alpha: &alpha,
+            h_prev: &h_prev,
+            lb: &lb_lo,
+            ub: &ub_lo,
+            covariance: ResearchQpCovariance::LowRank {
+                diag: &diag,
+                factors_k_by_n: &factors,
+                k: 25,
+            },
+            risk_aversion: 5.0,
+            regularization_l2: 0.02,
+            group_ids: Some(&groups),
+            group_neutral: true,
+            benchmark_weights: Some(&wb),
+            active_risk: true,
+            max_active_weight: Some(0.025),
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let sol_act_dense = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::LongOnly,
+            alpha: &alpha,
+            h_prev: &h_prev,
+            lb: &lb_lo,
+            ub: &ub_lo,
+            covariance: ResearchQpCovariance::Dense(&dense),
+            risk_aversion: 5.0,
+            regularization_l2: 0.02,
+            group_ids: Some(&groups),
+            group_neutral: true,
+            benchmark_weights: Some(&wb),
+            active_risk: true,
+            max_active_weight: Some(0.025),
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let max_diff_act = sol_act_lr
+            .weights
+            .iter()
+            .zip(&sol_act_dense.weights)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_act <= 1e-7,
+            "ActiveRisk LowRank vs Dense QP weight diff {max_diff_act} > 1e-7"
+        );
+
+        // (c) MarketNeutral + gross_limit + style_neutral
+        let zeros = vec![0.0_f64; 120];
+        let sol_mn_lr = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::MarketNeutral,
+            alpha: &alpha,
+            h_prev: &zeros,
+            lb: &lb_mn,
+            ub: &ub_mn,
+            covariance: ResearchQpCovariance::LowRank {
+                diag: &diag,
+                factors_k_by_n: &factors,
+                k: 25,
+            },
+            risk_aversion: 3.0,
+            regularization_l2: 0.05,
+            target_sum: 0.0,
+            gross_limit: Some(1.0),
+            styles: Some(&styles),
+            n_styles: 2,
+            style_neutral: true,
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let sol_mn_dense = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::MarketNeutral,
+            alpha: &alpha,
+            h_prev: &zeros,
+            lb: &lb_mn,
+            ub: &ub_mn,
+            covariance: ResearchQpCovariance::Dense(&dense),
+            risk_aversion: 3.0,
+            regularization_l2: 0.05,
+            target_sum: 0.0,
+            gross_limit: Some(1.0),
+            styles: Some(&styles),
+            n_styles: 2,
+            style_neutral: true,
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let max_diff_mn = sol_mn_lr
+            .weights
+            .iter()
+            .zip(&sol_mn_dense.weights)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_mn <= 1e-7,
+            "MarketNeutral LowRank vs Dense QP weight diff {max_diff_mn} > 1e-7"
+        );
+
+        // 2. Small-N fallback (N=20, K=15 -> 2*K >= N) + active_risk
+        let (a_s, hp_s, d_s, f_s, dense_s, _, _, wb_s) = build_problem_data(20, 15, 0x6B_0002);
+        let lb_s = vec![0.0_f64; 20];
+        let ub_s = vec![0.20_f64; 20];
+        let sol_s_lr = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::LongOnly,
+            alpha: &a_s,
+            h_prev: &hp_s,
+            lb: &lb_s,
+            ub: &ub_s,
+            covariance: ResearchQpCovariance::LowRank {
+                diag: &d_s,
+                factors_k_by_n: &f_s,
+                k: 15,
+            },
+            risk_aversion: 2.0,
+            regularization_l2: 0.05,
+            benchmark_weights: Some(&wb_s),
+            active_risk: true,
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let sol_s_dense = solve_research_qp(&ResearchQpProblem {
+            mode: ResearchQpMode::LongOnly,
+            alpha: &a_s,
+            h_prev: &hp_s,
+            lb: &lb_s,
+            ub: &ub_s,
+            covariance: ResearchQpCovariance::Dense(&dense_s),
+            risk_aversion: 2.0,
+            regularization_l2: 0.05,
+            benchmark_weights: Some(&wb_s),
+            active_risk: true,
+            solver_tol: 1e-9,
+            ..ResearchQpProblem::default()
+        })
+        .unwrap();
+        let max_diff_s = sol_s_lr
+            .weights
+            .iter()
+            .zip(&sol_s_dense.weights)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_s <= 1e-7,
+            "Small-N LowRank fallback vs Dense QP weight diff {max_diff_s} > 1e-7"
+        );
     }
 }

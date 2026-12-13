@@ -7,8 +7,9 @@
 use std::ops::Range;
 
 use super::dense::{
-    diagonal_variance_masked, ewma_covariance_pairwise_psd, ledoit_wolf_pairwise_psd,
-    sample_covariance_complete_case,
+    LowRankCovariance, diagonal_variance_masked, ewma_covariance_pairwise_psd,
+    ewma_low_rank_complete_case, ledoit_wolf_low_rank_complete_case, ledoit_wolf_pairwise_psd,
+    sample_covariance_complete_case, sample_low_rank_complete_case,
 };
 use crate::error::RiskError;
 
@@ -31,6 +32,8 @@ pub enum MaskedCovarianceEstimate {
     Diagonal(Vec<f64>),
     /// Row-major dense symmetric `m x m` covariance matrix (`m = active_indices.len()`).
     Dense(Vec<f64>),
+    /// Exact low-rank-plus-diagonal factorization `diag(d) + B^T B` (`k < m / 2`).
+    LowRank(LowRankCovariance),
 }
 
 /// Count finite trailing return observations per asset across half-open rows `window` (`[start..end)`).
@@ -69,6 +72,49 @@ pub fn estimate_masked_covariance(
     active_indices: &[usize],
     min_obs: usize,
 ) -> Result<MaskedCovarianceEstimate, RiskError> {
+    estimate_masked_covariance_impl(
+        method,
+        returns,
+        n_assets,
+        window,
+        active_indices,
+        min_obs,
+        false,
+    )
+}
+
+/// Same as [`estimate_masked_covariance`], but emits an exact [`MaskedCovarianceEstimate::LowRank`]
+/// factorization (`Sigma = diag(d) + B^T B`) whenever the active window is complete-case
+/// and `k < active_indices.len() / 2` — avoiding both `O(N^2 * T)` dense assembly and
+/// `O(N^3)` dense QP KKT factorizations with exact mathematical parity.
+pub fn estimate_masked_covariance_factorized(
+    method: MaskedCovarianceMethod,
+    returns: &[f64],
+    n_assets: usize,
+    window: Range<usize>,
+    active_indices: &[usize],
+    min_obs: usize,
+) -> Result<MaskedCovarianceEstimate, RiskError> {
+    estimate_masked_covariance_impl(
+        method,
+        returns,
+        n_assets,
+        window,
+        active_indices,
+        min_obs,
+        true,
+    )
+}
+
+fn estimate_masked_covariance_impl(
+    method: MaskedCovarianceMethod,
+    returns: &[f64],
+    n_assets: usize,
+    window: Range<usize>,
+    active_indices: &[usize],
+    min_obs: usize,
+    allow_low_rank: bool,
+) -> Result<MaskedCovarianceEstimate, RiskError> {
     if let Some(&bad_idx) = active_indices.iter().find(|&&idx| idx >= n_assets) {
         return Err(RiskError::InvalidInput(format!(
             "active asset index {bad_idx} out of bounds for n_assets={n_assets}"
@@ -103,6 +149,11 @@ pub fn estimate_masked_covariance(
             Ok(MaskedCovarianceEstimate::Diagonal(vars))
         }
         MaskedCovarianceMethod::LedoitWolf => {
+            if allow_low_rank
+                && let Some(lr) = ledoit_wolf_low_rank_complete_case(&obs_mat, win_len, m, eff_min)?
+            {
+                return Ok(MaskedCovarianceEstimate::LowRank(lr));
+            }
             let sigma = ledoit_wolf_pairwise_psd(&obs_mat, win_len, m, eff_min)?;
             Ok(MaskedCovarianceEstimate::Dense(sigma))
         }
@@ -116,6 +167,11 @@ pub fn estimate_masked_covariance(
                     "only {complete_rows} complete-case return dates across {m} eligible assets (< min_obs={eff_min})"
                 )));
             }
+            if allow_low_rank
+                && let Some(lr) = sample_low_rank_complete_case(&obs_mat, win_len, m, eff_min)?
+            {
+                return Ok(MaskedCovarianceEstimate::LowRank(lr));
+            }
             let sigma = sample_covariance_complete_case(&obs_mat, win_len, m, eff_min)?;
             Ok(MaskedCovarianceEstimate::Dense(sigma))
         }
@@ -123,6 +179,18 @@ pub fn estimate_masked_covariance(
             halflife,
             diag_shrink,
         } => {
+            if allow_low_rank
+                && let Some(lr) = ewma_low_rank_complete_case(
+                    &obs_mat,
+                    win_len,
+                    m,
+                    eff_min,
+                    halflife,
+                    diag_shrink,
+                )?
+            {
+                return Ok(MaskedCovarianceEstimate::LowRank(lr));
+            }
             let sigma =
                 ewma_covariance_pairwise_psd(&obs_mat, win_len, m, eff_min, halflife, diag_shrink)?;
             Ok(MaskedCovarianceEstimate::Dense(sigma))
@@ -130,8 +198,8 @@ pub fn estimate_masked_covariance(
     }
 }
 
-/// Expand a `MaskedCovarianceEstimate` (`Diagonal` or `Dense`) into a flat row-major `dim x dim`
-/// covariance matrix.
+/// Expand a `MaskedCovarianceEstimate` (`Diagonal`, `Dense`, or `LowRank`) into a flat row-major
+/// `dim x dim` covariance matrix.
 ///
 /// Returns `Err(RiskError::InvalidInput)` on `Warmup(msg)` (preserving the warmup diagnostic)
 /// or if payload length disagrees with `dim` / `dim * dim`.
@@ -165,6 +233,15 @@ pub fn expand_to_dense(
                 dense[k * dim + k] = v;
             }
             Ok(dense)
+        }
+        MaskedCovarianceEstimate::LowRank(lr) => {
+            if lr.n_assets != dim {
+                return Err(RiskError::InvalidInput(format!(
+                    "expand_to_dense low-rank asset count {} != dim ({dim})",
+                    lr.n_assets
+                )));
+            }
+            lr.to_dense()
         }
     }
 }
@@ -355,5 +432,72 @@ mod tests {
         // expand_to_dense dimension mismatch errors.
         assert!(expand_to_dense(MaskedCovarianceEstimate::Diagonal(vec![1.0]), 2).is_err());
         assert!(expand_to_dense(MaskedCovarianceEstimate::Dense(vec![1.0; 4]), 3).is_err());
+    }
+
+    #[test]
+    fn estimate_masked_covariance_factorized_emits_exact_low_rank_for_wide_complete_windows() {
+        let t = 20;
+        let n = 60;
+        let mut state = 0xFA07_0123_u64;
+        let mut next_f = || -> f64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((state >> 11) as f64) / ((1u64 << 53) as f64) - 0.5) * 0.03
+        };
+        let mut panel = vec![0.0_f64; t * n];
+        for s in 0..t {
+            let mkt = next_f();
+            for j in 0..n {
+                panel[s * n + j] = 0.5 * mkt + next_f();
+            }
+        }
+        let active: Vec<usize> = (0..n).collect();
+        for method in [
+            MaskedCovarianceMethod::LedoitWolf,
+            MaskedCovarianceMethod::Sample,
+            MaskedCovarianceMethod::Ewma {
+                halflife: 15.0,
+                diag_shrink: 0.1,
+            },
+            MaskedCovarianceMethod::Ewma {
+                halflife: 15.0,
+                diag_shrink: 0.0,
+            },
+        ] {
+            let fac = estimate_masked_covariance_factorized(method, &panel, n, 0..t, &active, 10)
+                .unwrap();
+            assert!(
+                matches!(fac, MaskedCovarianceEstimate::LowRank(_)),
+                "expected LowRank for {method:?} with t={t}, n={n}"
+            );
+            let dense_ref =
+                estimate_masked_covariance(method, &panel, n, 0..t, &active, 10).unwrap();
+            let a = expand_to_dense(fac, n).unwrap();
+            let b = expand_to_dense(dense_ref, n).unwrap();
+            let max_diff = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff <= 1e-12,
+                "factorized vs dense mismatch for {method:?}: max_diff={max_diff}"
+            );
+        }
+
+        // Injecting one NaN falls back cleanly to Dense for LedoitWolf and Ewma.
+        let mut with_nan = panel;
+        with_nan[0] = f64::NAN;
+        let lw_nan = estimate_masked_covariance_factorized(
+            MaskedCovarianceMethod::LedoitWolf,
+            &with_nan,
+            n,
+            0..t,
+            &active,
+            10,
+        )
+        .unwrap();
+        assert!(matches!(lw_nan, MaskedCovarianceEstimate::Dense(_)));
     }
 }

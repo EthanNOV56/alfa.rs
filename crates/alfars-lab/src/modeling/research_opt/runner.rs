@@ -5,21 +5,24 @@
 use std::time::Instant;
 
 use alfars_book::prep::{
-    PortfolioMode, RebalanceHysteresisInput, apply_off_rebalance_hard_exits, drift_weights_causal,
-    effective_max_weights, should_rebalance_hysteresis,
+    DisqualifiedPolicy, PortfolioMode, RebalanceHysteresisInput, apply_off_rebalance_hard_exits,
+    drift_weights_causal, effective_max_weights, should_rebalance_hysteresis,
 };
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, Timestamp, TradingDate};
 use alfars_executor::{
     NavAccountConfig, RebalanceSchedule, resolve_daily_costs, run_nav_account_closed_loop,
 };
+use alfars_risk::cov::masked::count_finite_returns_in_window;
+use rayon::prelude::*;
 
 use super::solve::{
-    PreparedOptContext, compute_row_group_max, prepare_opt_context, solve_single_date,
+    PreparedOptContext, SingleDateSolveOutput, compute_row_group_max, prepare_opt_context,
+    solve_single_date,
 };
 use super::spec::{
-    ClosedLoopBacktestResult, OptDiagnostics, OptSummary, ResearchOptExtras, ResearchOptResult,
-    ResearchOptSpec, ResearchSignalInput, parse_rebalance_anchor_date,
+    ClosedLoopBacktestResult, OptDiagnostics, OptSummary, ResearchCovModel, ResearchOptExtras,
+    ResearchOptResult, ResearchOptSpec, ResearchSignalInput, parse_rebalance_anchor_date,
 };
 use crate::Sha256Hasher;
 use crate::error::LabError;
@@ -28,6 +31,7 @@ use crate::execution::t2_weights::{
     decode_states, format_ymd, load_optional_adv_plane, load_or_build_market,
     select_execution_prices, summarize_backtest,
 };
+use crate::parallel::Workers;
 use crate::session::AlfarsLab;
 
 fn resolve_date_slice(
@@ -314,6 +318,72 @@ fn canonicalize_symbol_order_2d(
     (sorted_insts, sorted_syms, sorted_vals)
 }
 
+/// Check whether no previously eligible asset becomes ineligible on a later solved rebalance day.
+/// When true (together with zero initial holdings, zero turnover coupling, and `ForceExit`),
+/// `prepare_section` produces the exact same active/pinned split under `h_prev = 0` as serial
+/// execution, so all rebalance dates are provably independent and bit-for-bit parallelizable.
+fn rebalance_eligibility_never_drops(
+    rebalance_dates: &[usize],
+    signal: &ResearchSignalInput,
+    ctx: &PreparedOptContext,
+    spec: &ResearchOptSpec,
+    n: usize,
+) -> bool {
+    let eff_min_obs = spec.cov_min_obs.max(2);
+    let mut ever_eligible = vec![false; n];
+    let mut cur_elig = vec![false; n];
+    for &t in rebalance_dates {
+        let row_off = t * n;
+        let Some(sig_row) = signal.values.get(row_off..row_off + n) else {
+            return false;
+        };
+        let Some(val_row) = signal.valid_mask.get(row_off..row_off + n) else {
+            return false;
+        };
+        let mut any_elig = false;
+        for i in 0..n {
+            let mask_ok = ctx
+                .mask
+                .as_ref()
+                .is_none_or(|m| m.get(row_off + i).copied().unwrap_or(false));
+            let ok = mask_ok && val_row[i] && sig_row[i].is_finite();
+            cur_elig[i] = ok;
+            if ok {
+                any_elig = true;
+            }
+        }
+        if !any_elig {
+            continue;
+        }
+        if spec.covariance != ResearchCovModel::None {
+            let Some(rets) = ctx.returns_plane.as_ref() else {
+                return false;
+            };
+            let cov_win_end = t;
+            let cov_win_start = t.saturating_sub(spec.cov_lookback).max(1).min(cov_win_end);
+            let counts = count_finite_returns_in_window(rets, n, cov_win_start..cov_win_end);
+            any_elig = false;
+            for (e, &cnt) in cur_elig.iter_mut().zip(&counts) {
+                if cnt < eff_min_obs {
+                    *e = false;
+                } else if *e {
+                    any_elig = true;
+                }
+            }
+            if !any_elig {
+                continue;
+            }
+        }
+        for (prev, &cur) in ever_eligible.iter_mut().zip(&cur_elig) {
+            if *prev && !cur {
+                return false;
+            }
+            *prev |= cur;
+        }
+    }
+    true
+}
+
 /// Standalone decoupled multi-date or single-date research optimization (`lab.opt.optimize`).
 #[allow(
     clippy::too_many_arguments,
@@ -383,6 +453,79 @@ pub fn run_research_opt(
     let mut days_since_rebalance: usize = 0;
     let mut prev_eligible = vec![false; n];
 
+    // When rebalance dates have zero path-dependent coupling (no turnover penalty/cap, no drift
+    // hysteresis, no deployment ramp, ForceExit, and no held asset dropping out of eligibility),
+    // solve all rebalance dates in parallel across Rayon workers respecting `max_threads`.
+    let rebalance_dates: Vec<usize> = if !use_drift_trigger {
+        (start_idx..=end_idx)
+            .filter(|&t| is_rebalance_day(t, anchor_idx, spec))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let can_parallelize_rebalances = !use_drift_trigger
+        && rebalance_dates.len() >= 2
+        && spec.turnover_l1 == 0.0
+        && spec.turnover_l2 == 0.0
+        && spec.max_turnover_1way.is_none()
+        && spec.disqualified_policy == DisqualifiedPolicy::ForceExit
+        && (spec.mode != PortfolioMode::LongOnly
+            || (ctx.target_sum_by_t.is_none()
+                && spec.ramp_daily_deploy >= spec.effective_target_sum()))
+        && h_prev.iter().all(|v| v.abs() <= 1e-9)
+        && (spec.covariance == ResearchCovModel::None || ctx.returns_plane.is_some())
+        && rebalance_eligibility_never_drops(&rebalance_dates, signal, &ctx, spec, n);
+
+    let mut precomputed_rebalances: Vec<Option<SingleDateSolveOutput>> =
+        if can_parallelize_rebalances {
+            let eff_threads = max_threads.or_else(|| lab.budget_max_threads());
+            let workers = Workers::resolve(eff_threads, true)?.capped(rebalance_dates.len());
+            if workers.count() > 1 {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers.count())
+                    .build()
+                    .map_err(|e| LabError::ResourceLimit {
+                        detail: format!("research_opt thread pool: {e}"),
+                    })?;
+                let zero_h = vec![0.0_f64; n];
+                let solved: Vec<(usize, SingleDateSolveOutput)> = pool.install(|| {
+                    rebalance_dates
+                        .par_iter()
+                        .map(|&t| {
+                            let d = signal.dates.get(t).copied().ok_or_else(|| {
+                                LabError::Internal("opt date index out of bounds".into())
+                            })?;
+                            let d_str = Date::try_from(d)
+                                .map(format_ymd)
+                                .unwrap_or_else(|_| format!("day-{}", d.days()));
+                            let sol = solve_single_date(
+                                t,
+                                &d_str,
+                                signal,
+                                &ctx,
+                                spec,
+                                &zero_h,
+                                None,
+                                None,
+                                allow_cov_warmup,
+                            )?;
+                            Ok((t, sol))
+                        })
+                        .collect::<Result<Vec<_>, LabError>>()
+                })?;
+                let mut slots: Vec<Option<SingleDateSolveOutput>> =
+                    (0..out_len).map(|_| None).collect();
+                for (t, sol) in solved {
+                    slots[t - start_idx] = Some(sol);
+                }
+                slots
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
     for t in start_idx..=end_idx {
         let d = signal
             .dates
@@ -394,18 +537,29 @@ pub fn run_research_opt(
             .unwrap_or_else(|_| format!("day-{}", d.days()));
         let (w_t, status, max_res) = if !use_drift_trigger {
             if is_rebalance_day(t, anchor_idx, spec) {
-                let sol = solve_single_date(
-                    t,
-                    &d_str,
-                    signal,
-                    &ctx,
-                    spec,
-                    &h_prev,
-                    None,
-                    None,
-                    allow_cov_warmup,
-                )?;
-                (sol.weights, sol.status, sol.max_residual)
+                let sol = if let Some(pre) = precomputed_rebalances
+                    .get_mut(t - start_idx)
+                    .and_then(Option::take)
+                {
+                    pre
+                } else {
+                    solve_single_date(
+                        t,
+                        &d_str,
+                        signal,
+                        &ctx,
+                        spec,
+                        &h_prev,
+                        None,
+                        None,
+                        allow_cov_warmup,
+                    )?
+                };
+                if matches!(sol.status.as_str(), "skipped_no_signal" | "warmup_cov") {
+                    (h_prev.clone(), sol.status, sol.max_residual)
+                } else {
+                    (sol.weights, sol.status, sol.max_residual)
+                }
             } else {
                 let drifted = if t > start_idx {
                     drift_ctx_weights_causal(&h_prev, t, n, &ctx, spec.mode)

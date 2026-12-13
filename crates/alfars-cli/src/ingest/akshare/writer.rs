@@ -14,7 +14,8 @@ use alfars_data::storage::sources::tushare::hive::{
     checked_partition_file, full_product, pit_observed_at, read_parquet, validate_date_component,
 };
 use alfars_persistence::PersistenceError;
-use alfars_persistence::fs::read_regular_nofollow_bounded;
+use alfars_persistence::atomic::{AtomicWriteOptions, write_bytes_atomic};
+use alfars_persistence::fs::{read_regular_nofollow_bounded, sync_directory};
 use anyhow::{Context, Result, bail};
 use arrow::array::{Array, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -22,6 +23,7 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -29,6 +31,7 @@ use crate::ingest::akshare::client::DailyBar;
 use crate::ingest::tushare::state::{try_acquire_lake_swap_lock, write_atomic_0600};
 
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PARTITION_WRITE_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AkShareLakeState {
@@ -185,23 +188,61 @@ impl AkShareLakeWriter {
         }
 
         let hive = self.hive_dir();
+        let table_dir = hive.join(table);
+        std::fs::create_dir_all(&table_dir).with_context(|| {
+            format!(
+                "cannot create AkShare partition table dir {}",
+                table_dir.display()
+            )
+        })?;
+
+        // Validate all partition target paths up front before mutating any partition.
+        let mut partition_tasks: Vec<(&str, PathBuf, &[&DailyBar])> =
+            Vec::with_capacity(by_date.len());
         let mut total_rows = 0usize;
         let mut touched_dates = BTreeSet::new();
         for (date, day_bars) in &by_date {
             let part_path = checked_partition_file(&hive, table, "trade_date", date)?;
-            let mut merged: BTreeMap<String, DailyBar> = if part_path.is_file() {
-                read_daily_partition(&part_path)?
-            } else {
-                BTreeMap::new()
-            };
-            for bar in day_bars {
-                merged.insert(bar.ts_code.clone(), (*bar).clone());
-            }
-            let batch = build_daily_batch(&merged)?;
-            write_parquet_atomic(&part_path, &batch)?;
             total_rows += day_bars.len();
             touched_dates.insert(date.clone());
+            partition_tasks.push((date.as_str(), part_path, day_bars.as_slice()));
         }
+
+        let schema = daily_bar_schema();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+
+        // Parallelize per-date incremental merge + Parquet encoding + atomic temp-write/rename
+        // across bounded workers, coalescing the table parent directory sync once per batch
+        // under exclusive `_fetch.lock` + `pending_run` crash-safety fencing.
+        let worker_count = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, MAX_PARTITION_WRITE_WORKERS)
+            .min(partition_tasks.len().max(1));
+        if worker_count > 1 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(worker_count)
+                .build()
+                .context("cannot build AkShare partition writer thread pool")?;
+            pool.install(|| {
+                partition_tasks
+                    .par_iter()
+                    .try_for_each(|(_, part_path, day_bars)| {
+                        merge_and_write_daily_partition(part_path, day_bars, &schema, &props, false)
+                    })
+            })?;
+        } else {
+            for (_, part_path, day_bars) in &partition_tasks {
+                merge_and_write_daily_partition(part_path, day_bars, &schema, &props, false)?;
+            }
+        }
+        sync_directory(&table_dir).with_context(|| {
+            format!(
+                "cannot sync AkShare partition table directory {}",
+                table_dir.display()
+            )
+        })?;
 
         // Update trade_cal unioning existing dates with all newly observed trading dates.
         let cal_path = full_product(&hive, "trade_cal")?;
@@ -356,12 +397,14 @@ fn merge_max_date(prev: Option<String>, next: Option<String>) -> Option<String> 
     }
 }
 
-fn write_parquet_atomic(path: &Path, batch: &RecordBatch) -> Result<()> {
-    let props = WriterProperties::builder()
-        .set_compression(Compression::SNAPPY)
-        .build();
+fn write_parquet_atomic_with_props(
+    path: &Path,
+    batch: &RecordBatch,
+    props: &WriterProperties,
+    sync_parent: bool,
+) -> Result<()> {
     let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
+    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props.clone()))
         .with_context(|| format!("cannot initialize parquet encoder for {}", path.display()))?;
     writer
         .write(batch)
@@ -369,12 +412,47 @@ fn write_parquet_atomic(path: &Path, batch: &RecordBatch) -> Result<()> {
     writer
         .close()
         .with_context(|| format!("parquet close failed for {}", path.display()))?;
-    write_atomic_0600(path, &buf)
-        .with_context(|| format!("cannot atomically publish parquet {}", path.display()))
+    let options = AtomicWriteOptions {
+        create_parents: true,
+        unix_mode: Some(0o600),
+        sync_parent,
+    };
+    write_bytes_atomic(path, &buf, &options).map_err(|err| {
+        anyhow::anyhow!(
+            "cannot atomically publish parquet {}: {err}",
+            path.display()
+        )
+    })
 }
 
-fn build_daily_batch(merged: &BTreeMap<String, DailyBar>) -> Result<RecordBatch> {
-    let schema = Arc::new(Schema::new(vec![
+fn write_parquet_atomic(path: &Path, batch: &RecordBatch) -> Result<()> {
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    write_parquet_atomic_with_props(path, batch, &props, true)
+}
+
+fn merge_and_write_daily_partition(
+    part_path: &Path,
+    day_bars: &[&DailyBar],
+    schema: &Arc<Schema>,
+    props: &WriterProperties,
+    sync_parent: bool,
+) -> Result<()> {
+    let mut merged: BTreeMap<String, DailyBar> = if part_path.is_file() {
+        read_daily_partition(part_path)?
+    } else {
+        BTreeMap::new()
+    };
+    for bar in day_bars {
+        merged.insert(bar.ts_code.clone(), (*bar).clone());
+    }
+    let batch = build_daily_batch_with_schema(&merged, Arc::clone(schema))?;
+    write_parquet_atomic_with_props(part_path, &batch, props, sync_parent)
+}
+
+fn daily_bar_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
         Field::new("ts_code", DataType::Utf8, false),
         Field::new("trade_date", DataType::Utf8, false),
         Field::new("open", DataType::Float64, false),
@@ -386,7 +464,13 @@ fn build_daily_batch(merged: &BTreeMap<String, DailyBar>) -> Result<RecordBatch>
         Field::new("amount", DataType::Float64, true),
         Field::new("adj_factor", DataType::Float64, false),
         Field::new("turnover_rate", DataType::Float64, true),
-    ]));
+    ]))
+}
+
+fn build_daily_batch_with_schema(
+    merged: &BTreeMap<String, DailyBar>,
+    schema: Arc<Schema>,
+) -> Result<RecordBatch> {
     let n = merged.len();
     let mut codes = Vec::with_capacity(n);
     let mut dates = Vec::with_capacity(n);

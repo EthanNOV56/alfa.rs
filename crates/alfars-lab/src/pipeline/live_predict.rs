@@ -22,7 +22,7 @@ use alfars_book::{
 use alfars_core::time::{Date, Timestamp, TradingDate};
 use alfars_risk::cov::masked::{
     MaskedCovarianceEstimate, count_finite_returns_in_window, estimate_masked_covariance,
-    expand_to_dense,
+    estimate_masked_covariance_factorized, expand_to_dense,
 };
 use serde::{Deserialize, Serialize};
 
@@ -638,11 +638,11 @@ pub fn solve_live_opt_step_with_extras(
             (w, "solved".to_string())
         }
         ResearchOptSolver::Qp => {
-            let (cov_diag, cov_dense) = match spec
+            let cov_est = match spec
                 .covariance
                 .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
             {
-                None => (None, None),
+                None => None,
                 Some(method) => {
                     let Some(rets) = returns_history else {
                         return Ok(LiveOptOutcome {
@@ -652,7 +652,7 @@ pub fn solve_live_opt_step_with_extras(
                             eligible_mask: elig,
                         });
                     };
-                    match estimate_masked_covariance(
+                    match estimate_masked_covariance_factorized(
                         method,
                         rets,
                         n,
@@ -670,17 +670,23 @@ pub fn solve_live_opt_step_with_extras(
                                 eligible_mask: elig,
                             });
                         }
-                        MaskedCovarianceEstimate::Diagonal(vars) => (Some(vars), None),
-                        MaskedCovarianceEstimate::Dense(sigma) => (None, Some(sigma)),
+                        est => Some(est),
                     }
                 }
             };
-            let cov_arg = if let Some(ref d) = cov_dense {
-                ResearchQpCovariance::Dense(d.as_slice())
-            } else if let Some(ref v) = cov_diag {
-                ResearchQpCovariance::Diagonal(v.as_slice())
-            } else {
-                ResearchQpCovariance::None
+            let cov_arg = match cov_est.as_ref() {
+                Some(MaskedCovarianceEstimate::Dense(d)) => {
+                    ResearchQpCovariance::Dense(d.as_slice())
+                }
+                Some(MaskedCovarianceEstimate::Diagonal(v)) => {
+                    ResearchQpCovariance::Diagonal(v.as_slice())
+                }
+                Some(MaskedCovarianceEstimate::LowRank(lr)) => ResearchQpCovariance::LowRank {
+                    diag: lr.diag.as_slice(),
+                    factors_k_by_n: lr.factors_k_by_n.as_slice(),
+                    k: lr.n_factors,
+                },
+                Some(MaskedCovarianceEstimate::Warmup(_)) | None => ResearchQpCovariance::None,
             };
 
             let n_styles = extras.n_styles;
