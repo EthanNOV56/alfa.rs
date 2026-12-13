@@ -442,25 +442,31 @@ def _apply_min_samples_bivariate(
 def _op_ts_sum(x: np.ndarray, w: int, min_samples: int = 1) -> np.ndarray:
     t_len, n_cols = x.shape
     out = np.full((t_len, n_cols), np.nan, dtype=np.float64)
-    for t in range(t_len):
-        win = x[max(0, t - w + 1) : t + 1]
-        fin = np.isfinite(win)
-        cnt = np.sum(fin, axis=0)
-        s = np.sum(np.where(fin, win, 0.0), axis=0)
-        out[t] = np.where(cnt >= max(1, min_samples), s, np.nan)
+    req = max(1, min_samples)
+    fsum = math.fsum
+    isfinite = math.isfinite
+    for j in range(n_cols):
+        col = x[:, j].tolist()
+        for t in range(t_len):
+            vals = [v for v in col[max(0, t - w + 1) : t + 1] if isfinite(v)]
+            if len(vals) >= req:
+                out[t, j] = fsum(vals)
     return out
 
 
 def _op_ts_mean(x: np.ndarray, w: int, min_samples: int = 1) -> np.ndarray:
     t_len, n_cols = x.shape
     out = np.full((t_len, n_cols), np.nan, dtype=np.float64)
-    for t in range(t_len):
-        win = x[max(0, t - w + 1) : t + 1]
-        fin = np.isfinite(win)
-        cnt = np.sum(fin, axis=0)
-        s = np.sum(np.where(fin, win, 0.0), axis=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            out[t] = np.where(cnt >= max(1, min_samples), s / cnt, np.nan)
+    req = max(1, min_samples)
+    fsum = math.fsum
+    isfinite = math.isfinite
+    for j in range(n_cols):
+        col = x[:, j].tolist()
+        for t in range(t_len):
+            vals = [v for v in col[max(0, t - w + 1) : t + 1] if isfinite(v)]
+            cnt = len(vals)
+            if cnt >= req:
+                out[t, j] = fsum(vals) / float(cnt)
     return out
 
 
@@ -1394,7 +1400,7 @@ def _transform_cs_blend_row(row: np.ndarray, transform: str) -> np.ndarray:
     if m == 0:
         return out
     if m == 1:
-        out[fin] = 0.0
+        out[fin] = np.nan if transform == "cs_rank" else 0.0
         return out
     vals = out[fin]
     if transform == "cs_rank":
