@@ -8,6 +8,7 @@ and the in-memory operational governance state machine (real audit/persistence b
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import inspect
 import re
 import tomllib
@@ -229,6 +230,16 @@ def test_three_place_sync():
         f"version drift: Cargo.toml={cargo_ver} (PEP440={cargo_pep440}), "
         f"pyproject.toml={pyproject_ver}, alfars.__version__={al.__version__}"
     )
+    meta_ver = importlib.metadata.version("alfars")
+    assert meta_ver == cargo_pep440, (
+        f"AF-039 package metadata version drift: importlib.metadata.version('alfars')={meta_ver} "
+        f"!= expected {cargo_pep440}"
+    )
+    if cargo_ver == cargo_pep440:
+        assert meta_ver == al.__version__, (
+            f"AF-039 version drift: importlib.metadata.version('alfars')={meta_ver} "
+            f"!= alfars.__version__={al.__version__}"
+        )
     assert (len(classes), len(functions), len(imported), len(exported), len(pyi), len(core)) == (
         84,
         17,
@@ -738,3 +749,85 @@ def test_af106_core_declarative_runtime_docstrings():
     assert "daily" in opt_doc.lower() and "variance" in opt_doc.lower(), (
         "BookSpec.__doc__ must document daily return variance scaling for Sigma"
     )
+
+
+def test_all_exports_non_empty_docstrings_and_key_user_docs_af158():
+    """AF-158: every public `__all__` export has a non-empty `__doc__`, and key
+    declarative specs document exact financial semantics without internal AF/CR IDs.
+    """
+    missing = [
+        name
+        for name in al.__all__
+        if not isinstance(getattr(getattr(al, name), "__doc__", None), str)
+        or not getattr(al, name).__doc__.strip()
+    ]
+    assert not missing, f"Public __all__ exports missing runtime __doc__: {missing}"
+
+    book_doc = al.BookSpec.__doc__ or ""
+    for needle in (
+        "1/2",
+        "Sigma",
+        "daily return variance",
+        "O(1)",
+        "U_entry",
+        "disqualified_policy",
+        "U_hold",
+        "ewma",
+        "cov_halflife",
+        "cov_diag_shrink",
+        "drift_band",
+        "max_hold_days",
+        "equal_group",
+        "group_risk_budgets",
+        "equal_weight",
+        "active_risk",
+        "max_active_weight",
+        "net_bounds",
+        "rebalance_anchor",
+    ):
+        assert needle in book_doc, f"BookSpec.__doc__ missing key guidance: {needle!r}"
+
+    ts_doc = al.TableSource.__doc__ or ""
+    for needle in ("from_clickhouse", "frequency", "timestamp_col", "session_clock"):
+        assert needle in ts_doc, f"TableSource.__doc__ missing {needle!r}"
+
+    ch_doc = al.TableSource.from_clickhouse.__doc__ or ""
+    for needle in (
+        "date_format",
+        "auto",
+        "date",
+        "ymd_int",
+        "ymd_str",
+        "ymd_iso",
+        "datetime",
+        "readonly=1",
+    ):
+        assert needle in ch_doc, f"TableSource.from_clickhouse.__doc__ missing {needle!r}"
+
+    univ_doc = al.UniverseSpec.__doc__ or ""
+    for needle in ("name", "expr", "parent", "description"):
+        assert needle in univ_doc, f"UniverseSpec.__doc__ missing {needle!r}"
+    assert "exclusions" not in univ_doc.lower(), "UniverseSpec.__doc__ must not carry stale fields"
+    assert "liquidity filter" not in univ_doc.lower(), (
+        "UniverseSpec.__doc__ must not carry stale fields"
+    )
+
+    clk_doc = al.SessionClock.__doc__ or ""
+    for needle in ("cn_equity", "cn_futures", "20:00", "T+1", "utc_24x7", "custom"):
+        assert needle in clk_doc, f"SessionClock.__doc__ missing {needle!r}"
+
+    tl_doc = al.TrialLedgerConfig.__doc__ or ""
+    for needle in ("store_dir", "mode", "asset_class", "is_val_max_date"):
+        assert needle in tl_doc, f"TrialLedgerConfig.__doc__ missing {needle!r}"
+
+    for label, doc in (
+        ("BookSpec", book_doc),
+        ("TableSource", ts_doc),
+        ("TableSource.from_clickhouse", ch_doc),
+        ("UniverseSpec", univ_doc),
+        ("SessionClock", clk_doc),
+        ("TrialLedgerConfig", tl_doc),
+    ):
+        assert not re.search(r"\b(?:AF|CR)-\d+\b", doc), (
+            f"{label}.__doc__ should not expose internal tracking IDs to end users"
+        )

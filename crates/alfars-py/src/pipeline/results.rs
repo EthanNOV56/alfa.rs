@@ -594,10 +594,13 @@ impl PyPipelineComparison {
             .iter()
             .filter_map(|k| k.extract::<String>().ok())
             .collect();
+        let n_eff = match self.n_eff {
+            Some(v) => format!("{v:.2}"),
+            None => "None".to_string(),
+        };
         format!(
-            "PipelineComparison(n_pipelines={}, names={keys:?}, n_eff={:?})",
+            "PipelineComparison(n_pipelines={}, names={keys:?}, n_eff={n_eff})",
             keys.len(),
-            self.n_eff,
         )
     }
 }

@@ -29,7 +29,7 @@ use crate::conversions::{normalize_naive_date, parse_window_pair, unwrap_eval_ma
 use crate::dataspec::PyUniverseSpec;
 use crate::factor::PyFactor;
 use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
-use crate::lab_direct::clone_truncated_in_memory_impl;
+use crate::lab_direct::clone_truncated_in_memory_detached;
 
 /// Resolve `universes` argument (`None`, `"all"`, single registered universe `str`, or
 /// `Sequence[str]`) against the Lab's registered `UniverseSpec` / `field_universes`
@@ -306,11 +306,9 @@ fn audit_truncation_callback_or_universes_for_lab(
     for (&t_star, t_iso) in norm_trunc.iter().zip(trunc_isos.iter()) {
         let t0 = Instant::now();
 
-        // Construct physically truncated child lab via `AlfarsLab::clone_truncated_in_memory`.
-        let trunc_py_lab = {
-            let guard = checked_lab(&inner_arc)?;
-            clone_truncated_in_memory_impl(&guard, t_star)?
-        };
+        // Construct physically truncated child lab with the GIL released so in-process
+        // Python HTTP sources (e.g. ClickHouse mocks) cannot deadlock (`AF-147`).
+        let trunc_py_lab = clone_truncated_in_memory_detached(py, &inner_arc, t_star)?;
         let trunc_lab: Bound<'_, PyAny> = Bound::new(py, trunc_py_lab)?.into_any();
 
         // Configure child lab, invoke callback and/or universes, ALWAYS closing child lab.

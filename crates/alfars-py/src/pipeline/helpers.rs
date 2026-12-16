@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use chrono::{Datelike, NaiveDate};
 use numpy::PyReadonlyArray2;
-use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyFileNotFoundError, PyMemoryError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDate, PyDict, PyFloat, PyInt, PyList, PyModule, PyString};
 use serde_json::{Map, Value};
@@ -283,6 +285,11 @@ fn map_data_error(e: DataError) -> PyErr {
     match e {
         DataError::VisibilityBreach { reason } => LookaheadError::new_err(reason),
         DataError::Contract { detail } => PyValueError::new_err(detail),
+        DataError::Storage { reason, .. }
+            if reason.contains("does not exist") || reason.contains("FileNotFound:") =>
+        {
+            PyFileNotFoundError::new_err(reason)
+        }
         other => PyRuntimeError::new_err(format!("{other:?}")),
     }
 }

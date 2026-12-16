@@ -234,7 +234,7 @@ pub(crate) fn run_pipeline_for_lab(
                 py_type_name(pipeline_obj)
             ))
         })?;
-    let pipeline_clone = pipeline_ref.clone();
+    let mut pipeline_clone = pipeline_ref.clone();
     drop(pipeline_ref);
 
     let fit_win_nd = opt_window_to_naive_pair(fit_window, "fit_window")?;
@@ -272,10 +272,22 @@ pub(crate) fn run_pipeline_for_lab(
 
     let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
     let inner_arc = Arc::clone(&py_lab_ref.inner);
+    let default_execution = py_lab_ref
+        .session
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("session lock poisoned"))?
+        .default_execution
+        .clone();
     let record_ledger_active = checked_lab(&inner_arc)
         .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
         .unwrap_or(false);
     drop(py_lab_ref);
+
+    if pipeline_clone.spec.execution.is_none()
+        && let Some(def_exec) = default_execution
+    {
+        pipeline_clone.spec.execution = Some(def_exec);
+    }
 
     let fingerprint_override = if run_backtest && record_ledger_active {
         Some(pipeline_clone.fingerprint(py)?)
@@ -384,6 +396,12 @@ pub(crate) fn run_pipelines_for_lab(
 
     let py_lab_ref = lab.extract::<PyRef<'_, PyLab>>()?;
     let inner_arc = Arc::clone(&py_lab_ref.inner);
+    let default_execution = py_lab_ref
+        .session
+        .lock()
+        .map_err(|_| PyRuntimeError::new_err("session lock poisoned"))?
+        .default_execution
+        .clone();
     let record_ledger_active = checked_lab(&inner_arc)
         .map(|g| g.trial_ledger_mode() == alfars_lab::TrialLedgerMode::Record)
         .unwrap_or(false);
@@ -416,8 +434,13 @@ pub(crate) fn run_pipelines_for_lab(
                 py_type_name(&obj)
             ))
         })?;
-        let p_clone = p_ref.clone();
+        let mut p_clone = p_ref.clone();
         drop(p_ref);
+        if p_clone.spec.execution.is_none()
+            && let Some(ref def_exec) = default_execution
+        {
+            p_clone.spec.execution = Some(def_exec.clone());
+        }
         for dto in &p_clone.spec.universes {
             if seen_univs.insert(dto.name.clone()) {
                 all_univ_dtos.push(dto.clone());

@@ -26,7 +26,9 @@ pub(super) fn map_data_err(e: DataError) -> PyErr {
     match e {
         DataError::VisibilityBreach { reason } => crate::LookaheadError::new_err(reason),
         DataError::Contract { detail } => PyValueError::new_err(detail),
-        DataError::Storage { reason, .. } if reason.contains("does not exist") => {
+        DataError::Storage { reason, .. }
+            if reason.contains("does not exist") || reason.contains("FileNotFound:") =>
+        {
             PyFileNotFoundError::new_err(reason)
         }
         other => PyRuntimeError::new_err(format!("{other:?}")),

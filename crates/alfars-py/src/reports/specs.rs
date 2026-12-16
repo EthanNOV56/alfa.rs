@@ -638,19 +638,37 @@ impl PyExecutionSpec {
 
     fn __repr__(&self) -> String {
         let s = &self.inner;
+        let fmt_opt_str = |opt: &Option<String>| match opt {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
+        let fmt_bool = |b: bool| if b { "True" } else { "False" };
+        let lot_size = match s.lot_size {
+            Some(v) => v.to_string(),
+            None => "None".to_string(),
+        };
+        let mult = match &s.contract_multiplier {
+            None => "None".to_string(),
+            Some(alfars_lab::ContractMultiplierSpec::Scalar(v)) => format!("{v}"),
+            Some(alfars_lab::ContractMultiplierSpec::Field(f)) => format!("{f:?}"),
+            Some(alfars_lab::ContractMultiplierSpec::Map(m)) => {
+                let items: Vec<String> = m.iter().map(|(k, v)| format!("{k:?}: {v}")).collect();
+                format!("{{{}}}", items.join(", "))
+            }
+        };
         format!(
-            "ExecutionSpec(tier={:?}, sizing={:?}, execution={:?}, fee_schedule={:?}, booksize={}, allow_cash={}, limit_rule={:?}, lot_size={:?}, lot_rounding={:?}, extra_lag_sessions={}, contract_multiplier={:?}, min_commission={})",
+            "ExecutionSpec(tier={:?}, sizing={}, execution={:?}, fee_schedule={}, booksize={}, allow_cash={}, limit_rule={:?}, lot_size={}, lot_rounding={:?}, extra_lag_sessions={}, contract_multiplier={}, min_commission={})",
             s.tier,
-            s.sizing,
+            fmt_opt_str(&s.sizing),
             s.execution,
-            s.fee_schedule,
+            fmt_opt_str(&s.fee_schedule),
             s.booksize,
-            s.allow_cash,
+            fmt_bool(s.allow_cash),
             s.limit_rule,
-            s.lot_size,
+            lot_size,
             s.lot_rounding,
             s.extra_lag_sessions,
-            s.contract_multiplier,
+            mult,
             s.min_commission,
         )
     }

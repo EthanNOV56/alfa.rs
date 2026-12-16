@@ -171,6 +171,9 @@ pub struct ResearchOptSpec {
     pub group_neutral: bool,
     pub max_group_weight: Option<f64>,
     pub style_exprs: Vec<String>,
+    /// Optional per-entry labels corresponding to `style_exprs` when `styles` is provided as a mapping (`AF-023`).
+    #[serde(default)]
+    pub style_labels: Vec<String>,
     pub style_neutral: bool,
     pub style_bound_scalar: Option<f64>,
     pub style_bound_map: Option<BTreeMap<String, f64>>,
@@ -260,6 +263,7 @@ impl Default for ResearchOptSpec {
             group_neutral: false,
             max_group_weight: None,
             style_exprs: Vec::new(),
+            style_labels: Vec::new(),
             style_neutral: false,
             style_bound_scalar: None,
             style_bound_map: None,
@@ -308,6 +312,23 @@ impl ResearchOptSpec {
             || self.target_sum_by_date.is_some()
     }
 
+    /// Resolve display/lookup names for each entry in `style_exprs`, preferring explicit
+    /// mapping labels from `style_labels` and falling back to the expression string itself.
+    #[must_use]
+    pub fn resolved_style_names(&self) -> Vec<String> {
+        self.style_exprs
+            .iter()
+            .enumerate()
+            .map(|(idx, expr)| {
+                self.style_labels
+                    .get(idx)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| expr.clone())
+            })
+            .collect()
+    }
+
     /// Normalize canonical fields in place (e.g. `YYYYMMDD` -> `YYYY-MM-DD` for `rebalance_anchor`).
     pub fn normalize(&mut self) -> Result<(), LabError> {
         if let Some(ref anchor) = self.rebalance_anchor {
@@ -339,6 +360,13 @@ impl ResearchOptSpec {
         let has_benchmark = self.has_benchmark_in_spec() || has_external_benchmark;
         let has_target_sum = self.has_explicit_target_sum() || has_external_target_sum;
         let has_styles = !self.style_exprs.is_empty() || has_external_styles;
+        if !self.style_labels.is_empty() && self.style_labels.len() != self.style_exprs.len() {
+            return Err(LabError::Internal(format!(
+                "BookSpec.style_labels length {} must match style_exprs length {}",
+                self.style_labels.len(),
+                self.style_exprs.len()
+            )));
+        }
 
         match self.solver {
             ResearchOptSolver::Kkt => {

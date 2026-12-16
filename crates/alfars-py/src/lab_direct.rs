@@ -26,7 +26,7 @@ use alfars_lab::{AlfarsLab, InMemoryLabState};
 use super::arrow_bridge::py_to_record_batch;
 use super::conversions::{lab_err, normalize_naive_date};
 use super::dataspec::PyDataSpec;
-use super::lab::{LabSessionState, PyLab, checked_lab};
+use super::lab::{DetachedLabError, LabSessionState, PyLab, checked_lab, checked_lab_detached};
 
 fn lab_data_range_naive(lab: &AlfarsLab) -> Option<(NaiveDate, NaiveDate)> {
     lab.data_range().and_then(|dr| {
@@ -159,7 +159,9 @@ fn map_data_err(e: DataError) -> PyErr {
         DataError::VisibilityBreach { reason } => crate::LookaheadError::new_err(reason),
         DataError::Contract { detail } => PyValueError::new_err(detail),
         DataError::UnknownReference { key, .. } => PyValueError::new_err(key),
-        DataError::Storage { reason, .. } if reason.contains("does not exist") => {
+        DataError::Storage { reason, .. }
+            if reason.contains("does not exist") || reason.contains("FileNotFound:") =>
+        {
             PyFileNotFoundError::new_err(reason)
         }
         other => PyRuntimeError::new_err(format!("{other:?}")),
@@ -168,7 +170,9 @@ fn map_data_err(e: DataError) -> PyErr {
 
 fn map_direct_lab_err(e: alfars_lab::LabError) -> PyErr {
     match &e {
-        alfars_lab::LabError::Internal(msg) if msg.contains("does not exist") => {
+        alfars_lab::LabError::Internal(msg)
+            if msg.contains("does not exist") || msg.contains("FileNotFound:") =>
+        {
             PyFileNotFoundError::new_err(msg.clone())
         }
         alfars_lab::LabError::Internal(msg)
@@ -685,14 +689,23 @@ pub(super) fn attach_sidecar_direct_impl(
 }
 
 /// Clone an in-memory direct-booted Lab physically truncated at `date <= t_star`
-/// completely in memory via `AlfarsLab::clone_truncated_in_memory`.
-pub(super) fn clone_truncated_in_memory_impl(
-    lab: &AlfarsLab,
+/// completely in memory via `AlfarsLab::clone_truncated_in_memory`, releasing the
+/// Python GIL via `py.detach` so in-process HTTP servers (e.g. local ClickHouse mocks)
+/// cannot deadlock while preserving the `DetachedLabError` AB-BA lock-order invariant.
+pub(super) fn clone_truncated_in_memory_detached(
+    py: Python<'_>,
+    lab_mutex: &Arc<Mutex<AlfarsLab>>,
     t_star: NaiveDate,
 ) -> Result<PyLab, PyErr> {
-    let (trunc_lab, eff_session_range) = lab
-        .clone_truncated_in_memory(t_star)
-        .map_err(map_direct_lab_err)?;
+    let inner_arc = Arc::clone(lab_mutex);
+    let (trunc_lab, eff_session_range) = py
+        .detach(move || {
+            let guard = checked_lab_detached(&inner_arc)?;
+            guard
+                .clone_truncated_in_memory(t_star)
+                .map_err(DetachedLabError::Lab)
+        })
+        .map_err(|err| err.into_py_err(map_direct_lab_err))?;
     let session = LabSessionState {
         data_range: eff_session_range,
         ..LabSessionState::default()

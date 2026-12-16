@@ -168,16 +168,30 @@ impl PyLivePrediction {
 
     fn __repr__(&self) -> String {
         let n_fin = self.inner.signal.iter().filter(|v| v.is_finite()).count();
+        let has_weights = if self.inner.target_weights.is_some() {
+            "True"
+        } else {
+            "False"
+        };
+        let solver_status = match self.inner.solver_status.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
+        let is_rebalance = match self.inner.is_rebalance_day {
+            Some(true) => "True",
+            Some(false) => "False",
+            None => "None",
+        };
         format!(
-            "LivePrediction(as_of_date={:?}, for_execution_session={:?}, lag_sessions={}, symbols={}, finite_signals={}, has_weights={}, solver_status={:?}, is_rebalance_day={:?})",
+            "LivePrediction(as_of_date={:?}, for_execution_session={:?}, lag_sessions={}, symbols={}, finite_signals={}, has_weights={}, solver_status={}, is_rebalance_day={})",
             self.inner.as_of_date,
             self.inner.for_execution_session,
             self.inner.lag_sessions,
             self.inner.symbols.len(),
             n_fin,
-            self.inner.target_weights.is_some(),
-            self.inner.solver_status,
-            self.inner.is_rebalance_day,
+            has_weights,
+            solver_status,
+            is_rebalance,
         )
     }
 }

@@ -258,9 +258,12 @@ impl PyQuantileReport {
             .get_item("execution")?
             .and_then(|v| v.extract::<String>().ok())
             .unwrap_or_else(|| "unknown".to_string());
-        let oos = self._oos_start.clone();
+        let oos = match self._oos_start.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         Ok(format!(
-            "QuantileReport(execution={exec:?}, keys={}, oos_start={oos:?})",
+            "QuantileReport(execution={exec:?}, keys={}, oos_start={oos})",
             dict.len()
         ))
     }

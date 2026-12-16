@@ -11,7 +11,7 @@ use crate::declarative_warehouse::{
     PyDeclarativeFactorRecord, PyFactorCandidate, PyFactorReservation, PyFactorWarehouseConfig,
     UNBOUND_WAREHOUSE_MSG, alias_record_to_py_candidate, extract_declarative_candidate,
     map_warehouse_err, parse_freshness_filter, parse_lifecycle_filter, parse_opt_iso_date,
-    parse_opt_role,
+    parse_opt_role, resolve_default_freshness,
 };
 use crate::lab::{PyLab, checked_lab};
 
@@ -246,7 +246,7 @@ pub(super) fn aliases_impl(
 }
 
 pub(super) struct ListFactorsArgs<'a> {
-    pub(super) status: &'a str,
+    pub(super) status: Option<&'a str>,
     pub(super) freshness: Option<&'a str>,
     pub(super) family_id: Option<String>,
     pub(super) tags: Option<Vec<String>>,
@@ -273,13 +273,8 @@ pub(super) fn list_impl(
         pillar,
         search,
     } = args;
-    let eff_freshness = match freshness {
-        Some(f) => f,
-        None => match status {
-            "rejected" | "invalidated" | "retired" | "any" => "any",
-            _ => "valid",
-        },
-    };
+    let eff_status = status.unwrap_or("any").trim();
+    let eff_freshness = resolve_default_freshness(eff_status, freshness);
     let lab_ref = lab_py.borrow(py);
     let has_decl = {
         let lab = checked_lab(&lab_ref.inner)?;
@@ -288,7 +283,7 @@ pub(super) fn list_impl(
     if !has_decl {
         return Err(PyRuntimeError::new_err(UNBOUND_WAREHOUSE_MSG));
     }
-    parse_lifecycle_filter(status)?;
+    parse_lifecycle_filter(eff_status)?;
     parse_freshness_filter(eff_freshness)?;
     let parsed_role = parse_opt_role(role)?;
     let mut norm_tags = tags.unwrap_or_default();
@@ -310,7 +305,7 @@ pub(super) fn list_impl(
     let cfg = wh.config().clone();
     let page = wh
         .list_filtered(
-            status,
+            eff_status,
             eff_freshness,
             family_id.as_deref(),
             tags_opt,

@@ -570,7 +570,7 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     let lab_instance_id = py_lab.instance_id;
     let inner_arc = Arc::clone(&py_lab.inner);
     let in_memory_state = py_lab.clone_in_memory_state();
-    let (sess_data_range, sess_default_mask, univ_digest) = {
+    let (sess_data_range, sess_default_mask, sess_default_execution, univ_digest) = {
         let sess = py_lab
             .session
             .lock()
@@ -588,9 +588,17 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
             u_parts.push(serde_json::json!(["field", k, f]));
         }
         let digest = canonical_sha256_prefix16(&Value::Array(u_parts));
-        (sess.data_range, dm, digest)
+        (sess.data_range, dm, sess.default_execution.clone(), digest)
     };
     drop(py_lab);
+
+    let eff_exec_override = exec_override.or_else(|| {
+        if spec.execution.is_none() {
+            sess_default_execution
+        } else {
+            None
+        }
+    });
 
     let mem_table_gen = in_memory_state.as_ref().map_or(0, |s| s.table_generation);
     let routing_table = in_memory_state.as_ref().map(|s| RoutingTableInput {
@@ -609,7 +617,7 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
         lot_rounding: lot_rounding.map(ToString::to_string),
         sell_before_buy,
         refit_mode: parsed_refit_mode,
-        execution: exec_override,
+        execution: eff_exec_override,
         matching_symbol_field: matching_symbol_field.map(ToString::to_string),
         optimizer: pipe_opt,
         external_factors: ext_factors,
@@ -769,7 +777,7 @@ pub(crate) fn audit_parity_for_lab<'py>(
             g.in_memory_state().map_or(0, |s| s.table_generation),
         )
     };
-    let (sess_data_range, sess_default_mask, univ_digest) = {
+    let (sess_data_range, sess_default_mask, sess_default_execution, univ_digest) = {
         let sess = py_lab
             .session
             .lock()
@@ -787,9 +795,17 @@ pub(crate) fn audit_parity_for_lab<'py>(
             u_parts.push(serde_json::json!(["field", k, f]));
         }
         let digest = canonical_sha256_prefix16(&Value::Array(u_parts));
-        (sess.data_range, dm, digest)
+        (sess.data_range, dm, sess.default_execution.clone(), digest)
     };
     drop(py_lab);
+
+    let eff_exec_override = exec_override.or_else(|| {
+        if pipe_clone.spec.execution.is_none() {
+            sess_default_execution
+        } else {
+            None
+        }
+    });
 
     let fingerprint_override = if record_ledger_active {
         Some(pipe_clone.fingerprint(py)?)
@@ -804,7 +820,7 @@ pub(crate) fn audit_parity_for_lab<'py>(
         lot_rounding: parsed_lot_rounding,
         sell_before_buy,
         refit_mode: parsed_refit_mode,
-        execution_override: exec_override,
+        execution_override: eff_exec_override,
         max_threads,
         default_mask: sess_default_mask.clone(),
         optimizer: opt_cfg,

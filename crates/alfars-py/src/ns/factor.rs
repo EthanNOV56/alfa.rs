@@ -628,10 +628,10 @@ impl PyFactorNS {
     /// ``pillar``, and free-text ``search``.
     ///
     /// When ``freshness`` is ``None`` (default), resolves to ``"valid"`` when ``status == "registered"``
-    /// and ``"any"`` for terminal/aggregate statuses (``"rejected"``, ``"invalidated"``, ``"retired"``, ``"any"``)
-    /// (AF-122).
+    /// and ``"any"`` for terminal/aggregate statuses (``"rejected"``, ``"invalidated"``, ``"retired"``,
+    /// ``"any"``, or ``None``).
     #[pyo3(signature = (
-        status="registered",
+        status=Some("registered"),
         freshness=None,
         family_id=None,
         tags=None,
@@ -649,7 +649,7 @@ impl PyFactorNS {
     fn list(
         &self,
         py: Python<'_>,
-        status: &str,
+        status: Option<&str>,
         freshness: Option<&str>,
         family_id: Option<String>,
         tags: Option<Vec<String>>,

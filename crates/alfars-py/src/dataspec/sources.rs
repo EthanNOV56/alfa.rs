@@ -19,7 +19,17 @@ use super::extract::{
 };
 use crate::conversions::expand_tilde;
 
-/// Named declarative PIT universe specification with optional base, exclusions, and liquidity filter.
+/// Named declarative point-in-time (PIT) universe predicate (`UniverseSpec(name, expr, parent=None, description=None)`).
+///
+/// Parameters:
+/// - ``name``: Unique registered universe name (usable directly as a causal ``1.0 / 0.0`` predicate
+///   in factor expressions, ``BookSpec(mask=...)``, and ``where(U_hold, cap, 0.0)``).
+/// - ``expr``: Causal boolean/numeric DSL expression defining membership on each trading session.
+/// - ``parent``: Optional parent universe name intersected via logical AND (hierarchical universes).
+/// - ``description``: Optional human-readable description recorded in metadata and serialized JSON.
+///
+/// Exposes a deterministic ``fingerprint`` and round-trips losslessly via ``to_dict``/``from_dict``
+/// and ``to_json``/``from_json``.
 #[pyclass(name = "UniverseSpec", from_py_object, frozen)]
 #[derive(Debug, Clone)]
 pub(crate) struct PyUniverseSpec {
@@ -148,15 +158,32 @@ impl PyUniverseSpec {
     }
 
     fn __repr__(&self) -> String {
+        let parent = match self.inner.parent.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
+        let description = match self.inner.description.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         format!(
-            "UniverseSpec(name={:?}, expr={:?}, parent={:?}, description={:?})",
-            self.inner.name, self.inner.expr, self.inner.parent, self.inner.description
+            "UniverseSpec(name={:?}, expr={:?}, parent={}, description={})",
+            self.inner.name, self.inner.expr, parent, description
         )
     }
 }
 
-/// Exchange intraday session clock controlling lunch-break resets and cross-midnight
-/// `trading_day` rollover (`"cn_equity"`, `"cn_futures"`, `"utc_24x7"`, or `"custom"`).
+/// Exchange intraday session clock controlling lunch-break resets and cross-midnight ``trading_day`` rollover.
+///
+/// Supported presets and custom mode:
+/// - ``"cn_equity"``: China A-share & convertible bond sessions (``09:30-11:30``, ``13:00-15:00``)
+///   with lunch-break resets and no overnight rollover.
+/// - ``"cn_futures"``: China commodity/financial futures sessions with night-session rollover
+///   (bars at ``>=20:00`` local time, i.e. ``night_rollover_sec=72000``, are attributed to the next
+///   trading day ``T+1``; night ``20:00-02:30``, morning ``09:00-11:30``, afternoon ``13:30-15:00``).
+/// - ``"utc_24x7"``: Continuous 24/7 UTC session clock with no intraday breaks or rollover.
+/// - ``"custom"``: User-defined ``sessions=[(start_sec, end_sec), ...]`` (seconds since midnight in
+///   ``0..86400``) and optional ``night_rollover_sec``.
 #[pyclass(name = "SessionClock", from_py_object, frozen)]
 #[derive(Debug, Clone)]
 pub(crate) struct PySessionClock {
@@ -305,14 +332,30 @@ impl PySessionClock {
             SessionClock::Custom {
                 sessions,
                 night_rollover_sec,
-            } => format!(
-                "SessionClock('custom', sessions={sessions:?}, night_rollover_sec={night_rollover_sec:?})"
-            ),
+            } => {
+                let rollover = match night_rollover_sec {
+                    Some(v) => v.to_string(),
+                    None => "None".to_string(),
+                };
+                format!(
+                    "SessionClock('custom', sessions={sessions:?}, night_rollover_sec={rollover})"
+                )
+            }
         }
     }
 }
 
-/// Declarative primary or sidecar tabular market data source (`Parquet`, DataFrame, or Hive tree).
+/// Declarative primary or sidecar tabular market data source for ``DataSpec`` and intraday matching.
+///
+/// Supports local Parquet files, Hive-partitioned directory trees, explicit file lists/globs,
+/// in-memory DataFrames (Polars, PyArrow, DuckDB, Pandas via Arrow PyCapsule), and read-only
+/// ClickHouse tables constructed via ``TableSource.from_clickhouse(...)``.
+///
+/// Key attributes:
+/// - ``key`` / ``date_col``: Instrument identifier and trade-date column names (defaults ``"ts_code"``, ``"trade_date"``).
+/// - ``partition_keys`` / ``glob``: Optional Hive partition discovery keys and filename glob filter.
+/// - ``frequency``: Optional bar/tick frequency (``"1d"``, ``"1h"``, ``"8h"``, ``"30m"``, ``"15m"``, ``"5m"``, ``"1m"``, ``"tick"``).
+/// - ``timestamp_col`` / ``session_clock``: Intraday timestamp column and ``SessionClock`` for session alignment and rollover.
 #[pyclass(name = "TableSource", from_py_object, frozen)]
 #[derive(Clone)]
 pub(crate) struct PyTableSource {
@@ -389,12 +432,27 @@ impl PyTableSource {
         })
     }
 
-    /// Construct a pure declarative, read-only ClickHouse `TableSource` (`AF-147`).
+    /// Construct a pure declarative, read-only ClickHouse ``TableSource``.
     ///
-    /// Zero raw SQL is exposed: table/column/order identifiers and optional row-level `where`
-    /// predicates are eagerly validated before internal SQL construction, every HTTP query
-    /// enforces `readonly=1`, and credentials/URLs are resolved solely from environment variables
-    /// (never serialized into canonical JSON, fingerprints, or cache keys).
+    /// Read-only safety guarantees:
+    /// - Zero raw SQL is exposed: table, column, and order identifiers plus optional row-level ``where``
+    ///   predicates are eagerly validated against a strict safe subset before internal SQL generation.
+    /// - Every HTTP request enforces ``readonly=1``; endpoint URL and credentials are resolved solely
+    ///   from environment variables (``url_env``, ``user_env``, ``password_env``, ``database_env``) and
+    ///   never serialized into JSON, fingerprints, or cache keys.
+    ///
+    /// Key parameters:
+    /// - ``table``: ClickHouse table name (optionally ``database.table``).
+    /// - ``date_col`` / ``symbol_col`` (or ``key`` / ``key_col``): Date and instrument key columns.
+    /// - ``columns`` / ``where`` / ``final_`` / ``dedup_order_by``: Declarative column projection,
+    ///   safe row-level filter predicate, ``FINAL`` modifier, and ReplacingMergeTree deduplication key.
+    /// - ``date_format``: Storage format of ``date_col`` for partition-pruning-safe pushdown:
+    ///   ``"auto"`` (infer from ClickHouse column type), ``"date"`` (``Date``/``Date32``),
+    ///   ``"ymd_int"`` (integer ``YYYYMMDD``), ``"ymd_str"`` (string ``YYYYMMDD``),
+    ///   ``"ymd_iso"`` (ISO ``YYYY-MM-DD``), or ``"datetime"`` (``DateTime``/``DateTime64``).
+    /// - ``cache_dir`` / ``timeout_secs`` / ``max_rows`` / ``date_tz``: Optional local Parquet cache,
+    ///   HTTP timeout, row safety cap, and timezone for date boundaries.
+    /// - ``frequency`` / ``timestamp_col`` / ``session_clock``: Intraday metadata when querying bars/ticks.
     #[classmethod]
     #[pyo3(signature = (
         table,
@@ -596,14 +654,25 @@ impl PyTableSource {
     }
 
     fn __repr__(&self) -> String {
+        let path_repr = match &self.inner.source {
+            SourceRef::ClickHouse(spec) => format!("{:?}", format!("clickhouse://{}", spec.table)),
+            _ => self.inner.source.to_json_repr().to_string(),
+        };
+        let partition_keys = match &self.inner.partition_keys {
+            Some(ks) => format!("{ks:?}"),
+            None => "None".to_string(),
+        };
+        let frequency = match self.inner.frequency.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
+        let timestamp_col = match self.inner.timestamp_col.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         format!(
-            "TableSource(path={}, key={:?}, date_col={:?}, partition_keys={:?}, frequency={:?}, timestamp_col={:?})",
-            self.inner.source.to_json_repr(),
-            self.inner.key,
-            self.inner.date_col,
-            self.inner.partition_keys,
-            self.inner.frequency,
-            self.inner.timestamp_col,
+            "TableSource(path={path_repr}, key={:?}, date_col={:?}, partition_keys={partition_keys}, frequency={frequency}, timestamp_col={timestamp_col})",
+            self.inner.key, self.inner.date_col,
         )
     }
 }

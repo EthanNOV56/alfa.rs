@@ -497,9 +497,10 @@ pub(super) fn prepare_opt_context(
     };
 
     let mut style_planes = Vec::new();
-    for expr in &spec.style_exprs {
+    let style_expr_names = spec.resolved_style_names();
+    for (expr, label) in spec.style_exprs.iter().zip(style_expr_names) {
         let lagged = resolve_expr_plane(lab, expr)?;
-        style_planes.push((expr.clone(), lagged));
+        style_planes.push((label, lagged));
     }
     for sp in &extras.style_planes {
         let aligned = align_lagged_plane(sp, dates, instruments, "style")?;

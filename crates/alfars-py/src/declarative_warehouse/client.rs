@@ -331,7 +331,7 @@ impl PyFactorWarehouse {
         after_release_id: Option<String>,
         limit: usize,
     ) -> PyResult<PyDeclarativeFactorPage> {
-        let eff_status = status.unwrap_or("any");
+        let eff_status = status.unwrap_or("any").trim();
         let eff_freshness = resolve_default_freshness(eff_status, freshness);
         parse_lifecycle_filter(eff_status)?;
         parse_freshness_filter(eff_freshness)?;

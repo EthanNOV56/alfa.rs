@@ -12,6 +12,7 @@ use alfars_lab::pipeline::runner::{
     default_online_expert_pipeline_spec, validate_online_expert_spec,
 };
 use alfars_lab::pipeline::{BlendSpec, BlendWeights, OnlineExpertPipelineSpec};
+use alfars_strat::{MissingPolicy, PreviewMethod};
 
 use super::helpers::{extract_opt_blend_weights, extract_opt_str_vec, mapping_entries};
 use crate::conversions::lab_err;
@@ -263,6 +264,16 @@ impl PyOnlineExpertSpec {
     }
 }
 
+fn validate_blend_spec_enums(spec: &BlendSpec) -> PyResult<()> {
+    PreviewMethod::parse(&spec.method)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    MissingPolicy::parse(&spec.missing_policy)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    Ok(())
+}
+
 /// Declarative signal blending specification for `lab.strat.preview(...)` and `Pipeline(blend=...)`.
 ///
 /// Supports `equal_weight`, `rank_average`, `zscore_average`, and `rank_gauss_average` with positional or named weights.
@@ -287,14 +298,14 @@ impl PyBlendSpec {
         mask: Option<String>,
         missing_policy: &str,
     ) -> PyResult<Self> {
-        Ok(Self {
-            inner: BlendSpec {
-                method: method.to_string(),
-                weights: extract_opt_blend_weights(weights)?,
-                mask,
-                missing_policy: missing_policy.to_string(),
-            },
-        })
+        let inner = BlendSpec {
+            method: method.to_string(),
+            weights: extract_opt_blend_weights(weights)?,
+            mask,
+            missing_policy: missing_policy.to_string(),
+        };
+        validate_blend_spec_enums(&inner)?;
+        Ok(Self { inner })
     }
 
     #[getter]
@@ -359,14 +370,14 @@ impl PyBlendSpec {
                 _ => {}
             }
         }
-        Ok(Self {
-            inner: BlendSpec {
-                method,
-                weights,
-                mask,
-                missing_policy,
-            },
-        })
+        let inner = BlendSpec {
+            method,
+            weights,
+            mask,
+            missing_policy,
+        };
+        validate_blend_spec_enums(&inner)?;
+        Ok(Self { inner })
     }
 
     fn __richcmp__(
@@ -394,9 +405,21 @@ impl PyBlendSpec {
     }
 
     fn __repr__(&self) -> String {
+        let weights = match &self.inner.weights {
+            None => "None".to_string(),
+            Some(BlendWeights::Positional(v)) => format!("{v:?}"),
+            Some(BlendWeights::Named(m)) => {
+                let items: Vec<String> = m.iter().map(|(k, v)| format!("{k:?}: {v}")).collect();
+                format!("{{{}}}", items.join(", "))
+            }
+        };
+        let mask = match self.inner.mask.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         format!(
-            "BlendSpec(method={:?}, weights={:?}, mask={:?}, missing_policy={:?})",
-            self.inner.method, self.inner.weights, self.inner.mask, self.inner.missing_policy,
+            "BlendSpec(method={:?}, weights={}, mask={}, missing_policy={:?})",
+            self.inner.method, weights, mask, self.inner.missing_policy,
         )
     }
 }

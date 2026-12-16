@@ -331,8 +331,17 @@ class FactorNS:
     ) -> list[FactorCandidate]: ...
     def list(
         self,
-        status: str = "registered",
-        freshness: str | None = None,
+        status: Literal[
+            "registered",
+            "rejected",
+            "invalidated",
+            "retired",
+            "sandbox",
+            "candidate",
+            "any",
+        ]
+        | None = "registered",
+        freshness: Literal["valid", "due", "invalid", "any"] | None = None,
         family_id: str | None = None,
         tags: list[str] | None = None,
         after_release_id: str | None = None,
@@ -1773,14 +1782,38 @@ class ClarabelSolverDeclaration:
     def max_iterations(self) -> int: ...
 
 class BookSpec:
-    """Portfolio optimization specification.
+    """Reusable single-sleeve book construction & portfolio optimization specification.
 
-    Notes:
-    - ``turnover_l1`` is evaluated in the same units as cross-sectional alpha (scales with alpha sigma).
+    Objective conventions (exact 1/2 quadratic scaling):
+    - ``solver="kkt"``: ``min (gamma/2) * ||w||_2^2 - alpha^T w + turnover_l1 * ||w - w_prev||_1``
+      subject to ``lb <= w <= ub``, ``sum(w) = target_sum``, group caps with glidepath, and
+      hard 1-way turnover cap (``max_turnover_1way``).
+    - ``solver="qp"`` (Clarabel): ``min (risk_aversion/2) * (w - w_b)^T Sigma (w - w_b)
+      + (regularization_l2/2) * ||w - w_b||_2^2 + (turnover_l2/2) * ||w - w_prev||_2^2
+      - alpha^T w + turnover_l1 * ||w - w_prev||_1`` subject to ``mode`` (``"long_only"``,
+      ``"market_neutral"``, or ``"signed"``), optional group/style neutrality or bands,
+      active-risk & ``max_active_weight`` around ``benchmark_weights`` (including
+      ``"equal_weight"``), ``net_bounds``, gross limits, and turnover caps.
+    - ``solver="erc"`` / ``"risk_budget"``: long-only equal-risk-contribution or risk-budgeting
+      portfolio matching ``risk_budgets`` (including ``"equal"`` / ``"equal_group"``) or
+      ``group_risk_budgets`` under ``covariance="diagonal"|"ledoit_wolf"|"sample"|"ewma"``.
+
+    Covariance (``Sigma``) & scaling notes:
+    - ``Sigma`` is estimated in **daily return variance** units (typically ``~1e-4`` to ``5e-4``,
+      daily vol ~1%–2%), whereas ``alpha_transform="rank"`` / ``"zscore_clip"`` produces
+      dimensionless ``O(1)`` alpha scores. Scale ``risk_aversion`` accordingly (e.g. ``1e3``–``1e5``
+      for ``O(1)`` alpha vs ``1``–``20`` for daily expected return alpha ``~1e-3``).
+      ``turnover_l1`` is evaluated in alpha units.
+    - ``covariance="ewma"`` uses ``cov_halflife`` (sessions) and variance-preserving diagonal
+      shrinkage ``cov_diag_shrink``.
+
+    Rebalancing & hysteresis:
     - Entry/hold hysteresis: pair ``mask="U_entry"`` + ``disqualified_policy="hold"`` with a dynamic
       ``max_weight="where(U_hold, cap, 0.0)"`` (or ``max_weight="where(in_universe('U_hold'), cap, 0.0)"``)
       so registered ``UniverseSpec`` names resolve directly as causal ``1.0 / 0.0`` predicates, held
       assets stay capped by ``max_weight``, and ``!U_hold`` immediately force-exits via ``max_weight == 0.0``.
+    - Cadence & drift: ``rebalance_every`` (aligned to ``rebalance_anchor``), ``drift_band``, and
+      ``max_hold_days`` control rebalance timing.
     """
     def __init__(
         self,
@@ -1860,7 +1893,7 @@ class BookSpec:
     @property
     def min_weight(self) -> float | None: ...
     @property
-    def gross_limit(self) -> object | None: ...
+    def gross_limit(self) -> float | str | list[float] | dict[str, float] | None: ...
     @property
     def aum(self) -> float | None: ...
     @property
@@ -1876,7 +1909,7 @@ class BookSpec:
     @property
     def min_pos_weight(self) -> float: ...
     @property
-    def target_sum(self) -> object | None: ...
+    def target_sum(self) -> float | str | list[float] | dict[str, float] | None: ...
     @property
     def rebalance_every(self) -> int: ...
     @property
@@ -1896,7 +1929,7 @@ class BookSpec:
     @property
     def solver_max_iter(self) -> int: ...
     @property
-    def benchmark_weights(self) -> object | None: ...
+    def benchmark_weights(self) -> str | list[float] | None: ...
     @property
     def active_risk(self) -> bool | None: ...
     @property
@@ -1904,13 +1937,13 @@ class BookSpec:
     @property
     def net_bounds(self) -> tuple[float, float] | None: ...
     @property
-    def risk_budgets(self) -> object | None: ...
+    def risk_budgets(self) -> str | dict[str, float] | list[float] | None: ...
     @property
     def group_risk_budgets(self) -> dict[str, float] | None: ...
     def with_mask(self, mask: str | Factor | None) -> BookSpec: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
-    def from_dict(cls, data: dict[str, object]) -> BookSpec: ...
+    def from_dict(cls, data: Mapping[str, object]) -> BookSpec: ...
 
 class OptResult:
     @property
@@ -2589,7 +2622,16 @@ class EpochView:
 class LinearSpec:
     def __init__(
         self,
-        model: str = "lasso_cv",
+        model: Literal[
+            "ols",
+            "ridge",
+            "ridge_cv",
+            "lasso",
+            "lasso_cv",
+            "elastic_net",
+            "elastic_net_cv",
+            "equal_weight",
+        ] = "lasso_cv",
         label: str | None = "cs_rank_gauss(fwd_ret(vwap, 5))",
         mask: str | None = None,
         cadence_days: int = 20,
@@ -2604,7 +2646,7 @@ class LinearSpec:
         fit_intercept: bool = False,
         l1_normalize: bool = False,
         feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "cs_rank",
-        impute: str = "zero",
+        impute: Literal["zero", "median", "drop"] = "zero",
         post_zscore: bool = False,
         features: tuple[str, ...] | None = None,
         weights: Mapping[str, float] | Sequence[float] | None = None,
@@ -2666,11 +2708,11 @@ class LgbmSpec:
         mask: str | None = None,
         cadence_days: int = 20,
         n_estimators: int = 64,
-        fit_mode: str = "expanding",
+        fit_mode: Literal["expanding", "rolling"] = "expanding",
         rolling_window_days: int | None = None,
         purge_gap: int | None = None,
         lgbm_params: Mapping[str, object] | None = None,
-        feature_transform: str = "none",
+        feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "none",
         post_zscore: bool = False,
         include_model_text: bool = False,
         features: tuple[str, ...] | None = None,
@@ -2720,7 +2762,7 @@ class OnlineExpertSpec:
         mask: str | None = None,
         purge_gap: int | None = None,
         min_obs: int = 5,
-        feature_transform: str = "none",
+        feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "none",
         post_zscore: bool = False,
         features: Sequence[str] | None = None,
     ) -> None: ...
@@ -2788,10 +2830,12 @@ class OnlineExpertResult:
 class BlendSpec:
     def __init__(
         self,
-        method: str = "rank_average",
+        method: Literal[
+            "equal_weight", "rank_average", "zscore_average", "rank_gauss_average"
+        ] = "rank_average",
         weights: Sequence[float] | Mapping[str, float] | None = None,
         mask: str | None = None,
-        missing_policy: str = "renormalize",
+        missing_policy: Literal["renormalize", "zero", "drop"] = "renormalize",
     ) -> None: ...
     @property
     def method(self) -> str: ...
@@ -3022,6 +3066,13 @@ class TruncationAuditReport:
     def to_pandas(self) -> object: ...
 
 class UniverseSpec:
+    """Named declarative point-in-time (PIT) universe predicate.
+
+    Constructed as ``UniverseSpec(name, expr, parent=None, description=None)`` where ``expr``
+    is a causal DSL boolean/numeric predicate and optional ``parent`` intersects with a parent
+    universe via logical AND. Registered names resolve directly as causal ``1.0 / 0.0`` predicates
+    in expressions and ``BookSpec``.
+    """
     def __init__(
         self,
         name: str,
@@ -3047,10 +3098,18 @@ class UniverseSpec:
     def from_json(cls, payload: str) -> UniverseSpec: ...
 
 class SessionClock:
-    """Exchange intraday session clock controlling lunch-break resets and cross-midnight trading_day rollover."""
+    """Exchange intraday session clock controlling lunch-break resets and cross-midnight ``trading_day`` rollover.
+
+    Presets:
+    - ``"cn_equity"``: China A-share & convertible bond sessions (``09:30-11:30``, ``13:00-15:00``).
+    - ``"cn_futures"``: China futures with night-session rollover (``>=20:00`` local time attributed
+      to the next trading day ``T+1``, ``night_rollover_sec=72000``).
+    - ``"utc_24x7"``: Continuous 24/7 UTC session clock.
+    - ``"custom"``: User-defined ``sessions=[(start_sec, end_sec), ...]`` and optional ``night_rollover_sec``.
+    """
     def __init__(
         self,
-        name: str = "cn_equity",
+        name: Literal["cn_equity", "cn_futures", "utc_24x7", "custom"] = "cn_equity",
         *,
         sessions: Sequence[tuple[int, int]] | None = None,
         night_rollover_sec: int | None = None,
@@ -3062,12 +3121,19 @@ class SessionClock:
     @classmethod
     def utc_24x7(cls) -> SessionClock: ...
     @property
-    def name(self) -> str: ...
+    def name(self) -> Literal["cn_equity", "cn_futures", "utc_24x7", "custom"]: ...
     @property
     def night_rollover_sec(self) -> int | None: ...
     def to_dict(self) -> str | dict[str, object]: ...
 
 class TableSource:
+    """Declarative primary or sidecar tabular market data source for ``DataSpec`` and intraday matching.
+
+    Accepts Parquet files, Hive trees, explicit file lists/globs, in-memory DataFrames
+    (Polars/PyArrow/DuckDB/Pandas via Arrow PyCapsule), or read-only ClickHouse tables via
+    ``TableSource.from_clickhouse(...)``. Supports intraday metadata via ``frequency``,
+    ``timestamp_col``, and ``session_clock``.
+    """
     def __init__(
         self,
         path: str | PathLike[str] | Sequence[str | PathLike[str]] | object,
@@ -3075,7 +3141,7 @@ class TableSource:
         date_col: str = "trade_date",
         partition_keys: tuple[str, ...] | Sequence[str] | None = None,
         glob: str | None = None,
-        frequency: str | None = None,
+        frequency: Literal["1d", "1h", "8h", "30m", "15m", "5m", "1m", "tick"] | None = None,
         timestamp_col: str | None = None,
         session_clock: SessionClock | str | None = None,
     ) -> None: ...
@@ -3090,7 +3156,7 @@ class TableSource:
     @property
     def glob(self) -> str | None: ...
     @property
-    def frequency(self) -> str | None: ...
+    def frequency(self) -> Literal["1d", "1h", "8h", "30m", "15m", "5m", "1m", "tick"] | None: ...
     @property
     def timestamp_col(self) -> str | None: ...
     @property
@@ -3106,7 +3172,7 @@ class TableSource:
         where: str | None = None,
         final_: bool = False,
         dedup_order_by: str | None = None,
-        date_format: str = "auto",
+        date_format: Literal["auto", "date", "ymd_int", "ymd_str", "ymd_iso", "datetime"] = "auto",
         cache_dir: str | PathLike[str] | None = None,
         url_env: str = "ALFARS_CH_URL",
         user_env: str = "ALFARS_CH_USER",
@@ -3118,10 +3184,18 @@ class TableSource:
         key_col: str | None = None,
         key: str | None = None,
         name: str | None = None,
-        frequency: str | None = None,
+        frequency: Literal["1d", "1h", "8h", "30m", "15m", "5m", "1m", "tick"] | None = None,
         timestamp_col: str | None = None,
         session_clock: SessionClock | str | None = None,
-    ) -> TableSource: ...
+    ) -> TableSource:
+        """Construct a declarative, read-only ClickHouse ``TableSource``.
+
+        Enforces ``readonly=1`` on every HTTP query, validates identifiers and optional row-level
+        ``where`` predicates against a strict read-only safe subset (zero raw SQL), resolves URL
+        and credentials strictly from environment variables, and supports partition-pruning-safe
+        ``date_format`` modes (``"auto"``, ``"date"``, ``"ymd_int"``, ``"ymd_str"``, ``"ymd_iso"``,
+        ``"datetime"``).
+        """
     def to_dict(self) -> dict[str, object]: ...
 
 class TableJoin:
@@ -3692,14 +3766,14 @@ class TrialLedgerConfig:
         self,
         store_dir: str | PathLike[str] | None = None,
         *,
-        mode: str = "off",
+        mode: Literal["off", "readonly", "record"] = "off",
         asset_class: str = "default",
         is_val_max_date: Any | None = None,
     ) -> None: ...
     @property
     def store_dir(self) -> str: ...
     @property
-    def mode(self) -> str: ...
+    def mode(self) -> Literal["off", "readonly", "record"]: ...
     @property
     def asset_class(self) -> str: ...
     @property
@@ -3791,8 +3865,17 @@ class FactorWarehouse:
     def read_only(self) -> bool: ...
     def list(
         self,
-        status: str | None = "registered",
-        freshness: str | None = None,
+        status: Literal[
+            "registered",
+            "rejected",
+            "invalidated",
+            "retired",
+            "sandbox",
+            "candidate",
+            "any",
+        ]
+        | None = "registered",
+        freshness: Literal["valid", "due", "invalid", "any"] | None = None,
         family_id: str | None = None,
         tags: list[str] | None = None,
         role: Literal["alpha", "context"] | None = None,
@@ -3825,8 +3908,16 @@ class FactorWarehouse:
         self,
         format: Literal["markdown", "md", "html"] = "markdown",
         *,
-        status: str = "registered",
-        freshness: str = "valid",
+        status: Literal[
+            "registered",
+            "rejected",
+            "invalidated",
+            "retired",
+            "sandbox",
+            "candidate",
+            "any",
+        ] = "registered",
+        freshness: Literal["valid", "due", "invalid", "any"] = "valid",
         family_id: str | None = None,
         tags: list[str] | None = None,
         role: Literal["alpha", "context"] | None = None,
@@ -4140,7 +4231,7 @@ class DataSpec:
         custom_fields: Sequence[str] | None = None,
         allow_custom_fields: bool = True,
         post_derived: Mapping[str, str] | None = None,
-        sanitize_adj_factor: str = "ffill_or_one",
+        sanitize_adj_factor: Literal["ffill_or_one", "strict"] = "ffill_or_one",
     ) -> None: ...
     @property
     def primary(self) -> TableSource: ...
@@ -4169,7 +4260,7 @@ class DataSpec:
     @property
     def post_derived(self) -> Mapping[str, str] | None: ...
     @property
-    def sanitize_adj_factor(self) -> str: ...
+    def sanitize_adj_factor(self) -> Literal["ffill_or_one", "strict"]: ...
     @property
     def fingerprint(self) -> str: ...
     def to_dict(self) -> dict[str, object]: ...

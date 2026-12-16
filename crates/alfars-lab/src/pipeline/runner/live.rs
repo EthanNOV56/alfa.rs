@@ -1289,7 +1289,7 @@ pub fn evaluate_live_step_from_hoisted(
                         .map(|sp| sp.name.clone())
                         .collect()
                 } else {
-                    opt_spec.spec.style_exprs.clone()
+                    opt_spec.spec.resolved_style_names()
                 };
                 let mut bv = Vec::with_capacity(n_styles);
                 for name in &style_names {

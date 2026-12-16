@@ -14,5 +14,5 @@ pub(crate) use client::{PyFactorBoardServer, PyFactorWarehouse};
 pub(crate) use records::PyDeclarativeFactorRecord;
 pub(crate) use reports::{
     PyDeclarativeFactorBatchReport, PyDeclarativeFactorHistory, PyDeclarativeFactorPage,
-    parse_freshness_filter, parse_lifecycle_filter, parse_opt_role,
+    parse_freshness_filter, parse_lifecycle_filter, parse_opt_role, resolve_default_freshness,
 };

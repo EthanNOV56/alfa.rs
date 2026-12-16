@@ -14,7 +14,8 @@ use alfars_lab::pipeline::runner::{
 };
 use alfars_lab::pipeline::{LgbmSpec, LinearSpec, canonical_sha256_prefix16};
 use alfars_strat::{
-    ParsedMonotoneConstraints, monotone_to_json_value, parse_monotone_from_json_value,
+    FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, ParsedMonotoneConstraints,
+    monotone_to_json_value, parse_monotone_from_json_value,
 };
 
 use super::helpers::{
@@ -46,6 +47,32 @@ const LINEAR_SPEC_FIELDS: [&str; 21] = [
     "min_feature_weight",
     "max_feature_weight",
 ];
+
+fn validate_linear_spec_enums(spec: &LinearSpec) -> PyResult<()> {
+    LinearModelKind::parse(&spec.model)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    FitMode::parse(&spec.fit_mode)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    FeatureTransformKind::parse(&spec.feature_transform)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    ImputePolicy::parse(&spec.impute)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    Ok(())
+}
+
+fn validate_lgbm_spec_enums(spec: &LgbmSpec) -> PyResult<()> {
+    FitMode::parse(&spec.fit_mode)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    FeatureTransformKind::parse(&spec.feature_transform)
+        .map_err(alfars_lab::LabError::Strat)
+        .map_err(lab_err)?;
+    Ok(())
+}
 
 fn extract_opt_f64_btreemap(
     obj: Option<&Bound<'_, PyAny>>,
@@ -159,31 +186,31 @@ impl PyLinearSpec {
         min_feature_weight: Option<f64>,
         max_feature_weight: Option<f64>,
     ) -> PyResult<Self> {
-        Ok(Self {
-            inner: LinearSpec {
-                model: model.to_string(),
-                label: label.map(ToString::to_string),
-                mask,
-                cadence_days,
-                fit_mode: fit_mode.to_string(),
-                rolling_window_days,
-                purge_gap,
-                alpha,
-                alphas: extract_opt_f64_vec(alphas)?,
-                l1_ratio,
-                cv_folds,
-                positive,
-                fit_intercept,
-                l1_normalize,
-                feature_transform: feature_transform.to_string(),
-                impute: impute.to_string(),
-                post_zscore,
-                features: extract_opt_str_vec(features)?,
-                weights: extract_opt_f64_btreemap(weights, "LinearSpec.weights")?,
-                min_feature_weight,
-                max_feature_weight,
-            },
-        })
+        let inner = LinearSpec {
+            model: model.to_string(),
+            label: label.map(ToString::to_string),
+            mask,
+            cadence_days,
+            fit_mode: fit_mode.to_string(),
+            rolling_window_days,
+            purge_gap,
+            alpha,
+            alphas: extract_opt_f64_vec(alphas)?,
+            l1_ratio,
+            cv_folds,
+            positive,
+            fit_intercept,
+            l1_normalize,
+            feature_transform: feature_transform.to_string(),
+            impute: impute.to_string(),
+            post_zscore,
+            features: extract_opt_str_vec(features)?,
+            weights: extract_opt_f64_btreemap(weights, "LinearSpec.weights")?,
+            min_feature_weight,
+            max_feature_weight,
+        };
+        validate_linear_spec_enums(&inner)?;
+        Ok(Self { inner })
     }
 
     #[getter]
@@ -353,6 +380,7 @@ impl PyLinearSpec {
                 apply_linear_spec_field(&mut spec, &k, &v)?;
             }
         }
+        validate_linear_spec_enums(&spec)?;
         Ok(Self { inner: spec })
     }
 
@@ -381,10 +409,14 @@ impl PyLinearSpec {
     }
 
     fn __repr__(&self) -> String {
+        let label = match self.inner.label.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         format!(
-            "LinearSpec(model={:?}, label={:?}, cadence_days={}, fit_mode={:?}, feature_transform={:?}, post_zscore={})",
+            "LinearSpec(model={:?}, label={}, cadence_days={}, fit_mode={:?}, feature_transform={:?}, post_zscore={})",
             self.inner.model,
-            self.inner.label,
+            label,
             self.inner.cadence_days,
             self.inner.fit_mode,
             self.inner.feature_transform,
@@ -576,22 +608,22 @@ impl PyLgbmSpec {
                 monotone_to_json_value(&parsed),
             );
         }
-        Ok(Self {
-            inner: LgbmSpec {
-                label,
-                mask,
-                cadence_days,
-                n_estimators,
-                fit_mode: fit_mode.to_string(),
-                rolling_window_days,
-                purge_gap,
-                lgbm_params: (!params_map.is_empty()).then_some(params_map),
-                feature_transform: feature_transform.to_string(),
-                post_zscore,
-                include_model_text,
-                features: extract_opt_str_vec(features)?,
-            },
-        })
+        let inner = LgbmSpec {
+            label,
+            mask,
+            cadence_days,
+            n_estimators,
+            fit_mode: fit_mode.to_string(),
+            rolling_window_days,
+            purge_gap,
+            lgbm_params: (!params_map.is_empty()).then_some(params_map),
+            feature_transform: feature_transform.to_string(),
+            post_zscore,
+            include_model_text,
+            features: extract_opt_str_vec(features)?,
+        };
+        validate_lgbm_spec_enums(&inner)?;
+        Ok(Self { inner })
     }
 
     #[getter]
@@ -749,6 +781,7 @@ impl PyLgbmSpec {
                 apply_lgbm_spec_field(&mut spec, &k, &v)?;
             }
         }
+        validate_lgbm_spec_enums(&spec)?;
         Ok(Self { inner: spec })
     }
 
@@ -777,9 +810,13 @@ impl PyLgbmSpec {
     }
 
     fn __repr__(&self) -> String {
+        let label = match self.inner.label.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         format!(
-            "LgbmSpec(label={:?}, cadence_days={}, n_estimators={}, fit_mode={:?}, post_zscore={})",
-            self.inner.label,
+            "LgbmSpec(label={}, cadence_days={}, n_estimators={}, fit_mode={:?}, post_zscore={})",
+            label,
             self.inner.cadence_days,
             self.inner.n_estimators,
             self.inner.fit_mode,

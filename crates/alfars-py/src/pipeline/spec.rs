@@ -109,15 +109,26 @@ impl PyPipeline {
         Ok(spec.to_json_value())
     }
 
+    fn to_fingerprint_json_value_py(&self, py: Python<'_>) -> PyResult<Value> {
+        let mut spec = self.spec.clone();
+        if let Some(ref opt) = self.optimizer {
+            let opt_dict = opt.to_fingerprint_dict(py)?;
+            spec.optimizer_json = Some(py_to_json_value(opt_dict.bind(py))?);
+        } else {
+            spec.optimizer_json = None;
+        }
+        Ok(spec.to_json_value())
+    }
+
     /// Canonical fingerprint of the signal + model + blend + optimizer stages, excluding
-    /// `execution` parameters so `run_pseudo_prod` target-weight caching (`AF-125`) hits
-    /// across execution sweeps (`initial_cash`, `lot_rounding`, `matching`, `contract_multiplier`,
+    /// `execution` parameters so `run_pseudo_prod` target-weight caching hits across
+    /// execution sweeps (`initial_cash`, `lot_rounding`, `matching`, `contract_multiplier`,
     /// `min_commission`).
     pub(super) fn signal_opt_fingerprint(&self, py: Python<'_>) -> PyResult<String> {
         let mut spec = self.spec.clone();
         spec.execution = None;
         if let Some(ref opt) = self.optimizer {
-            let opt_dict = opt.to_dict(py)?;
+            let opt_dict = opt.to_fingerprint_dict(py)?;
             spec.optimizer_json = Some(py_to_json_value(opt_dict.bind(py))?);
         } else {
             spec.optimizer_json = None;
@@ -418,7 +429,7 @@ impl PyPipeline {
 
     #[getter]
     pub(super) fn fingerprint(&self, py: Python<'_>) -> PyResult<String> {
-        let val = self.to_json_value_py(py)?;
+        let val = self.to_fingerprint_json_value_py(py)?;
         Ok(canonical_sha256_prefix16(&val))
     }
 

@@ -44,7 +44,7 @@ pub(crate) fn parse_mode(raw: &str) -> PyResult<TrialLedgerMode> {
     }
 }
 
-/// Configuration for opt-in cross-session asset-scoped 3-ledger trial governance (`AF-062`, `AF-099`).
+/// Configuration for opt-in cross-session asset-scoped 3-ledger trial governance.
 ///
 /// Parameters:
 /// - `store_dir`: Directory path for persisted JSON ledgers, or `None` to resolve from
@@ -139,12 +139,15 @@ impl PyTrialLedgerConfig {
     }
 
     fn __repr__(&self) -> String {
+        let max_date = match self.inner.is_val_max_date.as_deref() {
+            Some(v) => format!("{v:?}"),
+            None => "None".to_string(),
+        };
         format!(
-            "TrialLedgerConfig(store_dir={:?}, mode={:?}, asset_class={:?}, is_val_max_date={:?})",
+            "TrialLedgerConfig(store_dir={:?}, mode={:?}, asset_class={:?}, is_val_max_date={max_date})",
             self.inner.store_dir.to_string_lossy(),
             self.mode(),
             self.inner.asset_class,
-            self.inner.is_val_max_date
         )
     }
 }
