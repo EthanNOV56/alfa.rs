@@ -9,7 +9,7 @@
 2. **Physics vs. Domain Contracts Separation**:
    - **L0a (`alfars-core`)**: Pure platform-agnostic physics and system primitives with zero financial domain vocabulary, zero OS-conditional or heavy dependencies, zero workspace crate dependencies, no `build.rs`, `#![forbid(unsafe_code)]`, and crate-level strict L0 `deny` lints with zero `#[allow]`.
    - **L0b (`alfars-contracts`)**: Pure cross-layer financial domain DTOs and read-only view traits depending strictly on `alfars-core`, with zero business algorithms, no `build.rs`, `#![forbid(unsafe_code)]`, and crate-level strict L0 `deny` lints with zero `#[allow]`.
-   - **Standalone (`alfars-finmath`)**: Pure-Rust scalar financial mathematics isolated out of the universal L0a compilation root, owning `libm` exclusively, with zero workspace crate dependencies, no `build.rs`, `#![forbid(unsafe_code)]`, and crate-level strict L0 `deny` lints with zero `#[allow]`.
+   - **Standalone (`alfars-finmath`)**: Pure-Rust scalar financial mathematics isolated out of the universal L0a compilation root, depending only on `so-special = "0.5.0"` (`1 prod / 0 dev`), with zero workspace crate dependencies, no `build.rs`, `#![forbid(unsafe_code)]`, and crate-level strict L0 `deny` lints with zero `#[allow]`.
 3. **Rust 2024 Edition Layout**: All crates and submodules follow modern Rust layout (`foo.rs` + `foo/*.rs`), eliminating `mod.rs`.
 4. **Error vs. Panic Iron Law**:
    - **Recoverable errors (`Result` / `Option`)**: All caller-supplied invalid inputs, boundary/range violations, assembly conflicts, resource limits, and wire/format failures.
@@ -39,5 +39,5 @@ alfars-core (L0a)          # Pure cross-platform primitives (time · codec · id
       ▲
 alfars-contracts (L0b)     # Pure cross-layer financial DTOs & read-only views (+ legacy quarantine)
 
-alfars-finmath             # Independent pure-Rust scalar financial math (exclusive libm owner)
+alfars-finmath             # Independent pure-Rust scalar financial math (so-special 0.5.0)
 ```

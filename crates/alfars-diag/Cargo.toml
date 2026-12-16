@@ -13,10 +13,13 @@ categories = ["finance", "science", "mathematics"]
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
-alfars-finmath.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+so-core.workspace = true
+so-infer.workspace = true
+so-special.workspace = true
+so-stats.workspace = true
 
 [lints]
 workspace = true

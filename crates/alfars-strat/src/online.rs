@@ -12,6 +12,7 @@
 
 use alfars_contracts::market::missing::MissingReason;
 use serde::{Deserialize, Serialize};
+use so_stats::TieMethod;
 
 use crate::error::StratError;
 use crate::preprocess::{
@@ -354,45 +355,13 @@ pub fn build_expert_planes(
     Ok((planes, active_mask, cell_missing))
 }
 
-fn average_ranks(values: &[f64]) -> Vec<f64> {
-    let m = values.len();
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| {
-        let va = values.get(a).copied().unwrap_or(f64::NAN);
-        let vb = values.get(b).copied().unwrap_or(f64::NAN);
-        va.total_cmp(&vb)
-    });
-    let mut ranks = vec![0.0_f64; m];
-    let mut i = 0;
-    while let Some(&oi) = order.get(i) {
-        let vi = values.get(oi).copied().unwrap_or(f64::NAN);
-        let mut j = i + 1;
-        while j < m
-            && order
-                .get(j)
-                .and_then(|&oj| values.get(oj))
-                .is_some_and(|&vj| vj == vi)
-        {
-            j += 1;
-        }
-        let avg_rank = 0.5 * ((i + 1 + j) as f64);
-        for &idx in order.get(i..j).unwrap_or_default() {
-            if let Some(slot) = ranks.get_mut(idx) {
-                *slot = avg_rank;
-            }
-        }
-        i = j;
-    }
-    ranks
-}
-
 fn spearman_rank_ic(xs: &[f64], ys: &[f64]) -> Option<f64> {
     let m = xs.len();
     if m < 2 || ys.len() != m {
         return None;
     }
-    let rx = average_ranks(xs);
-    let ry = average_ranks(ys);
+    let rx = so_stats::rank_data(xs, TieMethod::Average).ok()?;
+    let ry = so_stats::rank_data(ys, TieMethod::Average).ok()?;
     let mf = m as f64;
     let mx = rx.iter().sum::<f64>() / mf;
     let my = ry.iter().sum::<f64>() / mf;
@@ -1323,5 +1292,18 @@ mod tests {
                 "asset={a}"
             );
         }
+    }
+
+    #[test]
+    fn spearman_rank_ic_handles_ties_len2_and_degenerate_inputs() {
+        assert_eq!(spearman_rank_ic(&[1.0], &[2.0]), None);
+        assert_eq!(spearman_rank_ic(&[1.0, 2.0], &[1.0]), None);
+        assert_eq!(spearman_rank_ic(&[2.0, 2.0, 2.0], &[1.0, 2.0, 3.0]), None);
+        assert!((spearman_rank_ic(&[1.0, 2.0], &[5.0, 1.0]).unwrap() + 1.0).abs() <= 1e-15);
+
+        // Average ties: rx = [1.0, 2.5, 2.5, 4.0] (var_sum = 4.5), ry = [1.0, 2.0, 3.0, 4.0] (var_sum = 5.0),
+        // cov_sum = (-1.5)*(-1.5) + 0 + 0 + 1.5*1.5 = 4.5 => rho = 4.5 / sqrt(22.5) = sqrt(0.9).
+        let rho = spearman_rank_ic(&[1.0, 2.0, 2.0, 4.0], &[10.0, 20.0, 30.0, 40.0]).unwrap();
+        assert!((rho - 0.9_f64.sqrt()).abs() <= 1e-15);
     }
 }

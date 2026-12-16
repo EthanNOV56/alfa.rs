@@ -2,7 +2,8 @@
 //! Stage-1 DataSpec derived DSL (`alfars-data`), Stage-2 Expr DSL (`alfars-expr`),
 //! ex-post multiple-testing diagnostics (`alfars-diag`), and research orchestration (`alfars-lab`).
 //!
-//! Sole workspace owner of `libm`, with zero internal workspace dependencies.
+//! Pure-Rust scalar solver root with zero internal workspace dependencies,
+//! delegating core special functions to `so-special`.
 //!
 //! All functions guarantee:
 //! - strictly point-in-time, deterministic `f64` evaluation;

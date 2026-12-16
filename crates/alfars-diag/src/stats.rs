@@ -1,6 +1,7 @@
 //! Pure-leaf non-parametric and distributional statistics kernels (ADR-016).
 //!
-//! Zero internal module dependencies (`std` only). Unifies exact tie-normalized
+//! Zero internal workspace module dependencies (`average_ranks` delegates to
+//! `so-stats`; remaining kernels are `std`-only). Unifies exact tie-normalized
 //! ranking (`-0.0` -> `+0.0`), scale-invariant Pearson correlation, cross-sectional
 //! Spearman Rank IC, OLS trend slope, population central moments, and linear
 //! quantile interpolation.
@@ -13,6 +14,12 @@
 /// such as `1e-14` Amihud ratios).
 #[must_use]
 pub fn average_ranks(values: &[f64]) -> Vec<f64> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ranks) = so_stats::rank_data(values, so_stats::TieMethod::Average) {
+        return ranks;
+    }
     let mut indexed: Vec<(usize, f64)> = values
         .iter()
         .copied()

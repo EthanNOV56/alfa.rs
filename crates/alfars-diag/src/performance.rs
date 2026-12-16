@@ -89,7 +89,8 @@ pub fn summarize_backtest_series(
         booksize
     };
     let end_nav = active_nav.last().copied().unwrap_or(start_nav);
-    let mean_ret = active_ret.iter().sum::<f64>() / (n as f64);
+    let mean_ret =
+        so_stats::mean(active_ret).unwrap_or_else(|_| active_ret.iter().sum::<f64>() / (n as f64));
     let (total_return, ann_return) = if compound {
         let total = if start_nav > 0.0 {
             end_nav / start_nav - 1.0
@@ -108,12 +109,15 @@ pub fn summarize_backtest_series(
         (total, ann)
     };
     let ann_vol = if n > 1 {
-        let var = active_ret
-            .iter()
-            .map(|r| (r - mean_ret).powi(2))
-            .sum::<f64>()
-            / ((n - 1) as f64);
-        var.max(0.0).sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
+        let sd = so_stats::std_dev(active_ret, 1).unwrap_or_else(|_| {
+            let var = active_ret
+                .iter()
+                .map(|r| (r - mean_ret).powi(2))
+                .sum::<f64>()
+                / ((n - 1) as f64);
+            var.max(0.0).sqrt()
+        });
+        sd * TRADING_DAYS_PER_YEAR.sqrt()
     } else {
         0.0
     };
@@ -144,7 +148,8 @@ pub fn summarize_backtest_series(
     } else {
         0.0
     };
-    let avg_daily_turnover = active_tv.iter().sum::<f64>() / (n as f64);
+    let avg_daily_turnover =
+        so_stats::mean(active_tv).unwrap_or_else(|_| active_tv.iter().sum::<f64>() / (n as f64));
     let ann_turnover = avg_daily_turnover * TRADING_DAYS_PER_YEAR;
 
     BacktestSummary {
@@ -215,7 +220,7 @@ pub fn compute_backtest_report(
         };
     }
 
-    let mean = returns.iter().sum::<f64>() / n as f64;
+    let mean = so_stats::mean(returns).unwrap_or_else(|_| returns.iter().sum::<f64>() / n as f64);
     let annualized = if arithmetic_annualize {
         mean * periods_per_year
     } else {
@@ -227,8 +232,10 @@ pub fn compute_backtest_report(
         }
     };
 
-    let var = returns.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n as f64;
-    let sd = var.sqrt();
+    let sd = so_stats::std_dev(returns, 0).unwrap_or_else(|_| {
+        let var = returns.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n as f64;
+        var.sqrt()
+    });
     let sharpe = if sd < 1e-12 {
         0.0
     } else {
@@ -290,15 +297,13 @@ pub fn summarize_excess_returns(
     if !periods_per_year.is_finite() || periods_per_year <= 0.0 {
         return None;
     }
-    let mut cnt = 0_usize;
-    let mut sum = 0.0_f64;
+    let mut clean = Vec::with_capacity(excess_returns.len());
     let mut cum = 0.0_f64;
     let mut peak = 0.0_f64;
     let mut max_dd = 0.0_f64;
     for &e in excess_returns {
         if e.is_finite() {
-            cnt += 1;
-            sum += e;
+            clean.push(e);
             cum += e;
             if cum > peak {
                 peak = cum;
@@ -309,19 +314,13 @@ pub fn summarize_excess_returns(
             }
         }
     }
+    let cnt = clean.len();
     if cnt < 2 {
         return None;
     }
-    let mean_ex = sum / (cnt as f64);
-    let mut sum_sq = 0.0_f64;
-    for &e in excess_returns {
-        if e.is_finite() {
-            let d = e - mean_ex;
-            sum_sq += d * d;
-        }
-    }
-    let var_ex = sum_sq / ((cnt - 1) as f64);
-    let tracking_error = var_ex.max(0.0).sqrt() * periods_per_year.sqrt();
+    let mean_ex = so_stats::mean(&clean).ok()?;
+    let sd_ex = so_stats::std_dev(&clean, 1).ok()?;
+    let tracking_error = sd_ex * periods_per_year.sqrt();
     let excess_ann_return = mean_ex * periods_per_year;
     let info_ratio = if tracking_error > 1e-12 {
         excess_ann_return / tracking_error
