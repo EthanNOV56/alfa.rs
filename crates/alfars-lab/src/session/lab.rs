@@ -13,8 +13,9 @@ use chrono::NaiveDate;
 use alfars_core::time::{Clock, Date, DateRange, SystemClock, Timestamp};
 use alfars_data::DataPool;
 use alfars_data::panel::dataspec::{
-    DataSpec, DataTable, InMemoryEnvMeta, InMemoryEnvOptions, TableSource, assemble_in_memory_env,
-    left_join_sidecar_table, load_table_raw, naive_date_to_epoch_days, normalize_path,
+    DataSpec, DataTable, InMemoryEnvMeta, InMemoryEnvOptions, SourceRef, TableSource,
+    assemble_in_memory_env, left_join_sidecar_table, load_table_raw, naive_date_to_epoch_days,
+    normalize_path, resolve_table_source_files,
 };
 use alfars_persistence::{
     PersistenceStore, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
@@ -45,6 +46,45 @@ pub struct DirectLabBuildResult {
     pub lab: AlfarsLab,
     pub table: Arc<DataTable>,
     pub meta: InMemoryEnvMeta,
+}
+
+fn resolve_calendar_source_root(cal_ts: &TableSource) -> Option<String> {
+    match &cal_ts.source {
+        SourceRef::Path(path) => {
+            let resolved = normalize_path(path);
+            if resolved.exists() {
+                return Some(resolved.to_string_lossy().into_owned());
+            }
+            let res = resolve_table_source_files(
+                cal_ts,
+                None,
+                None,
+                cal_ts.partition_keys.as_deref(),
+                None,
+                false,
+            )
+            .ok()?;
+            if res.files.len() == 1 {
+                res.files
+                    .first()
+                    .map(|f| normalize_path(f).to_string_lossy().into_owned())
+            } else if res.root.exists() {
+                Some(normalize_path(&res.root).to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        }
+        SourceRef::Files(files) => {
+            if files.len() == 1 {
+                files
+                    .first()
+                    .map(|f| normalize_path(f).to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        }
+        SourceRef::Batch(_) | SourceRef::ClickHouse(_) => None,
+    }
 }
 
 /// Resolve `InstrumentId`s back to their configured symbol strings via `lab.data_env()`.
@@ -352,7 +392,19 @@ impl AlfarsLab {
         env_opts: &InMemoryEnvOptions,
     ) -> Result<InMemoryEnvMeta, LabError> {
         self.ensure_open()?;
-        let (env, meta) = assemble_in_memory_env(Arc::clone(&table), env_opts).map_err(data_err)?;
+        let (mut env, meta) =
+            assemble_in_memory_env(Arc::clone(&table), env_opts).map_err(data_err)?;
+        if let Some(cal) = env.bound_calendar.as_ref() {
+            let cal_src = cal.lineage().source().to_string();
+            if !env.source_roots.contains_key(&cal_src)
+                && let Some(prev_root) = self
+                    .data_env()
+                    .and_then(|prev| prev.env.source_roots.get(&cal_src))
+                    .cloned()
+            {
+                env.source_roots.insert(cal_src, prev_root);
+            }
+        }
         let version = DataVersion {
             dataset: DatasetHandle::new(1),
             schema: SchemaVersion { major: 1, minor: 0 },
@@ -577,6 +629,17 @@ impl AlfarsLab {
         };
 
         let mut built = Self::from_data_table(materialized.assembled.table, opts)?;
+        if let Some(ref cal_ts) = spec.calendar
+            && let Some(cal_root) = resolve_calendar_source_root(cal_ts)
+            && let Some(data_env) = built.lab.data_env_mut()
+            && let Some(cal_src) = data_env
+                .env
+                .bound_calendar
+                .as_ref()
+                .map(|c| c.lineage().source().to_string())
+        {
+            data_env.env.source_roots.insert(cal_src, cal_root);
+        }
         if !full_calendar_dates.is_empty() {
             let mut days: Vec<i32> = full_calendar_dates
                 .iter()

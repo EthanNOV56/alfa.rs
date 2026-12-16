@@ -6,6 +6,7 @@ use arrow::array::Array;
 use chrono::{Datelike, NaiveDate};
 
 use alfars_core::time::Date;
+use alfars_data::DataError;
 use alfars_data::panel::dataspec::spec::{SessionClock, TableSource};
 use alfars_data::panel::dataspec::table::{
     ColumnData, ColumnKind, DataTable, epoch_days_to_naive_date, naive_date_to_epoch_days,
@@ -579,8 +580,15 @@ pub(super) fn load_source_with_cutoff(
     if eff_source.session_clock.is_none() {
         eff_source.session_clock = default_clock.cloned();
     }
-    load_table_raw(&eff_source, Some(cutoff_naive), None, None, None, None)
-        .map_err(|e| LabError::Internal(format!("{label}: failed loading TableSource: {e:?}")))
+    load_table_raw(&eff_source, Some(cutoff_naive), None, None, None, None).map_err(|e| match e {
+        DataError::VisibilityBreach { reason } => LabError::Lookahead {
+            detail: format!("{label}: {reason}"),
+        },
+        DataError::ResourceLimit { detail } => LabError::ResourceLimit {
+            detail: format!("{label}: {detail}"),
+        },
+        other => LabError::Internal(format!("{label}: failed loading TableSource: {other:?}")),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

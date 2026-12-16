@@ -498,4 +498,266 @@ mod tests {
         assert_eq!(summary.is_summary.as_ref().unwrap().active_days, 0);
         assert_eq!(summary.oos_summary.as_ref().unwrap().active_days, 3);
     }
+
+    #[test]
+    fn af009_external_calendar_inplace_overwrite_invalidates_fingerprint_and_cache() {
+        use super::market::compute_market_source_fingerprint;
+        use crate::data::dataspec::DirectLabOptions;
+        use crate::session::AlfarsLab;
+        use alfars_data::panel::dataspec::{
+            ColumnData, DataSpec, DataTable, InMemoryEnvOptions, TableSource, write_table_parquet,
+        };
+        use arrow::array::StringArray;
+        use chrono::NaiveDate;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pq_path = tmp.path().join("panel.parquet");
+        let cal_path = tmp.path().join("cal.parquet");
+        let shared_cache_pq = tmp.path().join("cache_pq");
+        let shared_cache_ds = tmp.path().join("cache_ds");
+        std::fs::create_dir_all(&shared_cache_pq).unwrap();
+        std::fs::create_dir_all(&shared_cache_ds).unwrap();
+
+        let panel_tbl = DataTable::try_new(vec![
+            (
+                "ts_code".into(),
+                ColumnData::Str(StringArray::from(vec![
+                    "000001.SZ",
+                    "000001.SZ",
+                    "000001.SZ",
+                    "000001.SZ",
+                    "000002.SZ",
+                    "000002.SZ",
+                    "000002.SZ",
+                    "000002.SZ",
+                ])),
+            ),
+            (
+                "trade_date".into(),
+                ColumnData::Str(StringArray::from(vec![
+                    "20240102", "20240103", "20240104", "20240105", "20240102", "20240103",
+                    "20240104", "20240105",
+                ])),
+            ),
+            (
+                "open".into(),
+                ColumnData::f64_non_null(vec![10.0, 10.2, 10.4, 10.6, 20.0, 20.1, 20.2, 20.3]),
+            ),
+            (
+                "close".into(),
+                ColumnData::f64_non_null(vec![10.1, 10.3, 10.5, 10.7, 20.1, 20.2, 20.3, 20.4]),
+            ),
+            (
+                "vwap".into(),
+                ColumnData::f64_non_null(vec![
+                    10.05, 10.25, 10.45, 10.65, 20.05, 20.15, 20.25, 20.35,
+                ]),
+            ),
+            ("adj_factor".into(), ColumnData::f64_non_null(vec![1.0; 8])),
+        ])
+        .unwrap();
+        write_table_parquet(&panel_tbl, &pq_path, false).unwrap();
+
+        let write_cal = |dates: &[&str], flags: &[i64]| {
+            let cal_tbl = DataTable::try_new(vec![
+                (
+                    "cal_date".into(),
+                    ColumnData::Str(StringArray::from(dates.to_vec())),
+                ),
+                (
+                    "is_open".into(),
+                    ColumnData::I64 {
+                        values: flags.to_vec(),
+                        valid: None,
+                    },
+                ),
+            ])
+            .unwrap();
+            write_table_parquet(&cal_tbl, &cal_path, false).unwrap();
+        };
+
+        let start = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+        let end = NaiveDate::from_ymd_opt(2024, 1, 5).unwrap();
+        let trading_dates: Vec<TradingDate> = [
+            Date::from_civil(2024, 1, 2).unwrap(),
+            Date::from_civil(2024, 1, 3).unwrap(),
+            Date::from_civil(2024, 1, 4).unwrap(),
+            Date::from_civil(2024, 1, 5).unwrap(),
+        ]
+        .into_iter()
+        .map(TradingDate::from)
+        .collect();
+        let cutoff_ts = Timestamp::from_micros(
+            (Date::from_civil(2024, 1, 6).unwrap().days() as u64) * 86_400_000_000,
+        );
+
+        let make_probe = |lab: &AlfarsLab, cache_dir: &std::path::Path| -> ExplicitWeightsRequest {
+            let env = lab.data_env().unwrap();
+            let mut ids: Vec<(InstrumentId, String)> = env
+                .env
+                .symbol_ids
+                .iter()
+                .map(|(&id, sym)| (InstrumentId(id), sym.clone()))
+                .collect();
+            ids.sort_by_key(|(id, _)| *id);
+            let instruments: Vec<InstrumentId> = ids.iter().map(|(id, _)| *id).collect();
+            let symbols: Vec<String> = ids.into_iter().map(|(_, s)| s).collect();
+            let mut req = sample_request(vec![0.0; trading_dates.len() * instruments.len()]);
+            req.dates = trading_dates.clone();
+            req.instruments = instruments;
+            req.symbols = symbols;
+            req.research_cutoff = cutoff_ts;
+            req.max_task_allocation_bytes = 256 * 1024 * 1024;
+            req.cache_dir = Some(cache_dir.to_path_buf());
+            req
+        };
+
+        // --- Part 1: AlfarsLab::from_parquet_direct(..., calendar_source=cal_path) ---
+        write_cal(
+            &["20240102", "20240103", "20240104", "20240105"],
+            &[1, 1, 1, 1],
+        );
+        let make_pq_opts = || DirectLabOptions {
+            env_opts: InMemoryEnvOptions {
+                calendar_source: Some(cal_path.clone()),
+                cutoff: Some(end),
+                ..InMemoryEnvOptions::default()
+            },
+            data_range: Some((start, end)),
+        };
+
+        let mut pq_lab1 = AlfarsLab::from_parquet_direct(&pq_path, &[], None, None, make_pq_opts())
+            .unwrap()
+            .lab;
+        assert!(
+            pq_lab1
+                .data_env()
+                .unwrap()
+                .env
+                .source_roots
+                .contains_key("cal_src")
+        );
+        let ds_tag = resolve_market_dataset(&pq_lab1.data_env().unwrap().env).unwrap();
+        let pq_fp1 = compute_market_source_fingerprint(&pq_lab1, &ds_tag);
+        let probe_pq1 = make_probe(&pq_lab1, &shared_cache_pq);
+        let (_, _, hit1) = load_or_build_market(&mut pq_lab1, &probe_pq1, 0).unwrap();
+        assert!(!hit1);
+
+        // Unmodified cal.parquet hits disk market cache.
+        let mut pq_lab_same =
+            AlfarsLab::from_parquet_direct(&pq_path, &[], None, None, make_pq_opts())
+                .unwrap()
+                .lab;
+        assert_eq!(
+            compute_market_source_fingerprint(&pq_lab_same, &ds_tag),
+            pq_fp1
+        );
+        let probe_pq_same = make_probe(&pq_lab_same, &shared_cache_pq);
+        let (_, _, hit_same) = load_or_build_market(&mut pq_lab_same, &probe_pq_same, 0).unwrap();
+        assert!(hit_same);
+
+        // In-place overwrite keeping open dates inside data_range identical (appending closed day).
+        write_cal(
+            &["20240102", "20240103", "20240104", "20240105", "20240106"],
+            &[1, 1, 1, 1, 0],
+        );
+        let mut pq_lab2 = AlfarsLab::from_parquet_direct(&pq_path, &[], None, None, make_pq_opts())
+            .unwrap()
+            .lab;
+        let pq_fp2 = compute_market_source_fingerprint(&pq_lab2, &ds_tag);
+        assert_ne!(
+            pq_fp1, pq_fp2,
+            "in-place cal.parquet overwrite must change market source fingerprint (from_parquet)"
+        );
+        let probe_pq2 = make_probe(&pq_lab2, &shared_cache_pq);
+        let (_, _, hit2) = load_or_build_market(&mut pq_lab2, &probe_pq2, 0).unwrap();
+        assert!(
+            !hit2,
+            "in-place cal.parquet overwrite must invalidate market cache (from_parquet)"
+        );
+
+        // --- Part 2: AlfarsLab::from_data_spec_direct(..., calendar=cal_path) ---
+        write_cal(
+            &["20240102", "20240103", "20240104", "20240105"],
+            &[1, 1, 1, 1],
+        );
+        let mut spec = DataSpec::new(TableSource::new(&pq_path));
+        spec.calendar = Some(TableSource::new(&cal_path));
+
+        let mut ds_lab1 = AlfarsLab::from_data_spec_direct(
+            &spec,
+            Some(end),
+            None,
+            Some((start, end)),
+            None,
+            "CN",
+            "research",
+        )
+        .unwrap()
+        .0
+        .lab;
+        assert!(
+            ds_lab1
+                .data_env()
+                .unwrap()
+                .env
+                .source_roots
+                .contains_key("cal_src")
+        );
+        let ds_fp1 = compute_market_source_fingerprint(&ds_lab1, &ds_tag);
+        let probe_ds1 = make_probe(&ds_lab1, &shared_cache_ds);
+        let (_, _, ds_hit1) = load_or_build_market(&mut ds_lab1, &probe_ds1, 0).unwrap();
+        assert!(!ds_hit1);
+
+        // Unmodified cal.parquet hits disk market cache.
+        let mut ds_lab_same = AlfarsLab::from_data_spec_direct(
+            &spec,
+            Some(end),
+            None,
+            Some((start, end)),
+            None,
+            "CN",
+            "research",
+        )
+        .unwrap()
+        .0
+        .lab;
+        assert_eq!(
+            compute_market_source_fingerprint(&ds_lab_same, &ds_tag),
+            ds_fp1
+        );
+        let probe_ds_same = make_probe(&ds_lab_same, &shared_cache_ds);
+        let (_, _, ds_hit_same) =
+            load_or_build_market(&mut ds_lab_same, &probe_ds_same, 0).unwrap();
+        assert!(ds_hit_same);
+
+        // In-place overwrite keeping open dates inside data_range identical.
+        write_cal(
+            &["20240102", "20240103", "20240104", "20240105", "20240106"],
+            &[1, 1, 1, 1, 0],
+        );
+        let mut ds_lab2 = AlfarsLab::from_data_spec_direct(
+            &spec,
+            Some(end),
+            None,
+            Some((start, end)),
+            None,
+            "CN",
+            "research",
+        )
+        .unwrap()
+        .0
+        .lab;
+        let ds_fp2 = compute_market_source_fingerprint(&ds_lab2, &ds_tag);
+        assert_ne!(
+            ds_fp1, ds_fp2,
+            "in-place cal.parquet overwrite must change market source fingerprint (from_data_spec)"
+        );
+        let probe_ds2 = make_probe(&ds_lab2, &shared_cache_ds);
+        let (_, _, ds_hit2) = load_or_build_market(&mut ds_lab2, &probe_ds2, 0).unwrap();
+        assert!(
+            !ds_hit2,
+            "in-place cal.parquet overwrite must invalidate market cache (from_data_spec)"
+        );
+    }
 }

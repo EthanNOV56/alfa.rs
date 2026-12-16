@@ -957,7 +957,13 @@ pub fn assemble_in_memory_env(
     };
 
     // 3) Build BoundCalendar (in-memory dates OR explicit calendar_source file/dir)
+    let mut source_roots = BTreeMap::new();
     let bound_calendar: Arc<BoundCalendar> = if let Some(ref cal_path) = opts.calendar_source {
+        let resolved_cal = super::spec::normalize_path(cal_path);
+        source_roots.insert(
+            "cal_src".to_string(),
+            resolved_cal.to_string_lossy().into_owned(),
+        );
         Arc::new(load_bound_calendar_from_path(cal_path, "cal_src")?)
     } else if let Some(ref cal_dates) = opts.calendar_dates {
         let filtered: Vec<NaiveDate> = match opts.cutoff {
@@ -1146,6 +1152,7 @@ pub fn assemble_in_memory_env(
         instruments,
         symbol_ids,
         sources: vec![(src_name, actual_id)],
+        source_roots,
         source_schema_maps,
         source_derive,
         source_layouts,

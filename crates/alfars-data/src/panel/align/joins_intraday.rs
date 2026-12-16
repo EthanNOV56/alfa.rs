@@ -336,7 +336,7 @@ impl<'a> Evaluator<'a> {
             }
             let mut cum_prev = 0.0_f64;
             for (row, _, _, w) in items {
-                if cum_prev / total_w < thr - 1e-12
+                if (thr >= 1.0 || cum_prev / total_w < thr - 1e-12)
                     && let Some(slot) = out_v.get_mut(row)
                 {
                     *slot = 1.0;
@@ -488,31 +488,31 @@ impl<'a> Evaluator<'a> {
                         (x_vecs.as_ref(), valid_f64(&yv, &ym, cur_row))
                         && let Some(x_cur) = valid_f64(xv, xm, cur_row)
                     {
-                        let mut cnt = 0usize;
-                        let mut sx = 0.0;
-                        let mut sy = 0.0;
-                        let mut sxx = 0.0;
-                        let mut sxy = 0.0;
+                        let mut pairs = Vec::with_capacity(slice.len());
                         for &r in slice {
                             if let (Some(x), Some(y)) =
                                 (valid_f64(xv, xm, r), valid_f64(&yv, &ym, r))
                             {
-                                cnt += 1;
-                                sx += x;
-                                sy += y;
-                                sxx += x * x;
-                                sxy += x * y;
+                                pairs.push((x, y));
                             }
                         }
-                        if cnt >= min_samples.max(2) {
-                            let cf = cnt as f64;
-                            let mx = sx / cf;
-                            let my = sy / cf;
-                            let var_x = sxx - cf * mx * mx;
+                        if pairs.len() >= min_samples.max(2)
+                            && let Some(&(x0, y0)) = pairs.first()
+                        {
+                            let cf = pairs.len() as f64;
+                            let mx = x0 + pairs.iter().map(|&(x, _)| x - x0).sum::<f64>() / cf;
+                            let my = y0 + pairs.iter().map(|&(_, y)| y - y0).sum::<f64>() / cf;
+                            let mut var_x = 0.0_f64;
+                            let mut cov_xy = 0.0_f64;
+                            for &(x, y) in &pairs {
+                                let dx = x - mx;
+                                let dy = y - my;
+                                var_x += dx * dx;
+                                cov_xy += dx * dy;
+                            }
                             if var_x > 1e-18 {
-                                let beta = (sxy - cf * mx * my) / var_x;
-                                let alpha = my - beta * mx;
-                                let resid = y_cur - (alpha + beta * x_cur);
+                                let beta = cov_xy / var_x;
+                                let resid = (y_cur - my) - beta * (x_cur - mx);
                                 resid.is_finite().then_some(resid)
                             } else {
                                 None

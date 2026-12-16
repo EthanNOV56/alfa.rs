@@ -10,7 +10,10 @@ use std::collections::HashSet;
 use arrow::array::StringArray;
 
 use alfars_core::time::Date;
-use alfars_data::panel::dataspec::{ColumnData, DataTable, SessionClock, TableSource};
+use alfars_data::panel::dataspec::{
+    ClickHouseTableSpec, ColumnData, DataTable, SessionClock, TableSource,
+    compute_clickhouse_cache_key, write_table_parquet,
+};
 use alfars_executor::LotRoundingPolicy;
 use alfars_lab::LabError;
 use alfars_lab::execution::intraday::{
@@ -1075,4 +1078,99 @@ fn real_data_cn_ashare_wind_l2_snapshot_and_lob() {
     assert!(lob_shares[0] > 0.0);
     assert!(lob_res.new_cash >= 0.0);
     assert!(lob_res.attribution.total_slippage_bps.is_finite());
+}
+
+#[test]
+fn af151_clickhouse_visibility_breach_propagates_as_lookahead_error() {
+    // Synthetic mathematical fixture: a ClickHouse intraday source whose returned rows
+    // contain a post-cutoff trade_date must fail closed with `LabError::Lookahead`
+    // (mapped to Python `alfars.LookaheadError`) rather than `LabError::Internal`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache_dir = tmp.path().join("ch_intraday_cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    let cutoff_naive = chrono::NaiveDate::from_ymd_opt(2024, 1, 5).expect("valid cutoff");
+    let cutoff = d(2024, 1, 5);
+
+    let ch_spec = ClickHouseTableSpec::new("l2_snapshot_1s")
+        .with_columns(vec![
+            "ts_code".into(),
+            "trade_date".into(),
+            "timestamp".into(),
+            "bid_px_1".into(),
+            "bid_sz_1".into(),
+            "ask_px_1".into(),
+            "ask_sz_1".into(),
+        ])
+        .with_date_format("ymd_str")
+        .with_cache_dir(cache_dir.clone())
+        .with_timeout_secs(5);
+
+    let cache_key = compute_clickhouse_cache_key(
+        &ch_spec,
+        Some("ts_code"),
+        Some("trade_date"),
+        None,
+        Some(cutoff_naive),
+    );
+    let cached_path = cache_dir.join(format!("ch_{cache_key}.parquet"));
+
+    let leaky_tbl = DataTable::try_new(vec![
+        ("ts_code".into(), str_col(&["000001.SZ", "000001.SZ"])),
+        ("trade_date".into(), str_col(&["20240105", "20240110"])),
+        (
+            "timestamp".into(),
+            str_col(&["2024-01-05 09:30:00", "2024-01-10 09:30:00"]),
+        ),
+        ("bid_px_1".into(), f64_col(&[9.99, 10.19])),
+        ("bid_sz_1".into(), f64_col(&[100.0, 100.0])),
+        ("ask_px_1".into(), f64_col(&[10.01, 10.21])),
+        ("ask_sz_1".into(), f64_col(&[100.0, 100.0])),
+    ])
+    .expect("leaky synthetic snapshot table");
+    write_table_parquet(&leaky_tbl, &cached_path, false).expect("write leaky cache parquet");
+
+    let ch_src = TableSource::new(ch_spec);
+
+    let snap_err = load_intraday_match_index(
+        IntradayMatchMode::Snapshot,
+        &ch_src,
+        None,
+        cutoff,
+        None,
+        Some(SessionClock::CnEquity),
+    )
+    .expect_err("leaky ClickHouse snapshot source must fail closed");
+    match snap_err {
+        LabError::Lookahead { ref detail } => {
+            assert!(
+                detail.contains("snapshot")
+                    && detail.contains("2024-01-05")
+                    && detail.contains("2024-01-10"),
+                "expected snapshot lookahead detail with cutoff and leaky date, got: {detail}"
+            );
+        }
+        other => panic!("expected LabError::Lookahead for snapshot, got {other:?}"),
+    }
+
+    let lob_err = load_intraday_match_index(
+        IntradayMatchMode::Lob,
+        &ch_src,
+        None,
+        cutoff,
+        None,
+        Some(SessionClock::CnEquity),
+    )
+    .expect_err("leaky ClickHouse LOB source must fail closed");
+    match lob_err {
+        LabError::Lookahead { ref detail } => {
+            assert!(
+                detail.contains("lob(mbo)")
+                    && detail.contains("2024-01-05")
+                    && detail.contains("2024-01-10"),
+                "expected lob(mbo) lookahead detail with cutoff and leaky date, got: {detail}"
+            );
+        }
+        other => panic!("expected LabError::Lookahead for lob, got {other:?}"),
+    }
 }

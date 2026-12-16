@@ -1527,3 +1527,223 @@ fn test_v010_review_minor8_minor9_futures_monotonic_halt_and_option_surface_dedu
     assert_close(f64_vec(&oout.table, "pc_vol_ratio")[0], 0.5, 1e-12);
     assert_close(f64_vec(&oout.table, "pc_oi_ratio")[0], 0.5, 1e-12);
 }
+
+// ---------------------------------------------------------------------------
+// 8. AF-085: Numerical Stability & Edge Cases (`group_cumfrac_mask`, `std`, `cs_regresi`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_af085_cumfrac_mask_thr_one_and_same_slot_std_cs_regresi_large_offset() {
+    // Part A: Synthetic fixture for `group_cumfrac_mask` including `thr = 1.0` with a tiny
+    // positive trailing weight (1e-13) and a zero-weight bar that must remain unselected.
+    let primary_mask = make_primary_batch(&[("000001.SZ", "20240102", 10.0)]);
+    let bars_mask = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("ts_code", DataType::Utf8, false),
+            Field::new("trade_date", DataType::Utf8, false),
+            Field::new("bar_time", DataType::Utf8, false),
+            Field::new("score", DataType::Float64, false),
+            Field::new("weight", DataType::Float64, false),
+            Field::new("ones", DataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["000001.SZ"; 4])),
+            Arc::new(StringArray::from(vec!["20240102"; 4])),
+            Arc::new(StringArray::from(vec![
+                "09:35:00", "10:30:00", "13:30:00", "14:55:00",
+            ])),
+            Arc::new(Float64Array::from(vec![40.0, 10.0, 30.0, 20.0])),
+            // Sorted desc by score: 40 (w=1.0), 30 (w=1.0), 20 (w=1e-13), 10 (w=0.0 excluded)
+            Arc::new(Float64Array::from(vec![1.0, 0.0, 1.0, 1e-13])),
+            Arc::new(Float64Array::from(vec![1.0, 1.0, 1.0, 1.0])),
+        ],
+    )
+    .unwrap();
+
+    let mut mask_rollup = IntradayRollupJoin::new(
+        TableSource::new(bars_mask)
+            .with_frequency("5m")
+            .with_timestamp_col("bar_time")
+            .with_session_clock(SessionClock::CnEquity),
+    );
+    mask_rollup.bar_derived = vec![
+        (
+            "m_all".into(),
+            "group_cumfrac_mask(score, 1.0, weight, 1)".into(),
+        ),
+        (
+            "m_none".into(),
+            "group_cumfrac_mask(score, 0.0, weight, 1)".into(),
+        ),
+        (
+            "m_top50_desc".into(),
+            "group_cumfrac_mask(score, 0.5)".into(),
+        ),
+        (
+            "m_top50_asc".into(),
+            "group_cumfrac_mask(score, 0.5, ones, 0)".into(),
+        ),
+    ];
+    mask_rollup.aggs = vec![
+        ("all_cnt".into(), "sum(m_all)".into()),
+        ("all_tail".into(), "last(m_all)".into()),
+        ("none_cnt".into(), "sum(m_none)".into()),
+        (
+            "desc_score_sum".into(),
+            "sum(mul(m_top50_desc, score))".into(),
+        ),
+        (
+            "asc_score_sum".into(),
+            "sum(mul(m_top50_asc, score))".into(),
+        ),
+    ];
+    let mut mask_spec = DataSpec::new(TableSource::new(primary_mask));
+    mask_spec.joins.push(JoinSpec::IntradayRollup(mask_rollup));
+    let mask_out = assemble_no_foreign(&mask_spec, Some(d(2024, 1, 2)), None).unwrap();
+
+    // All 3 positive-weight bars (including trailing 1e-13 at 14:55:00) must be selected;
+    // the 0-weight bar at 10:30:00 must stay 0.0.
+    assert_close(f64_vec(&mask_out.table, "all_cnt")[0], 3.0, 1e-12);
+    assert_close(f64_vec(&mask_out.table, "all_tail")[0], 1.0, 1e-12);
+    assert_close(f64_vec(&mask_out.table, "none_cnt")[0], 0.0, 1e-12);
+    // Unweighted top 50% desc -> 40 + 30 = 70; asc -> 10 + 20 = 30.
+    assert_close(f64_vec(&mask_out.table, "desc_score_sum")[0], 70.0, 1e-12);
+    assert_close(f64_vec(&mask_out.table, "asc_score_sum")[0], 30.0, 1e-12);
+
+    // Part B: Synthetic fixture for `intraday_same_slot_agg` with `std` and `cs_regresi`
+    // under both unshifted `x` and large-offset `x_big = 1e8 + x` (catastrophic cancellation guard).
+    let primary_agg = make_primary_batch(&[
+        ("000001.SZ", "20240102", 10.0),
+        ("000001.SZ", "20240103", 10.5),
+        ("000001.SZ", "20240104", 11.0),
+        ("000001.SZ", "20240105", 11.5),
+    ]);
+    let offset = 1e8_f64;
+    let bars_agg = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("ts_code", DataType::Utf8, false),
+            Field::new("trade_date", DataType::Utf8, false),
+            Field::new("bar_time", DataType::Utf8, false),
+            Field::new("val", DataType::Float64, false),
+            Field::new("y", DataType::Float64, false),
+            Field::new("x_base", DataType::Float64, false),
+            Field::new("x_big", DataType::Float64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec!["000001.SZ"; 8])),
+            Arc::new(StringArray::from(vec![
+                "20240102", "20240102", "20240103", "20240103", "20240104", "20240104", "20240105",
+                "20240105",
+            ])),
+            Arc::new(StringArray::from(vec![
+                "09:35:00", "14:55:00", "09:35:00", "14:55:00", "09:35:00", "14:55:00", "09:35:00",
+                "14:55:00",
+            ])),
+            // 09:35:00 val = [10, 12, 14, 20]; 14:55:00 val = [100, 100, 100, 100] (separate slot!)
+            Arc::new(Float64Array::from(vec![
+                10.0, 100.0, 12.0, 100.0, 14.0, 100.0, 20.0, 100.0,
+            ])),
+            // 09:35:00 y = [7.0, 9.5, 10.5, 14.0]
+            Arc::new(Float64Array::from(vec![
+                7.0, 0.0, 9.5, 0.0, 10.5, 0.0, 14.0, 0.0,
+            ])),
+            // 09:35:00 x_base = [1, 2, 3, 4]
+            Arc::new(Float64Array::from(vec![
+                1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0, 1.0,
+            ])),
+            // 09:35:00 x_big = 1e8 + [1, 2, 3, 4]
+            Arc::new(Float64Array::from(vec![
+                offset + 1.0,
+                offset + 1.0,
+                offset + 2.0,
+                offset + 1.0,
+                offset + 3.0,
+                offset + 1.0,
+                offset + 4.0,
+                offset + 1.0,
+            ])),
+        ],
+    )
+    .unwrap();
+
+    let mut agg_rollup = IntradayRollupJoin::new(
+        TableSource::new(bars_agg)
+            .with_frequency("5m")
+            .with_timestamp_col("bar_time")
+            .with_session_clock(SessionClock::CnEquity),
+    );
+    agg_rollup.bar_derived = vec![
+        (
+            "slot_std_inc".into(),
+            "intraday_same_slot_agg(val, bar_time, 3, \"std\", 2, 0)".into(),
+        ),
+        (
+            "slot_std_ex".into(),
+            "intraday_same_slot_agg(val, bar_time, 3, \"std\", 2, 1)".into(),
+        ),
+        (
+            "reg_base_inc".into(),
+            "intraday_same_slot_agg(y, bar_time, 4, \"cs_regresi\", 2, 0, x_base)".into(),
+        ),
+        (
+            "reg_big_inc".into(),
+            "intraday_same_slot_agg(y, bar_time, 4, \"cs_regresi\", 2, 0, x_big)".into(),
+        ),
+        (
+            "reg_big_ex".into(),
+            "intraday_same_slot_agg(y, bar_time, 4, \"cs_regresi\", 2, 1, x_big)".into(),
+        ),
+    ];
+    agg_rollup.aggs = vec![
+        ("std_inc".into(), "first(slot_std_inc)".into()),
+        ("std_ex".into(), "first(slot_std_ex)".into()),
+        ("reg_base".into(), "first(reg_base_inc)".into()),
+        ("reg_big".into(), "first(reg_big_inc)".into()),
+        ("reg_big_ex".into(), "first(reg_big_ex)".into()),
+    ];
+
+    let mut agg_spec = DataSpec::new(TableSource::new(primary_agg));
+    agg_spec.joins.push(JoinSpec::IntradayRollup(agg_rollup));
+    let full = assemble_no_foreign(&agg_spec, Some(d(2024, 1, 5)), None).unwrap();
+
+    // Verify `std` (ddof=1) both inclusive and exclude_current=1:
+    let std_inc = f64_vec(&full.table, "std_inc");
+    assert_eq!(std_inc[0], None);
+    assert_close(std_inc[1], 2.0_f64.sqrt(), 1e-12);
+    assert_close(std_inc[2], 2.0, 1e-12);
+    assert_close(std_inc[3], (52.0_f64 / 3.0).sqrt(), 1e-12);
+
+    let std_ex = f64_vec(&full.table, "std_ex");
+    assert_eq!(std_ex[0], None);
+    assert_eq!(std_ex[1], None);
+    assert_close(std_ex[2], 2.0_f64.sqrt(), 1e-12);
+    assert_close(std_ex[3], 2.0, 1e-12);
+
+    // Verify `cs_regresi` exact analytical OLS residuals for BOTH unshifted `x` and `1e8 + x`:
+    let reg_base = f64_vec(&full.table, "reg_base");
+    let reg_big = f64_vec(&full.table, "reg_big");
+    assert_eq!(reg_base[0], None);
+    assert_eq!(reg_big[0], None);
+    for (idx, expected) in [(1usize, 0.0_f64), (2, -0.25), (3, 0.45)] {
+        assert_close(reg_base[idx], expected, 1e-12);
+        assert_close(reg_big[idx], expected, 1e-12);
+        assert!(
+            (reg_base[idx].unwrap() - reg_big[idx].unwrap()).abs() <= 1e-12,
+            "large-offset cs_regresi drifted from unshifted at day {idx}: {:?} vs {:?}",
+            reg_base[idx],
+            reg_big[idx]
+        );
+    }
+
+    let reg_big_ex = f64_vec(&full.table, "reg_big_ex");
+    assert_eq!(reg_big_ex[0], None);
+    assert_eq!(reg_big_ex[1], None);
+    assert_close(reg_big_ex[2], -1.5, 1e-12);
+    assert_close(reg_big_ex[3], 1.5, 1e-12);
+
+    // Strict causal truncation invariance at cutoff = 2024-01-04 (tol = 0.0).
+    let trunc = assemble_no_foreign(&agg_spec, Some(d(2024, 1, 4)), None).unwrap();
+    for col in ["std_inc", "std_ex", "reg_base", "reg_big", "reg_big_ex"] {
+        assert_exact_f64_opt_slice(&f64_vec(&trunc.table, col), &f64_vec(&full.table, col)[..3]);
+    }
+}

@@ -185,6 +185,13 @@ fn fingerprint_source_root(root_str: &str, hasher: &mut Sha256) {
                 hasher.update(ns.to_le_bytes());
             }
         }
+        for cal_rel in ["hive/trade_cal/trade_cal.parquet", "trade_cal.parquet"] {
+            let cal_file = canonical.join(cal_rel);
+            if cal_file.is_file() {
+                hasher.update(cal_rel.as_bytes());
+                fingerprint_single_file(&cal_file, hasher);
+            }
+        }
         return;
     }
     // Generic Parquet directory (Hive / date-leaf): fingerprint every parquet file's
@@ -262,8 +269,20 @@ pub(super) fn compute_market_source_fingerprint(lab: &AlfarsLab, market_dataset:
         hasher.update(b"cal:");
         hasher.update(cal_src.as_bytes());
         hasher.update([0u8]);
+        hasher.update(b"cal_fp:");
+        hasher.update(cal.lineage().content_fingerprint().as_bytes());
+        hasher.update([0u8]);
         if let Some(cal_root) = env.env.source_roots.get(cal_src) {
             fingerprint_source_root(cal_root, &mut hasher);
+        } else if let Some(origin) = lab.data_spec_origin()
+            && let Some(ref cal_ts) = origin.spec.calendar
+            && let Some(files) = cal_ts.source.as_files()
+        {
+            hasher.update(b"cal_files:");
+            hasher.update((files.len() as u64).to_le_bytes());
+            for f in files {
+                fingerprint_single_file(f, &mut hasher);
+            }
         }
     }
     hex(hasher.finalize())
