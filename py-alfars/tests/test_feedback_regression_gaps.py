@@ -1,7 +1,7 @@
 """Synthetic end-to-end regression suite covering release-gate Python binding,
-ergonomic, and causality fixes (AF-023, AF-024, AF-028, AF-038, AF-040, AF-042,
-AF-052, AF-085, AF-122, AF-127, AF-145, AF-147, MappingProxyType, Pythonic
-`__repr__`, and fail-fast spec enum validation).
+ergonomic, and causality fixes (AF-009, AF-023, AF-024, AF-028, AF-038, AF-040,
+AF-042, AF-052, AF-085, AF-122, AF-127, AF-145, AF-147, AF-151, MappingProxyType,
+Pythonic `__repr__`, and fail-fast spec enum validation).
 
 Synthetic-data discipline: every market panel, event table, intraday bar stream,
 L2 depth snapshot, and mock ClickHouse payload in this file is generated
@@ -1045,3 +1045,225 @@ def test_fail_fast_enum_validation_on_spec_constructors() -> None:
         al.LgbmSpec(feature_transform="bogus_transform")
     with pytest.raises(ValueError, match="expanding"):
         al.LgbmSpec.from_dict({"fit_mode": "bogus_fit_mode"})
+
+
+# ---------------------------------------------------------------------------
+# 13. AF-151: ClickHouse leaky matching_source raises LookaheadError & writes
+#     zero cache files
+# ---------------------------------------------------------------------------
+
+
+def test_af151_pseudo_prod_leaky_clickhouse_snapshot_raises_lookahead_no_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AF-151: `lab.run_pseudo_prod(matching='snapshot', matching_source=ch_leaky)`
+    strictly raises `alfars.LookaheadError` (never `ValueError`) and writes zero
+    files to `cache_dir` when ClickHouse returns rows beyond `cutoff`.
+    """
+    codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"]
+    dates = _trading_dates(16, start=dt.date(2024, 3, 1))
+    cutoff_date = dates[10]
+
+    daily_df, _, _ = _make_synthetic_panel(
+        n_days=len(dates), codes=codes, start=dates[0], seed=151
+    )
+    snap_rows: list[dict[str, Any]] = []
+    for t, day in enumerate(dates):
+        ymd = int(day.strftime("%Y%m%d"))
+        day_iso = day.isoformat()
+        for j, code in enumerate(codes):
+            px = round(100.0 + 0.4 * t + 1.5 * j, 4)
+            snap_rows.append(
+                {
+                    "trade_date": ymd,
+                    "ts_code": code,
+                    "timestamp": f"{day_iso} 09:30:03",
+                    "bid_px_1": round(px * 0.999, 4),
+                    "bid_sz_1": 50_000.0,
+                    "ask_px_1": round(px * 1.001, 4),
+                    "ask_sz_1": 50_000.0,
+                    "last_px": px,
+                }
+            )
+    leaky_snap_df = pl.DataFrame(snap_rows)
+
+    class _LeakySnapCHHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            buf = io.BytesIO()
+            # Intentionally ignore cutoff WHERE clause and leak post-cutoff rows.
+            pq.write_table(pa.Table.from_pydict(leaky_snap_df.to_dict(as_series=False)), buf)
+            payload = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _ThreadedServer(("127.0.0.1", 0), _LeakySnapCHHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    monkeypatch.setenv("ALFARS_CH_URL", f"http://127.0.0.1:{port}/")
+    monkeypatch.setenv("ALFARS_CH_USER", "test_user")
+    monkeypatch.setenv("ALFARS_CH_PASSWORD", "test_pw")
+    monkeypatch.setenv("ALFARS_CH_DATABASE", "test_db")
+
+    cache_dir = tmp_path / "ch_leaky_snap_cache"
+    try:
+        ch_leaky = al.TableSource.from_clickhouse(
+            "ch_snap_leaky",
+            columns=list(leaky_snap_df.columns),
+            date_format="ymd_int",
+            frequency="tick",
+            timestamp_col="timestamp",
+            session_clock=al.SessionClock.cn_equity(),
+            cache_dir=cache_dir,
+        )
+        with al.AlfarsLab.from_data_spec(
+            al.DataSpec(primary=al.TableSource(daily_df)),
+            cutoff=cutoff_date.isoformat(),
+            data_range=(dates[0].isoformat(), cutoff_date.isoformat()),
+        ) as lab:
+            pipe = al.Pipeline(
+                factors={"mom": "cs_rank(close / ts_delay(close, 1) - 1.0)"},
+                optimizer=al.BookSpec(
+                    solver="kkt", mode="long_only", max_weight=0.4, target_sum=1.0
+                ),
+                execution=al.ExecutionSpec(
+                    tier="t2", sizing="nav", execution="open", fee=0.0005, tradable=True
+                ),
+            )
+            with pytest.raises(al.LookaheadError) as exc_info:
+                lab.run_pseudo_prod(
+                    pipe,
+                    window=(dates[3].isoformat(), cutoff_date.isoformat()),
+                    initial_cash=200_000.0,
+                    matching="snapshot",
+                    matching_source=ch_leaky,
+                )
+            assert not isinstance(exc_info.value, ValueError)
+            assert not cache_dir.exists() or list(cache_dir.rglob("*")) == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 14. AF-009: In-place overwrite of external cal.parquet invalidates market
+#     cache for both from_parquet and from_data_spec, and cache_dir=None
+#     writes zero files to disk
+# ---------------------------------------------------------------------------
+
+
+def test_af009_external_calendar_overwrite_invalidates_quantile_market_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AF-009: overwriting an external `cal.parquet` in-place (preserving path
+    and open trading days inside `data_range`) flips `market_cache_hit` from
+    `True` to `False` for both `AlfarsLab.from_parquet(..., calendar_source=...)`
+    and `AlfarsLab.from_data_spec(DataSpec(..., calendar=...))`, while
+    `cache_dir=None` writes zero files to disk.
+    """
+    codes = [f"0000{i:02d}.SZ" for i in range(1, 10)]
+    panel_df, dates, _ = _make_synthetic_panel(
+        n_days=16, codes=codes, start=dt.date(2024, 1, 2), seed=9
+    )
+    canonical_cols = [
+        "trade_date",
+        "ts_code",
+        "open",
+        "high",
+        "low",
+        "close",
+        "prev_close",
+        "vwap",
+        "volume",
+        "amount",
+        "adj_factor",
+    ]
+    pq_path = tmp_path / "panel.parquet"
+    cal_path = tmp_path / "cal.parquet"
+    panel_df.select(canonical_cols).write_parquet(pq_path)
+
+    base_cal_ymds = [d.strftime("%Y%m%d") for d in dates]
+    extra_closed_ymd = (dates[-1] + dt.timedelta(days=1)).strftime("%Y%m%d")
+    data_range = (dates[0].isoformat(), dates[-1].isoformat())
+    cutoff = dates[-1].isoformat()
+
+    def _write_cal(with_extra_closed_day: bool) -> None:
+        ymds = list(base_cal_ymds)
+        flags = [1] * len(base_cal_ymds)
+        if with_extra_closed_day:
+            ymds.append(extra_closed_ymd)
+            flags.append(0)
+        pl.DataFrame({"cal_date": ymds, "is_open": flags}).write_parquet(cal_path)
+
+    def _open_lab(mode: str) -> al.AlfarsLab:
+        if mode == "from_parquet":
+            return al.AlfarsLab.from_parquet(
+                pq_path,
+                calendar_source=cal_path,
+                cutoff=cutoff,
+                data_range=data_range,
+            )
+        spec = al.DataSpec(primary=pq_path, calendar=cal_path)
+        return al.AlfarsLab.from_data_spec(
+            spec,
+            cutoff=cutoff,
+            data_range=data_range,
+        )
+
+    for mode in ("from_parquet", "from_data_spec"):
+        # 1) Disk-backed cache_dir: cross-session hit -> in-place overwrite -> miss
+        cache_dir = tmp_path / f"market_cache_{mode}"
+        cache_dir.mkdir()
+        _write_cal(with_extra_closed_day=False)
+
+        with _open_lab(mode) as lab1:
+            sig1 = lab1.factor.eval("cs_rank(close / ts_delay(close, 1) - 1.0)")
+            rep1 = lab1.backtest_quantiles(sig1, groups=3, ic_horizon=1, cache_dir=cache_dir)
+            assert rep1["timings"]["market_cache_hit"] is False
+
+        with _open_lab(mode) as lab2:
+            sig2 = lab2.factor.eval("cs_rank(close / ts_delay(close, 1) - 1.0)")
+            rep2 = lab2.backtest_quantiles(sig2, groups=3, ic_horizon=1, cache_dir=cache_dir)
+            assert rep2["timings"]["market_cache_hit"] is True
+
+        # Overwrite cal.parquet in-place keeping path and data_range open days identical
+        _write_cal(with_extra_closed_day=True)
+
+        with _open_lab(mode) as lab3:
+            sig3 = lab3.factor.eval("cs_rank(close / ts_delay(close, 1) - 1.0)")
+            rep3 = lab3.backtest_quantiles(sig3, groups=3, ic_horizon=1, cache_dir=cache_dir)
+            assert rep3["timings"]["market_cache_hit"] is False
+
+        # 2) cache_dir=None: in-session hit -> in-place overwrite -> miss, ZERO disk files
+        work_dir = tmp_path / f"no_cache_cwd_{mode}"
+        work_dir.mkdir()
+        monkeypatch.chdir(work_dir)
+        _write_cal(with_extra_closed_day=False)
+        before_files = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_file())
+
+        with _open_lab(mode) as lab_mem:
+            sig_m = lab_mem.factor.eval("cs_rank(close / ts_delay(close, 1) - 1.0)")
+            r_cold = lab_mem.backtest_quantiles(sig_m, groups=3, ic_horizon=1, cache_dir=None)
+            assert r_cold["timings"]["market_cache_hit"] is False
+
+            r_hit = lab_mem.backtest_quantiles(sig_m, groups=3, ic_horizon=1, cache_dir=None)
+            assert r_hit["timings"]["market_cache_hit"] is True
+
+            _write_cal(with_extra_closed_day=True)
+
+            r_inv = lab_mem.backtest_quantiles(sig_m, groups=3, ic_horizon=1, cache_dir=None)
+            assert r_inv["timings"]["market_cache_hit"] is False
+
+        after_files = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_file())
+        assert after_files == before_files
+        assert list(work_dir.rglob("*")) == []

@@ -104,6 +104,7 @@ jobs:
             tests/test_factor_board_server.py \
             tests/test_factor_cache.py \
             tests/test_factor_postprocess.py \
+            tests/test_feedback_regression_gaps.py \
             tests/test_intraday_bar_and_futures_contracts.py \
             tests/test_intraday_snapshot_and_lob.py \
             tests/test_lab_core.py \

@@ -460,7 +460,7 @@ def test_af151_clickhouse_post_query_cutoff_cache_guard(
         src = al.TableSource.from_clickhouse(
             "tbl", date_col="trade_date", symbol_col="ts_code", date_format="ymd_str", cache_dir=cdir
         )
-        with pytest.raises((al.LookaheadError, RuntimeError)):
+        with pytest.raises(al.LookaheadError):
             al.AlfarsLab.from_data_spec(al.DataSpec(primary=src), cutoff=dates[10])
         assert not cdir.exists() or list(cdir.glob("*")) == []
     finally:
