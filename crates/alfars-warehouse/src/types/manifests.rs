@@ -1,7 +1,9 @@
 //! Warehouse artifact manifests, encoders, entity kinds, dependency edges, config, and rows.
 
 use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::path::{Component, Path};
 
 use alfars_contracts::domain_ids::warehouse::{
     WarehouseArtifactId, WarehouseDependencyEdgeId, WarehouseForeignId,

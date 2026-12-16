@@ -1,10 +1,12 @@
 //! Core `FactorWarehouseStore` lifecycle, mode isolation, authority leases, locks, and head I/O.
 
+#[cfg(any(target_os = "linux", windows))]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(windows)]
 use std::io::Write;
+#[cfg(any(target_os = "linux", windows))]
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,10 +32,6 @@ use alfars_persistence::fs::windows::{
 use alfars_persistence::fs::{open_regular_nofollow, read_regular_file_bounded};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 
-#[cfg(windows)]
-use crate::fs_adapter::create_file;
-#[cfg(not(target_os = "linux"))]
-use crate::fs_adapter::open_lock;
 #[cfg(target_os = "linux")]
 use crate::fs_adapter::unix::{
     ensure_format_file_atomic, open_directory_nofollow, open_lock_nofollow,
@@ -43,14 +41,19 @@ use crate::fs_adapter::unix::{
 };
 #[cfg(not(any(target_os = "linux", windows)))]
 use crate::fs_adapter::unsupported_factor_warehouse_filesystem;
+#[cfg(target_os = "linux")]
+use crate::fs_adapter::validate_owned_path;
 #[cfg(windows)]
 use crate::fs_adapter::windows;
 #[cfg(any(target_os = "linux", windows))]
-use crate::fs_adapter::{HeadsValidationMode, LOCAL_STORE_FORMAT, try_acquire_local_writer_mutex};
 use crate::fs_adapter::{
-    PreparedObject, WarehouseFile, cleanup_maintenance_attempts_nofollow, create_dirs, sync_dir,
-    validate_owned_path,
+    HeadsValidationMode, LOCAL_STORE_FORMAT, create_dirs, try_acquire_local_writer_mutex,
 };
+use crate::fs_adapter::{
+    PreparedObject, WarehouseFile, cleanup_maintenance_attempts_nofollow, sync_dir,
+};
+#[cfg(windows)]
+use crate::fs_adapter::{create_file, open_file, open_lock, remove_file};
 use crate::parquet_io::{
     WarehouseArtifactReader, open_artifact_reader, read_batch_commit_parquet, read_batch_parquet,
     validate_artifact_storage, validate_explicit_parquet,
@@ -59,9 +62,11 @@ use crate::query_index::{QueryIndexContext, validate_committed_query_tree};
 use crate::types::{
     ArtifactWriteContext, FactorWarehouseConfig, FamilyQueryIndexKind, NamespaceHeadRecord,
     WarehouseArtifactManifest, WarehouseBatch, WarehouseBatchCommit, WarehouseOrphanSnapshotEntry,
-    WarehousePublicationGeneration, content_path, fs_error, integrity, is_query_index_artifact,
-    validate_sha256_hex, warehouse_id_error,
+    WarehousePublicationGeneration, content_path, integrity, is_query_index_artifact,
+    warehouse_id_error,
 };
+#[cfg(any(target_os = "linux", windows))]
+use crate::types::{fs_error, validate_sha256_hex};
 
 pub(crate) struct LocalWarehouseInner {
     pub(crate) config: FactorWarehouseConfig,

@@ -1,12 +1,15 @@
 //! Cross-platform L1 persistence adapter (`→ types`, zero `parking_lot`, zero `sha2`).
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
+#[cfg(any(target_os = "linux", windows))]
+use std::collections::HashSet;
 use std::fs;
 #[cfg(not(windows))]
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(any(target_os = "linux", windows))]
 use std::sync::{Mutex, OnceLock};
 
 use alfars_contracts::domain_ids::warehouse::WarehouseForeignId;
@@ -30,8 +33,8 @@ pub(crate) mod windows;
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    PreparedBinding, WarehouseFile, create_dirs, create_file, open_file, open_lock,
-    promote_immutable, promote_prevalidated_immutable, remove_file,
+    WarehouseFile, create_dirs, create_file, open_file, open_lock, promote_immutable,
+    promote_prevalidated_immutable, remove_file,
 };
 #[cfg(not(windows))]
 pub(crate) type WarehouseFile = File;
@@ -633,11 +636,13 @@ impl CheckpointDirectory {
         key: &WarehouseForeignId,
         create: bool,
     ) -> Result<Option<Self>, PersistenceError> {
+        #[cfg(any(target_os = "linux", windows))]
         let names = [
             "checkpoints".to_string(),
             namespace_key(namespace)?,
             key.as_str().to_string(),
         ];
+        #[cfg(any(target_os = "linux", windows))]
         let mut path = canonical_root.to_path_buf();
         #[cfg(target_os = "linux")]
         {
@@ -680,7 +685,7 @@ impl CheckpointDirectory {
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = (names, path, create);
+            let _ = (canonical_root, namespace, key, create);
             Err(unsupported_factor_warehouse_filesystem())
         }
     }

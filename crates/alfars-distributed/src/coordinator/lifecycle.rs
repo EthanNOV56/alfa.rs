@@ -1,38 +1,51 @@
 //! Coordinator authority lifecycle, journal persistence, lease/blob fencing,
 //! and coordination audit emission (Depth-3 submodule, ADR-021).
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::io::Read;
 use std::net::TcpListener;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 use alfars_contracts::domain_ids::distributed::{
     DistributedResearchErrorCode, ResearchTaskId, ResearchWorkerId, ResearchWorkerSessionId,
 };
+#[cfg(target_os = "linux")]
 use alfars_core::time::Timestamp;
+#[cfg(target_os = "linux")]
 use alfars_data::storage::sources::tushare::mining_snapshot::MiningDataSnapshotManifest;
 use alfars_lab::{AlfarsLab, FactorResearchProfile, LabError};
-use alfars_persistence::{Checkpoint, CheckpointStore, ResearchLocalPersistenceStore};
+#[cfg(target_os = "linux")]
+use alfars_persistence::ResearchLocalPersistenceStore;
+use alfars_persistence::{Checkpoint, CheckpointStore};
 
-use crate::authority::{
-    CredentialRoster, DistributedResearchJournal, FactorWarehouseCoordinatorAuthority,
-    PendingCoordinationAudit,
-};
+#[cfg(target_os = "linux")]
+use crate::authority::{CredentialRoster, FactorWarehouseCoordinatorAuthority};
+use crate::authority::{DistributedResearchJournal, PendingCoordinationAudit};
+#[cfg(target_os = "linux")]
 use crate::config::DistributedResearchLaunchConfig;
 use crate::coordination_audit::ResearchCoordinationAuditKind;
 use crate::coordinator::DistributedResearchCoordinator;
+#[cfg(target_os = "linux")]
+use crate::error::hash_canonical;
 use crate::error::{
-    FORMAT_VERSION, distributed_error, distributed_persistence_error, hash_canonical, valid_sha256,
+    FORMAT_VERSION, distributed_error, distributed_persistence_error, valid_sha256,
 };
+#[cfg(target_os = "linux")]
 use crate::transfer::{
     ResearchCoordinatorAuthorityBinding, ResearchCoordinatorAuthorityBindingInput,
+};
+use crate::transfer::{
     ResearchTransferBlobDescriptor, ResearchTransferMediaType, ResearchTransferStore,
 };
+#[cfg(target_os = "linux")]
+use crate::types::ResearchWorkerDrainReceipt;
 use crate::types::{
     MiningWaveState, ResearchBlobLeaseAuthorization, ResearchBlobUploadReceipt,
     ResearchTaskEnvelope, ResearchTaskLease, ResearchTaskState, ResearchTaskStatus,
-    ResearchWorkerDrainReceipt, ResearchWorkerState,
+    ResearchWorkerState,
 };
 
 impl DistributedResearchCoordinator {

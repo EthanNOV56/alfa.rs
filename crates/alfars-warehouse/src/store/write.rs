@@ -14,6 +14,8 @@ use crate::fs_adapter::{
     prepared_batch_fingerprint, promote_immutable, promote_prevalidated_immutable, remove_file,
     sha256_file, validate_prepared_object,
 };
+#[cfg(windows)]
+use crate::fs_adapter::{sync_dir, windows};
 use crate::parquet_io::{
     read_batch_commit_parquet, read_batch_parquet, read_query_index_storage,
     validate_artifact_storage, write_artifact_parquet, write_batch_commit_parquet,

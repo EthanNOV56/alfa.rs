@@ -3,7 +3,9 @@
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
 

@@ -1,7 +1,10 @@
 //! Offline reachability graph traversal and paginated orphan-audit sessions.
 
 use std::fs;
+#[cfg(not(windows))]
 use std::io::BufReader;
+#[cfg(windows)]
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use alfars_contracts::domain_ids::warehouse::{WarehouseArtifactId, WarehouseBatchId};
@@ -280,9 +283,8 @@ fn collect_namespace_heads(
     sorter: &mut ExternalLineSorter,
 ) -> Result<(), PersistenceError> {
     #[cfg(windows)]
-    let heads_guard =
-        alfars_persistence::fs::windows::WindowsStableDirectory::open(&store.root_join("heads"))
-            .map_err(|e| fs_error(io::Error::other(e)))?;
+    let heads_guard = WindowsStableDirectory::open(&store.root_join("heads"))
+        .map_err(|e| fs_error(io::Error::other(e)))?;
     for entry in fs::read_dir(store.root_join("heads")).map_err(fs_error)? {
         let entry = entry.map_err(fs_error)?;
         let name = entry
@@ -392,14 +394,13 @@ fn collect_content_files(
     mut observe: impl FnMut(&str, Option<u128>) -> Result<(), PersistenceError>,
 ) -> Result<(), PersistenceError> {
     #[cfg(windows)]
-    let root_guard = alfars_persistence::fs::windows::WindowsStableDirectory::open(root)
-        .map_err(|e| fs_error(io::Error::other(e)))?;
+    let root_guard =
+        WindowsStableDirectory::open(root).map_err(|e| fs_error(io::Error::other(e)))?;
     for prefix in fs::read_dir(root).map_err(fs_error)? {
         let prefix = prefix.map_err(fs_error)?;
         #[cfg(windows)]
-        let prefix_guard =
-            alfars_persistence::fs::windows::WindowsStableDirectory::open(&prefix.path())
-                .map_err(|e| fs_error(io::Error::other(e)))?;
+        let prefix_guard = WindowsStableDirectory::open(&prefix.path())
+            .map_err(|e| fs_error(io::Error::other(e)))?;
         let metadata = fs::symlink_metadata(prefix.path()).map_err(fs_error)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(integrity("content prefix is not a no-follow directory"));
@@ -703,6 +704,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    #[cfg(windows)]
+    use crate::fs_adapter::windows;
     use crate::fs_adapter::{
         LOCAL_STORE_FORMAT, PreparedObject, promote_immutable, promote_prevalidated_immutable,
     };
@@ -3446,6 +3449,10 @@ mod tests {
 #[cfg(test)]
 #[cfg(not(any(target_os = "linux", windows)))]
 mod non_linux_tests {
+    use std::sync::atomic::AtomicU8;
+
+    use alfars_contracts::governance::artifact_closure::WarehouseMode;
+
     use super::super::lifecycle::*;
     use super::*;
     use crate::types::FactorWarehouseConfig;
@@ -3492,6 +3499,8 @@ mod non_linux_tests {
 #[cfg(test)]
 #[cfg(windows)]
 mod windows_tests {
+    use alfars_contracts::domain_ids::warehouse::WarehouseForeignId;
+
     use super::super::lifecycle::*;
     use super::tests::{config, context, policy_batch, prepare_w1_batch};
     use super::*;
