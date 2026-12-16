@@ -2,10 +2,13 @@
 name = "alfars-finmath"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Pure-Rust scalar quantitative finance math solvers for options, implied volatility, bonds, and Merton DD."
+keywords = ["quantitative-finance", "options", "black-scholes", "fixed-income", "math"]
+categories = ["finance", "mathematics", "algorithms"]
 
 [dependencies]
 libm.workspace = true

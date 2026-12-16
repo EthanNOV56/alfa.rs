@@ -757,7 +757,7 @@ fn worker_declaration(
     let operating_system = host_worker_os()?;
     let architecture = host_worker_architecture()?;
     let binary_sha256 = sha256_reader(open_running_executable()?)?;
-    let cargo_lock_sha256 = sha256_hex_bytes(include_bytes!("../../../Cargo.lock"))?;
+    let cargo_lock_sha256 = alfars_core::provenance::cargo_lock_sha256().to_string();
     let mut feature = Sha256Sink::new();
     feature
         .write_all(b"alfars.research-worker-features.v1\0")

@@ -2,10 +2,13 @@
 name = "alfars-contracts"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Pure cross-layer financial domain contracts, market data views, and governance schemas for alfa.rs."
+keywords = ["quantitative-finance", "finance", "contracts", "market-data", "governance"]
+categories = ["finance", "data-structures"]
 
 [dependencies]
 alfars-core.workspace = true

@@ -2,10 +2,13 @@
 name = "alfars-portfolio"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Multi-sleeve portfolio blending, mark-to-market valuation, deadzone filtering, and lot-rounded rebalance planning for alfa.rs."
+keywords = ["quantitative-finance", "portfolio", "rebalancing", "trading", "multi-sleeve"]
+categories = ["finance", "algorithms"]
 
 [dependencies]
 alfars-contracts.workspace = true

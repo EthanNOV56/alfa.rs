@@ -2,10 +2,13 @@
 name = "alfars-audit"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "WAL-backed governance audit engine, hash-chained factor decisions, promotion verification, and post-trade reconciliation for alfa.rs."
+keywords = ["quantitative-finance", "audit", "governance", "reconciliation", "wal"]
+categories = ["finance", "database"]
 
 [dependencies]
 alfars-contracts.workspace = true

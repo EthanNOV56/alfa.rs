@@ -193,7 +193,7 @@ All seven Stratum-1 modules maintain **zero `core → crate::legacy::*` imports*
 ### 2.3 `factor_library` (`crates/alfars-lab/src/factor_library.rs`) — Eliminating `GateEvidence` Leak
 
 - **Eliminated Legacy Seam (`factor_library.rs:416`)**:
-  - Core `factor_library.rs` retains the pure static JSON catalog (`assets/factor_library/daily-v1.json`) and its read-only DTOs/queries: `LibraryCatalog`, `LibraryCounts`, `LibraryDefinition`, `LibraryDirection`, `LibraryField`, `LibraryReference`, `LibrarySource`, `LibraryWarmup`, `DefinitionReadiness`, `factor_library_catalog()`, `factor_definition(id)`.
+  - Core `factor_library.rs` retains the pure static JSON catalog (`crates/alfars-lab/assets/factor_library/daily-v1.json`) and its read-only DTOs/queries: `LibraryCatalog`, `LibraryCounts`, `LibraryDefinition`, `LibraryDirection`, `LibraryField`, `LibraryReference`, `LibrarySource`, `LibraryWarmup`, `DefinitionReadiness`, `factor_library_catalog()`, `factor_definition(id)`.
   - Moves `definition_candidate(...)`, `candidate_warmup(...)`, and `AlfarsLab::factor_library_candidate(...)` (which construct legacy `FactorCandidateSpec` containing `alfars_expr::legacy::registry::GateEvidence`) into `legacy::factor_warehouse` (`LegacyLabWarehouseExt`).
   - Deletes the `3` broken `REAL_LAKE` real-config tests (`factor_library.rs:733–1160`) in Stage 1a/1b so offline `--lib` compiles cleanly.
 - **Callers**: `crates/alfars-lab/tests/factor_library_catalog.rs`, `legacy/factor_warehouse.rs`, `legacy/strat_legacy.rs`.

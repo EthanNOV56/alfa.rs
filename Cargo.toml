@@ -25,31 +25,32 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
 license = "AGPL-3.0-only"
 repository = "https://github.com/EthanNOV56/alfa.rs"
+readme = "README.md"
 
 [workspace.dependencies]
 # Internal workspace crates
-alfars-core = { path = "crates/alfars-core" }
-alfars-contracts = { path = "crates/alfars-contracts" }
-alfars-finmath = { path = "crates/alfars-finmath" }
-alfars-data = { path = "crates/alfars-data" }
-alfars-persistence = { path = "crates/alfars-persistence" }
-alfars-audit = { path = "crates/alfars-audit" }
-alfars-expr = { path = "crates/alfars-expr" }
-alfars-risk = { path = "crates/alfars-risk" }
-alfars-strat = { path = "crates/alfars-strat" }
-alfars-book = { path = "crates/alfars-book" }
-alfars-portfolio = { path = "crates/alfars-portfolio" }
-alfars-executor = { path = "crates/alfars-executor" }
-alfars-diag = { path = "crates/alfars-diag" }
-alfars-warehouse = { path = "crates/alfars-warehouse" }
-alfars-mine = { path = "crates/alfars-mine" }
-alfars-lab = { path = "crates/alfars-lab" }
-alfars-distributed = { path = "crates/alfars-distributed" }
+alfars-core = { version = "0.6.0", path = "crates/alfars-core" }
+alfars-contracts = { version = "0.6.0", path = "crates/alfars-contracts" }
+alfars-finmath = { version = "0.6.0", path = "crates/alfars-finmath" }
+alfars-data = { version = "0.6.0", path = "crates/alfars-data" }
+alfars-persistence = { version = "0.6.0", path = "crates/alfars-persistence" }
+alfars-audit = { version = "0.6.0", path = "crates/alfars-audit" }
+alfars-expr = { version = "0.6.0", path = "crates/alfars-expr" }
+alfars-risk = { version = "0.6.0", path = "crates/alfars-risk" }
+alfars-strat = { version = "0.6.0", path = "crates/alfars-strat" }
+alfars-book = { version = "0.6.0", path = "crates/alfars-book" }
+alfars-portfolio = { version = "0.6.0", path = "crates/alfars-portfolio" }
+alfars-executor = { version = "0.6.0", path = "crates/alfars-executor" }
+alfars-diag = { version = "0.6.0", path = "crates/alfars-diag" }
+alfars-warehouse = { version = "0.6.0", path = "crates/alfars-warehouse" }
+alfars-mine = { version = "0.6.0", path = "crates/alfars-mine" }
+alfars-lab = { version = "0.6.0", path = "crates/alfars-lab" }
+alfars-distributed = { version = "0.6.0", path = "crates/alfars-distributed" }
 
 # Core / serialization / crypto / OS
 serde = { version = "1.0", features = ["derive"] }

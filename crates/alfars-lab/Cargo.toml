@@ -2,10 +2,13 @@
 name = "alfars-lab"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Point-in-time quantitative research session, declarative pipeline orchestration, truncation audits, and factor board for alfa.rs."
+keywords = ["quantitative-finance", "backtesting", "point-in-time", "research", "pipeline"]
+categories = ["finance", "science", "simulation"]
 
 [features]
 gpu = ["alfars-executor/gpu"]

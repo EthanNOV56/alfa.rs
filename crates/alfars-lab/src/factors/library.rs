@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::LabError;
 use alfars_expr::{CheckedExpr, OperatorRegistry, WarmupRequirements};
 
-const ASSET: &str = include_str!("../../../../assets/factor_library/daily-v1.json");
+const ASSET: &str = include_str!("../../assets/factor_library/daily-v1.json");
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

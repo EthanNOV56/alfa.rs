@@ -167,10 +167,13 @@ pub fn git_hash() -> &'static str;
 
 #[must_use]
 pub fn rustc_semver() -> &'static str;
+
+#[must_use]
+pub fn cargo_lock_sha256() -> &'static str;
 ```
 
 ### Contract
-- Zero `build.rs`: values are lazily initialized once via `OnceLock` from environment overrides (`ALFARS_BUILD_ID`, `ALFARS_GIT_HASH`, `ALFARS_RUSTC_SEMVER`) with deterministic fallbacks (`alfars-<CARGO_PKG_VERSION>`, `"dev"`, `"rustc-workspace"`).
+- Zero `build.rs`: values are lazily initialized once via `OnceLock` from environment overrides (`ALFARS_BUILD_ID`, `ALFARS_GIT_HASH`, `ALFARS_RUSTC_SEMVER`, `ALFARS_CARGO_LOCK_SHA256`) with deterministic fallbacks (`alfars-<CARGO_PKG_VERSION>`, `"dev"`, `"rustc-workspace"`, and `option_env!("ALFARS_CARGO_LOCK_SHA256")` → `""` so distributed workers fail closed when no full lockfile SHA-256 is supplied).
 - **Direct cut (zero `#[deprecated]` shims)**: `alfars_core::build_info` was removed and replaced directly by `alfars_core::provenance` (re-exported as `alfars::provenance`) across all workspace callers so strict `-- -D warnings` gates remain untouched.
 
 ---

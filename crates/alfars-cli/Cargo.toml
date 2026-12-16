@@ -2,10 +2,13 @@
 name = "alfars-cli"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Command-line tools for Tushare and AkShare market data ingestion, Parquet Hive migration, config bootstrap, and cluster control in alfa.rs."
+keywords = ["quantitative-finance", "cli", "market-data", "parquet", "ingestion"]
+categories = ["finance", "command-line-utilities"]
 
 [dependencies]
 alfars-core.workspace = true

@@ -2,10 +2,13 @@
 name = "alfars-expr"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Checked multi-frequency expression compiler, cross-factor CSE DAG evaluator, and Alpha158/101/191 factor catalog for alfa.rs."
+keywords = ["quantitative-finance", "factor-investing", "alpha101", "alpha158", "expression"]
+categories = ["finance", "science", "algorithms"]
 
 [dependencies]
 ahash.workspace = true

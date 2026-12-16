@@ -2,12 +2,12 @@
 name = "alfars"
 version.workspace = true
 edition.workspace = true
-publish = false
-description = "High-performance quant workflow with Rust core and Python bindings."
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["quantitative-finance", "trading", "backtesting", "factor-investing", "pyo3"]
+readme.workspace = true
+description = "Pure-Rust point-in-time quantitative research, portfolio optimization, and backtesting facade for alfa.rs."
+keywords = ["quantitative-finance", "trading", "backtesting", "factor-investing", "portfolio"]
 categories = ["finance", "science"]
 
 [lib]

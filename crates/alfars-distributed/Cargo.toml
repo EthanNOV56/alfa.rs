@@ -2,10 +2,13 @@
 name = "alfars-distributed"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Single-authority distributed factor mining coordinator, worker runtime, lease management, and replayable audit log for alfa.rs."
+keywords = ["quantitative-finance", "distributed", "factor-mining", "worker", "coordinator"]
+categories = ["finance", "concurrency", "network-programming"]
 
 [features]
 gpu = ["alfars-lab/gpu"]

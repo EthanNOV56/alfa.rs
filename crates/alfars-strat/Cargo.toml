@@ -2,10 +2,13 @@
 name = "alfars-strat"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Purged walk-forward linear models, causal online experts, signal synthesis, and LightGBM C-API modeling for alfa.rs."
+keywords = ["quantitative-finance", "machine-learning", "lightgbm", "walk-forward", "alpha"]
+categories = ["finance", "science", "algorithms"]
 
 [dependencies]
 alfars-contracts.workspace = true

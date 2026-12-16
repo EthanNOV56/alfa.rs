@@ -70,8 +70,8 @@ struct RawPaths {
 
 pub(crate) const DEFAULT_ENDPOINT: &str = "http://api.tushare.pro";
 
-/// Embedded template (single source of truth with `examples/configs/config.example.toml`).
-const EXAMPLE_CONFIG: &str = include_str!("../../../../../examples/configs/config.example.toml");
+/// Embedded template (kept byte-identical with `examples/configs/config.example.toml`).
+const EXAMPLE_CONFIG: &str = include_str!("../../../assets/config.example.toml");
 
 /// User home directory: `$HOME` on Unix and Git Bash, `%USERPROFILE%` on
 /// native Windows shells (cmd/PowerShell do not set HOME); last resort "."
@@ -628,5 +628,20 @@ mod tests {
             b"from_env"
         );
         assert!(resolve_token(None, &|_| None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn embedded_example_config_matches_workspace_template() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if !workspace_root.join("Cargo.toml").is_file() {
+            return;
+        }
+        let workspace_bytes =
+            std::fs::read(workspace_root.join("examples/configs/config.example.toml")).unwrap();
+        assert_eq!(
+            EXAMPLE_CONFIG.as_bytes(),
+            workspace_bytes.as_slice(),
+            "crates/alfars-cli/assets/config.example.toml drifted from examples/configs/config.example.toml"
+        );
     }
 }

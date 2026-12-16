@@ -2,10 +2,13 @@
 name = "alfars-server"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Hardened Axum HTTP/1.1 control-plane server for alfa.rs quantitative research and governance workflows."
+keywords = ["quantitative-finance", "http-server", "axum", "trading", "control-plane"]
+categories = ["finance", "web-programming::http-server"]
 
 [[bin]]
 name = "alfars-server"

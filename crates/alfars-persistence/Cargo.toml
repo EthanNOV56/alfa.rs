@@ -2,10 +2,13 @@
 name = "alfars-persistence"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Crash-safe atomic filesystem writes, content-addressed storage, checkpoints, LZ4 compression, and hash-chained WALs for alfa.rs."
+keywords = ["persistence", "wal", "atomic-write", "cas", "lz4"]
+categories = ["filesystem", "database"]
 
 [dependencies]
 alfars-core.workspace = true

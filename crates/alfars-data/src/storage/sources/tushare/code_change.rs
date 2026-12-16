@@ -14,8 +14,7 @@ use crate::{DataError, Sha256Hasher};
 use alfars_core::time::Date;
 
 pub const BUILTIN_CN_ASHARE_V1: &str = "cn_ashare_v1";
-const BUILTIN_CN_ASHARE_V1_CSV: &str =
-    include_str!("../../../../../../assets/rules/security_code_changes/cn_code_changes.csv");
+const BUILTIN_CN_ASHARE_V1_CSV: &str = include_str!("../../../../assets/cn_code_changes.csv");
 const EXPECTED_HEADER: &str = "canonical_symbol,previous_symbol,effective_date,note";
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 const MAX_SYMBOL_BYTES: usize = 16;

@@ -27,10 +27,35 @@ allow = [
     "BSL-1.0",
     "Unicode-3.0",
 ]
-
-# Workspace crates (`publish = false`) are licensed under `AGPL-3.0-only`,
+# First-party publishable workspace crates are licensed under `AGPL-3.0-only`,
 # while third-party dependencies remain strictly limited to the permissive
 # allowlist above (all one-way compatible with AGPL-3.0-only).
+exceptions = [
+    { allow = ["AGPL-3.0-only"], crate = "alfars" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-core" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-contracts" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-finmath" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-data" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-persistence" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-audit" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-expr" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-risk" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-strat" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-book" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-portfolio" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-executor" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-diag" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-warehouse" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-mine" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-lab" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-distributed" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-server" },
+    { allow = ["AGPL-3.0-only"], crate = "alfars-cli" },
+]
+
+# Private workspace crate (`alfars-py`, `publish = false`) is ignored here so
+# `exceptions` above stays exact with zero `license-exception-not-encountered`
+# warnings.
 [licenses.private]
 ignore = true
 

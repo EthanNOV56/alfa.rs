@@ -29,7 +29,7 @@ including:
 Public Benchmark Factor Citations
 -------------------------------------------------------------------------------
 
-The bundled public benchmark catalog (`assets/factor_library/daily-v1.json`)
+The bundled public benchmark catalog (`crates/alfars-lab/assets/factor_library/daily-v1.json`)
 contains only publicly published academic and open-source benchmark factor
 expressions:
 

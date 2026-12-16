@@ -195,7 +195,7 @@ crates/alfars-lab/src/               # Reorganized Rust 2024 Layout (11 top-leve
 │
 ├── factors.rs                       # Declarative factor domain facade
 ├── factors/                         # 6 files + 4-file `matrix/` subdir
-│   ├── library.rs                   # Curated static factor library catalog assets (`assets/factor_library/daily-v1.json`)
+│   ├── library.rs                   # Curated static factor library catalog assets (`crates/alfars-lab/assets/factor_library/daily-v1.json`)
 │   ├── cache.rs                     # Content-addressed `.afac` factor disk cache (L0a `Sha256Sink` + L1 LZ4/atomic writes)
 │   ├── matrix.rs                    # Parallel multi-factor matrix & dynamic universe facade
 │   ├── matrix/                      # 5 cohesive subfiles (`types <- universe <- {eval, raw} <- chunked`)

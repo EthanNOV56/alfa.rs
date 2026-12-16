@@ -2,10 +2,13 @@
 name = "alfars-diag"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Factor diagnostics, Rank IC, HAC, BH/BY-FDR, DSR, CSCV-PBO overfitting tests, and tearsheet analytics for alfa.rs."
+keywords = ["quantitative-finance", "diagnostics", "backtesting", "statistics", "tearsheet"]
+categories = ["finance", "science", "mathematics"]
 
 [dependencies]
 alfars-contracts.workspace = true

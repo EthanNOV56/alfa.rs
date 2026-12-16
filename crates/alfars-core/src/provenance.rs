@@ -42,9 +42,37 @@ pub fn rustc_semver() -> &'static str {
     VER.get_or_init(|| env_or_default("ALFARS_RUSTC_SEMVER", || "rustc-workspace".to_string()))
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn resolve_cargo_lock_sha256(runtime: Option<&str>, compile_time: Option<&str>) -> String {
+    non_empty_trimmed(runtime)
+        .or_else(|| non_empty_trimmed(compile_time))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Optional `Cargo.lock` SHA-256 hex digest for distributed worker build
+/// attestation.
+///
+/// Checks runtime environment variable `ALFARS_CARGO_LOCK_SHA256` first, then
+/// compile-time `option_env!("ALFARS_CARGO_LOCK_SHA256")`, and defaults to `""`
+/// so distributed worker registration fails closed when unset.
+#[must_use]
+pub fn cargo_lock_sha256() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let runtime = std::env::var("ALFARS_CARGO_LOCK_SHA256").ok();
+        resolve_cargo_lock_sha256(runtime.as_deref(), option_env!("ALFARS_CARGO_LOCK_SHA256"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{git_hash, rustc_semver, source_build_id};
+    use super::{
+        cargo_lock_sha256, git_hash, resolve_cargo_lock_sha256, rustc_semver, source_build_id,
+    };
 
     #[test]
     fn provenance_values_are_non_empty_and_stable() {
@@ -84,5 +112,31 @@ mod tests {
         {
             assert_eq!(rustc, "rustc-workspace");
         }
+    }
+
+    #[test]
+    fn cargo_lock_sha256_precedence_and_fail_closed_default() {
+        assert_eq!(
+            resolve_cargo_lock_sha256(Some("  runtime-hash  "), Some("compile-hash")),
+            "runtime-hash"
+        );
+        assert_eq!(
+            resolve_cargo_lock_sha256(Some("   "), Some("  compile-hash  ")),
+            "compile-hash"
+        );
+        assert_eq!(
+            resolve_cargo_lock_sha256(None, Some("compile-hash")),
+            "compile-hash"
+        );
+        assert_eq!(resolve_cargo_lock_sha256(None, Some("   ")), "");
+        assert_eq!(resolve_cargo_lock_sha256(None, None), "");
+
+        let expected = resolve_cargo_lock_sha256(
+            std::env::var("ALFARS_CARGO_LOCK_SHA256").ok().as_deref(),
+            option_env!("ALFARS_CARGO_LOCK_SHA256"),
+        );
+        let digest = cargo_lock_sha256();
+        assert_eq!(digest, expected);
+        assert_eq!(cargo_lock_sha256(), digest);
     }
 }

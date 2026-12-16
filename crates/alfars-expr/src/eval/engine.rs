@@ -1962,7 +1962,7 @@ mod evaluator_repair_tests {
     #[test]
     fn expr_scalar_cache_slots_largest_library_expression_synthetic() {
         let asset: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../assets/factor_library/daily-v1.json"
+            "../../../alfars-lab/assets/factor_library/daily-v1.json"
         ))
         .unwrap();
         let definition = asset["sources"]

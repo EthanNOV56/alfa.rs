@@ -2,10 +2,13 @@
 name = "alfars-data"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Read-only point-in-time columnar market data plane over Arrow, Parquet Hive lakes, AkShare, and ClickHouse for alfa.rs."
+keywords = ["quantitative-finance", "market-data", "arrow", "parquet", "point-in-time"]
+categories = ["finance", "database", "science"]
 
 [features]
 test-support = []

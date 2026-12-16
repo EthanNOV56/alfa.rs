@@ -2,10 +2,13 @@
 name = "alfars-warehouse"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Passive factor and artifact registry with physical research/production isolation and Parquet indexing for alfa.rs."
+keywords = ["quantitative-finance", "factor-warehouse", "parquet", "governance", "registry"]
+categories = ["finance", "database"]
 
 [dependencies]
 alfars-audit.workspace = true

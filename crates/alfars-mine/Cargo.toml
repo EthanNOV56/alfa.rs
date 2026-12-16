@@ -2,10 +2,13 @@
 name = "alfars-mine"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Deterministic genetic programming and LLM-assisted alpha factor mining engine with grammar checks for alfa.rs."
+keywords = ["quantitative-finance", "factor-mining", "genetic-programming", "alpha", "llm"]
+categories = ["finance", "algorithms", "science"]
 
 [dependencies]
 alfars-contracts.workspace = true

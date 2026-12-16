@@ -2,10 +2,13 @@
 name = "alfars-executor"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "T+1 settlement, NAV compounding, intraday snapshot and FIFO MBO matching, and optional CUDA backtest execution for alfa.rs."
+keywords = ["quantitative-finance", "backtesting", "execution", "orderbook", "trading"]
+categories = ["finance", "simulation"]
 
 [features]
 gpu = ["dep:cudarc"]

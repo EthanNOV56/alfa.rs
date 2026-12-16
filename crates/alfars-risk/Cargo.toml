@@ -2,10 +2,13 @@
 name = "alfars-risk"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Covariance shrinkage, EWMA, spectral PSD conditioning, and cross-sectional style risk models for alfa.rs."
+keywords = ["quantitative-finance", "risk-model", "covariance", "ledoit-wolf", "barra"]
+categories = ["finance", "mathematics", "science"]
 
 [dependencies]
 alfars-contracts.workspace = true

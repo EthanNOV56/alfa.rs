@@ -2,10 +2,13 @@
 name = "alfars-core"
 version.workspace = true
 edition.workspace = true
-publish = false
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Platform-agnostic temporal, calendar, codec, digest identity, and build provenance primitives for alfa.rs."
+keywords = ["quantitative-finance", "calendar", "point-in-time", "provenance", "codec"]
+categories = ["finance", "date-and-time", "encoding"]
 
 [dependencies]
 chrono.workspace = true
