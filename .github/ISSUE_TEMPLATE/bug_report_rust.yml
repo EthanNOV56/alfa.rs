@@ -1,0 +1,92 @@
+name: '🐞 Bug report - Rust'
+description: Report a bug in pure-Rust alfa.rs crates, CLIs, or the HTTP server.
+labels: [bug, needs triage, rust]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        Please use synthetic data only and **never** paste credentials, private datasets, or personal paths.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I have checked that this issue has not already been reported.
+          required: true
+        - label: I have confirmed this bug exists on the [latest version](https://crates.io/crates/alfars) of `alfars` (or current `master`).
+          required: true
+        - label: My reproducible example uses synthetic data and contains no secrets or private paths.
+          required: true
+
+  - type: input
+    id: crate
+    attributes:
+      label: Affected crate(s)
+      description: Which workspace crate(s) or binary is affected?
+      placeholder: e.g. alfars, alfars-expr, alfars-risk, alfars-diag, alfars-cli, alfars-server
+    validations:
+      required: false
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Reproducible example
+      description: >
+        Please follow [this guide](https://matthewrocklin.com/blog/work/2018/02/28/minimal-bug-reports) on how to
+        provide a minimal, copy-pasteable example. Include the (wrong) output if applicable.
+      value: |
+        ```rust
+
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log output / Backtrace
+      description: >
+        Set `RUST_BACKTRACE=1` (and `RUST_LOG=debug` when relevant) before running.
+        Paste the output of `stderr` here.
+      render: shell
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Issue description
+      description: >
+        Provide any additional information you think might be relevant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: >
+        Describe or show a code example of the expected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: version
+    attributes:
+      label: Installed versions & features
+      description: >
+        Include `rustc --version`, crate version or git commit, target OS/arch, and any Cargo feature flags (e.g. `cuda`).
+      value: |
+        <details>
+
+        ```
+        alfars version / commit:
+        rustc --version:
+        OS / arch:
+        Cargo features:
+        ```
+
+        </details>
+    validations:
+      required: true

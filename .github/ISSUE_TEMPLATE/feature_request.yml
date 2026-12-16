@@ -1,0 +1,25 @@
+name: '✨ Feature request'
+description: Suggest a new feature, operator, data source, or enhancement for alfa.rs.
+labels: [enhancement]
+
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: >
+        Describe the feature or enhancement and explain why it should be implemented.
+        Include a usage or API sketch if applicable.
+    validations:
+      required: true
+
+  - type: textarea
+    id: contract
+    attributes:
+      label: Mathematical / PIT contract & reference oracle (if applicable)
+      description: >
+        For new expression operators, risk/optimization models, execution rules, or diagnostics,
+        note the exact formula/conventions (`ddof`, lag, ties, `NaN` handling, causality guarantees)
+        and an independent reference implementation (e.g. SciPy, NumPy, Clarabel, LightGBM, or paper citation).
+    validations:
+      required: false

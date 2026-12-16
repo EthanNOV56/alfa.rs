@@ -1,0 +1,23 @@
+name: '📖 Documentation improvement'
+description: Report an issue or suggest an improvement for alfa.rs documentation or examples.
+labels: [documentation]
+
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: >
+        Describe the issue with the documentation and how it can be fixed or improved.
+    validations:
+      required: true
+
+  - type: input
+    id: link
+    attributes:
+      label: Link
+      description: >
+        Provide a link or relative path to the existing documentation, if applicable.
+      placeholder: e.g. https://github.com/EthanNOV56/alfa.rs/blob/master/docs/user-guide/pit-and-causality.md
+    validations:
+      required: false

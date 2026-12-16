@@ -1,0 +1,17 @@
+# Ref: https://docs.github.com/en/communities/using-templates-to-encourage-useful-issues-and-pull-requests/configuring-issue-templates-for-your-repository
+blank_issues_enabled: true
+contact_links:
+  - name: '📖 Documentation & User Guides'
+    url: https://github.com/EthanNOV56/alfa.rs/blob/master/docs/README.md
+    about: |
+      Read the alfa.rs user guides (PIT & causality, expression engine, alpha modeling,
+      optimization & risk, execution & backtesting, diagnostics & tearsheets) and architecture docs.
+  - name: '🧪 Runnable Examples & Math Oracles'
+    url: https://github.com/EthanNOV56/alfa.rs/blob/master/examples/README.md
+    about: |
+      Explore self-contained synthetic examples and independent pure-Python verification oracles.
+  - name: '🔒 Security Vulnerability (Private Advisory)'
+    url: https://github.com/EthanNOV56/alfa.rs/security/advisories/new
+    about: |
+      Privately report security vulnerabilities, credential leaks, or unsafe FFI issues
+      instead of opening a public issue (see SECURITY.md).
