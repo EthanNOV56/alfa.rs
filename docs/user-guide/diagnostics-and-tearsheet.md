@@ -1,6 +1,6 @@
-# Diagnostics, Multiple Testing & PM Tearsheet (`alfars-diag`)
+# Diagnostics, Multiple Testing, Factor Board & PM Tearsheet (`alfars-diag`)
 
-`alfars-diag` is the workspace's read-only, pure-compute ex-post analytics sink ([ADR-016](../developer/decisions/ADR-016-l2-pure-compute-ex-post-diagnostics-plane-decomposition.md)). It evaluates realized factor predictive power, multiple-testing selection bias, quantile/decile geometry, and multi-granularity portfolio manager (PM) tearsheets with zero disk I/O and zero look-ahead leakage.
+`alfars-diag` is the workspace's read-only, pure-compute ex-post analytics engine. It evaluates realized factor predictive power, multiple-testing selection bias, quantile/decile geometry, and multi-granularity portfolio manager (PM) tearsheets with zero disk I/O and zero look-ahead leakage.
 
 ---
 
@@ -10,20 +10,22 @@
 
 ```python
 import numpy as np
+import pandas as pd
 import alfars as al
 
+# [SYNTHETIC] 60 business days x 30 assets with planted positive IC
 rng = np.random.default_rng(42)
 T, N = 60, 30
 factor = rng.normal(0.0, 1.0, size=(T, N))
 fwd_ret = 0.008 * factor + rng.normal(0.0, 0.02, size=(T, N))
-dates = [f"2024-01-{d:02d}" for d in range(1, 31)] + [f"2024-02-{d:02d}" for d in range(1, 31)]
+dates = pd.bdate_range("2024-01-02", periods=T).strftime("%Y-%m-%d").tolist()
 
 res = al.evaluate_rank_ic(
     factor,
     fwd_ret,
     lag=4,           # Newey-West/Bartlett HAC truncation lag (>= 0)
     horizon=5,       # Holding horizon for ann_icir = (mean / std) * sqrt(252 / horizon)
-    oos_start="2024-02-01",
+    oos_start="2024-02-15",
     dates=dates,
 )
 
@@ -49,6 +51,7 @@ Searching across many candidate factors or strategy variants inflates naive p-va
 import numpy as np
 import alfars as al
 
+# [SYNTHETIC] Multiple-testing governance demo
 rng = np.random.default_rng(7)
 raw_p = [0.001, float("nan"), 0.04, 0.03, 0.50]
 strat_daily = rng.normal(0.001, 0.01, size=120)
@@ -77,12 +80,64 @@ print("CSCV-PBO:", mt["pbo"])          # pbo, logit_median, logit_mean, n_combos
 - **BH vs. BY Step-Up FDR**: BH controls False Discovery Rate under independence/PRDS; BY multiplies by the harmonic factor $H_m = \sum_{k=1}^{m} 1/k$ for arbitrary cross-factor dependence. Non-finite p-values remain `NaN` at their original indices.
 - **Deflated Sharpe Ratio (DSR, Bailey & López de Prado 2014)**: adjusts observed Sharpe for non-normal skewness/excess kurtosis and the expected maximum null Sharpe $\text{SR}^*$ across `n_trials`.
 - **CSCV-PBO (Bailey et al. 2015/2017)**: tail-aligns `strategy_returns` (`(T, N)`) into `n_subperiods` equal blocks, evaluates balanced in-sample / out-of-sample splits, and reports the probability that the in-sample winner ranks at or below the OOS median (`logit <= 0`).
-- **Cross-session ledger governance (`TrialLedgerConfig`)**: attach `al.TrialLedgerConfig(store_dir=..., mode="record", asset_class="cn_ashare", is_val_max_date="2024-12-31")` to `AlfarsLab` to persist cumulative factor (`FactorLedgerReport`) and strategy (`StrategyLedgerReport`) trial counts (`m_cum`, `n_eff`, `bh_q_cum`, `by_q_cum`, `dsr_cum`) across concurrent research sessions. Every mutating update is serialized across processes via L1 `ExclusiveFileLock` and published atomically (`0o600`), non-finite factor p-values are conservatively mapped to `1.0` during step-up FDR so failed trials still increment $m_{\text{cum}}$ (before restoring `NaN` on output), OOS writes past `is_val_max_date` fail closed with `LookaheadError`, and `record_test_unseal` records irreversible append-only audit entries without leaking Test metrics.
-- **Read-only local Factor Board (`FactorWarehouse.serve`)**: browse persisted declarative factor catalogs over a hardened local HTTP/1.1 viewer enforcing read-only `GET`/`HEAD` (`405` on write verbs), mandatory RFC 9112 `Host` DNS-rebinding allowlist validation (`400`/`403`), bounded `16 KiB` header framing (`431`), absolute `5 s` Slowloris deadlines (`408`), single-snapshot warehouse reads, and clean worker-thread teardown on `stop()`.
+- **Cross-session ledger governance (`TrialLedgerConfig`)**: attach `al.TrialLedgerConfig(store_dir=..., mode="record", asset_class="cn_ashare", is_val_max_date="2024-12-31")` to `AlfarsLab` to persist cumulative factor (`FactorLedgerReport`) and strategy (`StrategyLedgerReport`) trial counts (`m_cum`, `n_eff`, `bh_q_cum`, `by_q_cum`, `dsr_cum`) safely across concurrent research sessions. Failed/NaN trials still count toward the honest cumulative denominator $m_{\text{cum}}$, OOS writes past `is_val_max_date` fail closed with `LookaheadError`, and `record_test_unseal` writes irreversible audit entries without leaking Test metrics.
 
 ---
 
-## 3. Quantile & Decile Diagnostics (`QuantileReport` & `QuantileReportCollection`)
+## 3. Declarative `FactorWarehouse` & Offline Factor Board (`python -m alfars board`)
+
+Track factor hypotheses, cumulative FDR decisions, IC decay, peer correlations, and falsified graveyard entries in a local directory — then browse them in a **zero-CDN, read-only, Train-only** local web viewer:
+
+```python
+import alfars as al
+
+# 1. Bind a warehouse directory inside a research session and evaluate candidates
+lab.configure_factor_warehouse(
+    "./.factor_warehouse",
+    asset_class="cn_equity",
+    is_val_max_date="2024-06-30",   # OOS firewall: prevents holdout metrics from entering the board
+    fdr_method="bh",
+    fdr_alpha=0.05,
+    groups=5,
+    ic_horizon=5,
+)
+
+report = lab.factor.test_batch(
+    [
+        al.FactorCandidate(
+            "mom_20d",
+            "cs_zscore(ts_delta(close, 20) / ts_delay(close, 20))",
+            pillar="momentum",
+            hypothesis="20-day cross-sectional price continuation",
+            tags=["price", "momentum"],
+        ),
+        al.FactorCandidate(
+            "low_vol_20d",
+            "cs_zscore(-ts_std(returns(close), 20))",
+            pillar="volatility",
+            hypothesis="Low realized volatility defensive premium",
+            tags=["volatility"],
+        ),
+    ]
+)
+
+# 2. Inspect offline without opening market data, or export a standalone Markdown / HTML report
+wh = al.FactorWarehouse.open_readonly("./.factor_warehouse", asset_class="cn_equity")
+print(wh.summary())
+md_report = wh.export_catalog(format="markdown")
+```
+
+Launch the interactive read-only local Factor Board from the terminal (or programmatically via `al.FactorWarehouse.serve("./.factor_warehouse", port=8765, open_browser=True)`):
+
+```sh
+python -m alfars board --store-dir ./.factor_warehouse --port 8765 --open-browser
+```
+
+The Factor Board binds to `127.0.0.1` by default, serves read-only `GET`/`HEAD` requests only (rejecting mutations with `405`), groups factors by research pillar instead of an overfitted single-metric leaderboard, and enforces the Train-only OOS firewall.
+
+---
+
+## 4. Quantile & Decile Diagnostics (`QuantileReport` & `QuantileReportCollection`)
 
 Evaluate cross-sectional monotonicity, turnover, and long-only top-quantile excess inside an `AlfarsLab` session:
 
@@ -111,7 +166,7 @@ best_factor = q_coll.top(1, by="ann_icir")
 
 ---
 
-## 4. Institutional PM Tearsheet & Causal Volatility Regimes (`BacktestResult` & `BacktestComparison`)
+## 5. Institutional PM Tearsheet & Causal Volatility Regimes (`BacktestResult` & `BacktestComparison`)
 
 Every `BacktestResult` (from `lab.backtest(...)`, `lab.benchmark(...)`, or direct construction `al.BacktestResult({...})`) exposes multi-granularity calendar tables, backward-looking rolling metrics, and a 4-layer PM tearsheet:
 
@@ -147,7 +202,7 @@ pbo = cmp.pbo(n_subperiods=8, max_combos=2000, seed=42, rf=rf_by_date)
 
 ---
 
-## 5. Independent Numerical Verification
+## 6. Independent Numerical Verification
 
 All six diagnostic families (Rank IC & dual HAC, BH/BY-FDR & power, DSR via `math.erfc` bisection/Newton inverse CDF, exhaustive/sampled CSCV-PBO, 4-layer PM tearsheet & causal regimes, and quantile bucketing / decile geometry / MR stationary bootstrap) are cross-checked in CI against an independent pure-NumPy/stdlib reference oracle ([`py-alfars/tests/oracles/diag_stats_oracle.py`](../../py-alfars/tests/oracles/diag_stats_oracle.py)) with zero `scipy`, `statsmodels`, `pandas`, `polars`, or `alfars` runtime imports:
 

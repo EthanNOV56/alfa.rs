@@ -24,8 +24,8 @@ No third-party market quotes are bundled in git. Choose either mode:
 | Script | What It Demonstrates |
 |---|---|
 | `01_public_factor_research.py` | Declarative `DataSpec` loading, durable research `cutoff` epoch, public benchmark expressions (momentum, low-volatility, volume-price correlation, Alpha101-style signal), cross-sectional IC / Rank-IC / quantile diagnostics. |
-| `02_simple_etf_rotation_strategy.py` | End-to-end `Pipeline`: multi-factor expressions → rank-average `BlendSpec` → Clarabel QP `BookSpec` (long-only, weight caps, turnover penalty, periodic rebalance) → T+1 account-level `ExecutionSpec` backtest & tearsheet metrics. |
-| `03_akshare_alpha_zoo_e2e.py` | Full open-source Alpha Zoo (`alfars.alpha_zoo`: 158 Alpha158 + 101 Alpha101 + 191 Alpha191 = 450 factors) over a local pure-Rust AkShare Hive lake (`.data/akshare` via `AkShareLake` & `AlfarsLab.from_config` parity) or offline `--synthetic` panel, optional `--verify-oracle` numerical parity against zero-`alfars` NumPy/Clarabel oracles, equal-weight & rank-average Clarabel QP T+2 suspension-safe backtests, and `lab.audit_truncation(..., tol=0.0)` causality certification. |
+| `02_simple_etf_rotation_strategy.py` | End-to-end `Pipeline`: multi-factor expressions → rank-average `BlendSpec` → Clarabel QP `BookSpec` (long-only, weight caps, turnover penalty, periodic rebalance) → Tier-2 (`tier="t2"`, compounding NAV) account-level `ExecutionSpec` backtest & PM tearsheet metrics. |
+| `03_akshare_alpha_zoo_e2e.py` | Full open-source Alpha Zoo (`alfars.alpha_zoo`: 158 Alpha158 + 101 Alpha101 + 191 Alpha191 = 450 factors) over a local pure-Rust AkShare Hive lake (`.data/akshare` via `AkShareLake` & `AlfarsLab.from_config` parity) or offline `--synthetic` panel, optional `--verify-oracle` numerical parity against zero-`alfars` NumPy/Clarabel oracles, equal-weight & rank-average Clarabel QP Tier-2 (`tier="t2"`, compounding NAV) suspension-safe backtests (plus Tier-1 `tier="t1"` oracle parity), and `lab.audit_truncation(..., tol=0.0)` causality certification. |
 
 ### Pure-Rust AkShare Hive Lake Ingestion (`fetch-akshare` CLI)
 

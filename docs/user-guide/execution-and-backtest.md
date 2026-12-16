@@ -1,37 +1,119 @@
-# Execution Simulation & Backtesting (`alfars-executor`)
+# Execution Simulation, Backtesting & Pseudo-Production (`ExecutionSpec`, `alfars-executor`)
 
-`alfars-executor` models realistic trading friction so factor diagnostics and portfolio backtests stay grounded in executable mechanics.
+`alfars-executor` models realistic trading friction, cash conservation, board lots, limit locks, and intraday matching so research backtests stay aligned with executable trading rules.
 
-## Execution Tiers & Core Engines (`alfars-executor`)
+---
 
-Under [ADR-015](../developer/decisions/ADR-015-l2-pure-compute-execution-simulation-plane-decomposition.md), `alfars-executor` separates its zero-L1 pure-compute execution core (`error`, `tradability`, `cost`, `account`, `nav_account`, `intraday`, `t1`, and optional CUDA `gpu_t1`) from policy-quarantined `legacy/*` adapters:
+## 1. Execution Tiers: Tier-1 (`tier="t1"`) vs. Tier-2 (`tier="t2"`) vs. Intraday Replay
 
-1. **T1 — Vectorized Matrix NAV & Suspension-Freeze Kernel (`t1.rs`, optional `gpu_t1.rs`)**:
-   - Date-serial two-leg NAV recurrence (`t1_nav` and panic-free `t1_nav_flat_core`) for fast cross-sectional factor screening with sided fees/slippage, `Compound` / `Additive` modes, and exact suspension-freeze carry (suspended instruments hold zero $\Delta w$, valued at last valid close with 0% synthetic return until resumption; new entries during suspension stay in cash; no cash-conservation state).
-   - Optional CUDA kernel (`gpu_t1.rs`, `--features gpu`) accelerates batch daily T1 reductions on GPU.
-2. **Compounding NAV Account T2/T3 (`nav_account.rs`, `cost.rs`, `tradability.rs`, `account.rs`)**:
-   - Tracks realized cash, holdings, NAV, PnL, turnover, and transaction costs sequentially day by day with strict equity conservation and bankruptcy floor (`equity <= 0` freezes NAV at `0.0`).
-   - Supports both continuous-share and integer board-lot settlement (`"floor"`, `"nearest"` half-away-from-zero, `"greedy_topup"`), `sell_before_buy` ordering (`True` sells-first or `False` buys-first with wash-trade protection), flat and square-root market-impact slippage (`"flat"`, `"sqrt_impact"`), brokerage-only `min_commission` floors (exact 16-iteration fixed/variable cash scaling + smallest-order drop), optional signed shorting & futures `contract_multipliers`, and point-in-time CN A-share / convertible-bond statutory fee schedules (`FeeSchedule`) & board price-limit rules (`LimitRule`, `TradableState`).
-3. **Pure Intraday Snapshot Sweep & FIFO MBO `LimitOrderBook` (`intraday.rs`, `intraday/index.rs`)**:
-   - Zero-I/O intraday replay engine (`IntradayMatchIndex`, `execute_intraday_rebalance_step_with_options`, `run_intraday_replay`) supporting both L1/L2 multi-slice snapshot sweeps (`"open"`, `"close"`, `"vwap"` up to 8 slices with limit-price gates) and deterministic price-time FIFO MBO `LimitOrderBook` matching (`Add`/`Cancel`/`Modify`/`Trade` queue-ahead tracking, passive/aggressive injection, worst-segment lot & min-commission trimming, two-leg futures contract rolls, and post-sell `GreedyTopup`).
-4. **Quarantined Legacy Backtest Tiers (`legacy/*`)**:
-   - **Legacy T2 Date-Serial Matrix (`legacy/serial_matrix.rs`)**: historical `FactorWeightMatrix` date-serial backtest & share-exchange / corporate-action absorption accounting.
-   - **Legacy T3 Daily Account (`legacy/account_matrix.rs`)**: historical daily account matrix replay with `AccountMarketSnapshot` / `AccountRuleSnapshot` validation.
-   - **Legacy T4 Multi-Sleeve Tick-LOB (`legacy/portfolio_t4.rs`)**: multi-sleeve tick/incremental LOB replay (note: experimental `legacy/lob_experiment.rs` was retired and deleted in [ADR-022](../developer/decisions/ADR-022-l4-facade-server-and-cli-decomposition.md) Stage 2; see [developer/reference/lob-experiment.md](../developer/reference/lob-experiment.md) for historical matching notes).
+> **Terminology note**: `tier="t1"` and `tier="t2"` name **simulation fidelity tiers** (fast matrix screening vs. full compounding NAV account), **not** exchange settlement cycles such as CN A-share `T+1` sellability rules.
 
-## Stateless Python Execution APIs (`alfars.evaluate_t1_nav` & `alfars.simulate_nav_backtest`)
+1. **Tier-1 (`tier="t1"`) — Fast Vectorized Matrix NAV Screen**:
+   - Date-serial two-leg NAV recurrence (`compound` or `additive`) with sided buy/sell fees and slippage and exact suspension-freeze carry (suspended holdings keep zero $\Delta w$ at last valid close with 0% synthetic return until resumption; new entries during suspension remain in cash).
+   - No explicit cash-conservation or integer board-lot state — ideal for rapid screening across hundreds of factors.
+   - Optional CUDA GPU acceleration (`--features gpu`) for large batch daily T1 matrix screens.
+2. **Tier-2 (`tier="t2"`) — Compounding NAV Account Engine (Default)**:
+   - Tracks realized cash, share holdings, NAV, PnL, turnover, and transaction costs sequentially day by day with strict equity conservation and bankruptcy floor (`equity <= 0` freezes NAV at `0.0`).
+   - Supports continuous-share and integer board-lot settlement (`lot_size`, `lot_rounding`), `sell_before_buy` ordering (sells-first or buys-first with wash-trade protection), flat and square-root market-impact slippage (`slippage_model="flat" | "sqrt_impact"`), brokerage-only minimum commission floors (`min_commission`), futures `contract_multiplier`, point-in-time CN A-share / convertible-bond statutory fee schedules (`fee_schedule="cn_ashare_pit" | "cn_cb_pit"`), and board price-limit / suspension tradability locks (`tradable=True`, `limit_rule`).
+3. **Intraday Snapshot Sweep & FIFO MBO Limit Order Book (`matching="snapshot" | "lob"`)**:
+   - Zero-I/O intraday replay invoked via `lab.run_pseudo_prod(..., matching="snapshot" | "lob", matching_source=...)`:
+     - **`"snapshot"`**: L1/L2 multi-slice order-book sweeps (`"open"`, `"close"`, `"vwap"` across up to 8 slices with limit-price gates).
+     - **`"lob"`**: Deterministic price-time FIFO Market-By-Order (`Add` / `Cancel` / `Modify` / `Trade`) queue-ahead matching, passive/aggressive order injection, worst-segment lot & min-commission trimming, two-leg futures rolls, and post-sell greedy lot top-up.
 
-You can invoke the pure-Rust T1 and Compounding NAV engines directly on NumPy arrays or nested Python sequences without instantiating `AlfarsLab`:
+---
+
+## 2. Declarative `ExecutionSpec` & Practical Friction Controls
+
+Pass an `al.ExecutionSpec(...)` into `Pipeline(execution=...)`, `lab.backtest(..., exec=...)`, `lab.set_execution(...)`, or `lab.run_pseudo_prod(..., execution=...)`:
+
+```python
+import alfars as al
+
+exec_spec = al.ExecutionSpec(
+    tier="t2",                     # "t1" (fast matrix screen) or "t2" (compounding NAV account)
+    sizing="nav",                  # "nav" (compound realized NAV) or "booksize" (fixed notional)
+    execution="open",              # "open" | "vwap" | "close"
+    fee=0.0005,                    # or sided buy_fee / sell_fee, or fee_schedule="cn_ashare_pit"
+    slippage=0.0002,               # or slippage_model="sqrt_impact", impact_bps=10.0, adv_floor=100.0
+    booksize=1_000_000.0,          # initial capital (NAV)
+    tradable=True,                 # enforce suspension and price-limit locks
+    limit_rule="auto",             # "auto" | "columns_only" | "cn_ashare_pit" | "cn_cb_pit" | "none"
+    lot_size=100,                  # board lot size (e.g., 100 shares in CN A-shares)
+    lot_rounding="greedy_topup",   # "floor" | "nearest" | "greedy_topup"
+    min_commission=5.0,            # minimum brokerage fee per filled order (e.g., 5 CNY)
+    min_trade_delta=0.005,         # weight deadzone suppressing tiny dust trades (full exits always bypass)
+    contract_multiplier=None,      # float, column name, or dict[symbol, float] for futures contracts
+)
+```
+
+Key practical controls for researchers:
+
+- **`lot_rounding="greedy_topup"`**: Under `"floor"`, rounding every target position down to a 100-share board lot can leave 5%–15% unintended cash drag in smaller accounts or high-priced ETFs/stocks. `"greedy_topup"` first floors all buys, then deterministically allocates remaining spendable cash one board lot at a time to the most underweight buy candidates without breaching `max_weight` or cash limits.
+- **`min_commission`**: Applies a brokerage-only minimum fee floor per order (e.g., 5 CNY on A-share tickets). When cash is tight or small orders would suffer prohibitive effective commission rates, the account engine solves cash scaling across fixed + variable fees and drops the smallest uneconomical buy orders cleanly.
+- **`contract_multiplier`**: Scales contract notional and mark-to-market PnL for futures or derivatives (`float` scalar, panel field name, or per-symbol mapping such as `{"IF2406": 300.0, "IC2406": 200.0}`).
+
+---
+
+## 3. Critical Turnover Convention Difference (2× Factor!)
+
+Always verify which turnover convention you are comparing — **`BacktestResult` reports two-sided turnover by default, while `PseudoProdResult` and `BookSpec.max_turnover_1way` use one-sided turnover (a 2× factor)**:
+
+| Surface | Primary Field | Formula | Full 100% Portfolio Rotation |
+|---|---|---|---|
+| **`BacktestResult`** (`lab.backtest`, `run.backtest`, `evaluate_t1_nav`, `simulate_nav_backtest`) | `bt["turnover"]`, `bt.summary_dict()["avg_daily_turnover"]` (`bt["turnover_convention"] == "two_sided"`) | $\sum_i |\Delta w_i|$ (`traded_notional / prev_nav`, buys + sells) | **`2.0`** (`200%`) |
+| **`PseudoProdResult`** (`lab.run_pseudo_prod`) | `pp.turnover_1way`, `pp.summary["avg_daily_turnover_1way"]` | $\frac{1}{2}\sum_i |\Delta w_i|$ (average of buys and sells) | **`1.0`** (`100%`) |
+| **`BookSpec`** (`max_turnover_1way`) | `BookSpec(max_turnover_1way=0.20)` | $\frac{1}{2}\sum_i |w_i - h^{\text{prev}}_i| \le \tau_{\max}$ | **`1.0`** (`100%`) |
+
+> **Apples-to-apples tip**: Both `BacktestResult.summary_dict()` / `to_pandas()` / `to_polars()` and `PseudoProdResult.to_pandas()` / `to_polars()` expose **explicit `turnover_1way` and `turnover_2way` columns** (and `avg_daily_turnover_1way` / `avg_daily_turnover_2way` summary keys). Always reference the explicit `_1way` or `_2way` field when comparing matrix backtests, pseudo-production replays, and optimizer caps.
+
+---
+
+## 4. Chronological Pseudo-Production Replay & Live Inference
+
+Once a `Pipeline` passes research diagnostics and `audit_truncation(..., tol=0.0)`, validate day-by-day chronological execution and produce live next-session target weights using the exact same `Pipeline` object:
+
+```python
+# 1. Day-by-day chronological pseudo-production replay ("bar", "snapshot", or "lob")
+pp = lab.run_pseudo_prod(
+    pipe,
+    window=("2024-03-01", "2024-05-20"),
+    initial_cash=1_000_000.0,
+    matching="bar",                # or "snapshot" / "lob" with matching_source=...
+    lot_rounding="greedy_topup",
+    sell_before_buy=True,
+)
+parity = pp.compare_matrix(run)    # verifies signal, weight, and NAV tracking-error parity
+assert parity["passed"]
+
+# 2. Live close-of-day inference for the next trading session (type-isolated, lag_sessions == 0)
+live = lab.predict_live(
+    pipe,
+    as_of="2024-05-20",
+    current_weights={"SYN000": 0.20, "SYN001": 0.30},
+)
+print(f"As of {live.as_of_date} -> execute on {live.for_execution_session}:")
+print(live.to_pandas().head())
+```
+
+- **`LivePrediction` look-ahead firewall**: `predict_live` emits a type-isolated `LivePrediction` (`lag_sessions == 0`) intended strictly for next-session execution; accidentally passing it into historical `lab.backtest(...)`, `lab.backtest_quantiles(...)`, or `lab.opt.optimize(...)` fails closed with `LookaheadError`.
+- **`lab.audit_parity(pipe, ...)`**: Runs both matrix `run_pipeline` and chronological `run_pseudo_prod` over the same window and returns a structured parity report confirming that batch research and sequential live execution agree.
+
+---
+
+## 5. Stateless Python Execution & Rebalance Helpers
+
+You can also call the pure-Rust Tier-1 matrix engine, Tier-2 compounding NAV account engine, multi-sleeve blender, and rebalance planner directly on NumPy arrays without instantiating `AlfarsLab`:
 
 ```python
 import numpy as np
 import alfars as al
 
+# [SYNTHETIC] 3-day x 2-asset weights and prices
 weights = np.array([[0.5, 0.5], [0.2, 0.8], [0.0, 1.0]], dtype=np.float64)
 exec_px = np.array([[10.0, 20.0], [10.5, 19.5], [11.0, 21.0]], dtype=np.float64)
 close_px = np.array([[10.2, 19.8], [10.8, 20.0], [11.2, 21.5]], dtype=np.float64)
 
-# 1. Fast T1 two-leg matrix NAV (suspension-freeze carry, bilateral costs, no cash state)
+# 1. Fast Tier-1 two-leg matrix NAV (suspension-freeze carry, two-sided turnover, no cash state)
 t1 = al.evaluate_t1_nav(
     weights,
     exec_px,
@@ -45,7 +127,7 @@ t1 = al.evaluate_t1_nav(
 )
 # Returns {"ret": (T,), "nav": (T + 1,), "turnover": (T,), "freeze_events": list[dict]}
 
-# 2. Compounding NAV account backtest (cash conservation, lots, impact, tradability)
+# 2. Tier-2 compounding NAV account backtest (cash conservation, lots, impact, min_commission)
 bt = al.simulate_nav_backtest(
     weights,
     exec_px,
@@ -65,26 +147,12 @@ bt = al.simulate_nav_backtest(
 # Returns {"nav", "ret", "pnl", "turnover", "cost", "cash_ratio", "realized_weights", "active_holdings"}
 ```
 
-## Multi-Sleeve Portfolio Blending & Stateless Rebalance Planning (`alfars-portfolio`)
+### Multi-Sleeve Blending & Order Planning (`alfars-portfolio`)
 
-Before execution simulation begins, L2 **`alfars-portfolio`** (pure-compute, zero-L1, zero-solver, `#![forbid(unsafe_code)]`) handles market-agnostic multi-sleeve alignment, mark-to-market valuation, weight-level deadzone filtering, canonical lot quantization, and parent order intent generation:
+- **`alfars.blend_sleeves`**: Causally aligns multiple chronological long-only sleeves onto their sorted union instrument axis using monotone step-hold carry-forward cursors (equal or fixed weights, optional `window` and `market_tz`).
+- **`alfars.plan_portfolio_rebalance`**: Runs mark-to-market valuation (with optional `fallback_prices` for suspended holdings and futures `contract_multipliers`), weight-level deadzone filtering (always bypassing full liquidations `|w_target| <= 1e-12`), canonical lot rounding (`"floor"`, `"nearest"`, `"greedy_topup"`), and sells-first parent order intent generation.
+- **Two-Stage Account Snapshot & Order Separation**: `Account::to_tiered_snapshot` exposes settled quantity, T+1 `sellable_qty`, and pending orders via L0 `TieredAccountSnapshot`; `alfars-portfolio` clamps sells to sellable quantity and checks buys strictly against spendable cash to emit `ParentTargetDelta`; `alfars-executor` then simulates child fills, board lots, and L0 `ShareExchangeTerms` corporate-action transitions without circular dependencies.
 
-- **Multi-sleeve causal blending (`alfars.blend_sleeves`)**:
-  - Aligns multiple chronological long-only sleeves onto their sorted union instrument axis using monotone step-hold carry-forward cursors (strictly causal: at each emitted instant `t`, each sleeve selects its latest book at or before `t`), projects numerical-zero solver dust through a fixed `1e-12` bridge without silent renormalization, and filters optional civil-date `window=(start, end)` in any explicit `market_tz` (`"UTC"`, `"Asia/Shanghai"`, or `"±HH:MM"`).
-  - Supports `"equal"` (exact closing remainder for repeating fractions like $S = 3$) and explicit positive `Fixed` sleeve allocations.
-- **Stateless dense rebalance planning (`alfars.plan_portfolio_rebalance`)**:
-  - Runs the canonical Depth-2 planning pipeline in one call without requiring an `AlfarsLab` instance:
-    1. **Mark-to-market valuation**: computes `nav`, `holdings_value`, `cash_ratio`, `active_holdings`, `position_values`, and `drifted_weights` with optional `fallback_prices` (for suspended holdings) and futures-style `contract_multipliers`, guarding zero/negative NAV cleanly.
-    2. **Weight-level deadzone with unified `1e-12` mandatory full-exit bypass**: suppresses sub-`min_trade_delta` weight adjustments with bit-exact `position_values` retention (zero spurious orders even when `exec_prices != valuation_prices`), while always bypassing the deadzone on explicit full liquidations (`|w_target| <= 1e-12` when currently held).
-    3. **Canonical lot quantization, cap headroom & sells-first parent intents**: applies `lot_rounding` (`"floor"`, `"nearest"` half-away-from-zero, `"greedy_topup"`), optional odd-lot full exit (`allow_odd_lot_full_exit=True`), guarded `max_position_values` caps (`1e-9` exact-multiple protection), `min_trade_notional`, and optional short selling (`allow_short`), emitting `intents` deterministically **sells before buys** and ascending `asset_index` within each side.
+## 6. Performance Engineering Note
 
-## Three-Tier Account Snapshot & Two-Stage Order Generation
-
-To keep portfolio rebalancing strictly decoupled from execution mechanics without creating a circular dependency:
-
-- **L0 `TieredAccountSnapshot` / `PositionTier` (`alfars_contracts::trading::account_snapshot`)**: `alfars-executor` exports live/simulated holdings via `Account::to_tiered_snapshot`, separating `settled_qty`, A-share T+1 `sellable_qty`, `pending_buy_qty`, and `pending_sell_qty`.
-- **Stage 1 — `ParentTargetDelta` (`alfars_portfolio::plan_rebalance_from_snapshot`)**: Consumes target positions plus the L0 `TieredAccountSnapshot` to produce net parent trade deltas and a cash-checked `RebalancePlan` — clamping sells to `remaining_sellable_qty` under T+1 rules, netting against in-flight pending orders, and verifying buys strictly against spendable `cash_available + sell_proceeds` (never spending frozen `cash_reserved`) while keeping `alfars-portfolio` zero-dep on `alfars-data`, `alfars-book`, and `alfars-executor`.
-- **Stage 2 — Corporate Actions & Child Execution (`alfars-executor`)**: Consumes shared L0 `ShareExchangeTerms` from `alfars_contracts::market::corporate_actions` (100% L0b across both `share_exchange.rs` and `share_exchange_result.rs`, while file-backed `ShareExchangeSnapshot` remains in `alfars_data::legacy::research`) alongside `ParentTargetDelta` to simulate fills, board lots, and accounting transitions.
-
-## Performance Engineering Note
-During profiling of the **T1** matrix kernel (`t1_nav_flat_core`, which carries suspension-freeze state with no cash-conservation state) on dense 4,000-asset × 250-day panels (`crates/alfars/benches/executor_matrix_screen.rs`), a full-plane SIMD rewrite was benchmarked and **rejected** because materializing and re-reading $2 \times T \times N$ `f64` state planes (`effective` and `last_close`, ~16 MB round-trip) made the kernel memory-bandwidth bound and caused 2.4×–3.3× slower wall time than the L1/L2-resident date-serial scalar kernel. The benchmark harness preserves this measurement as a documented engineering detour, while `crates/alfars/benches/executor_matching.rs` independently benchmarks the core `nav_account` (`SqrtImpact`, `GreedyTopup` + `min_commission`) and `intraday` (snapshot sweep & FIFO MBO `LimitOrderBook`) engines.
+During profiling of the **Tier-1** matrix kernel (`t1_nav_flat_core`, which carries suspension-freeze state with no cash-conservation state) on dense 4,000-asset × 250-day panels (`crates/alfars/benches/executor_matrix_screen.rs`), a full-plane SIMD rewrite was benchmarked and **rejected** because materializing and re-reading $2 \times T \times N$ `f64` state planes (~16 MB round-trip) made the kernel memory-bandwidth bound and 2.4×–3.3× slower than the L1/L2-resident date-serial scalar kernel. `crates/alfars/benches/executor_matching.rs` independently benchmarks the Tier-2 `nav_account` (`SqrtImpact`, `GreedyTopup` + `min_commission`) and `intraday` (snapshot sweep & FIFO MBO `LimitOrderBook`) engines.

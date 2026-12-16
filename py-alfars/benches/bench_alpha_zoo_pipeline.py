@@ -16,7 +16,7 @@ Stages profiled:
   4. Equal-weight & rank-average composite synthesis (`lab.strat.preview` vs NumPy/SciPy)
   5. Covariance estimation (`estimate_covariance` vs `sklearn.covariance.LedoitWolf`) + rolling
      Clarabel QP & KKT across `N = 50, 100, 300, 500, 1000` (vs Python `sklearn` + dense `clarabel`)
-  6. T+1 / T+2 NAV backtest (`evaluate_t1_nav`, `simulate_nav_backtest`, `lab.backtest`) &
+  6. Tier-1 (`tier="t1"`) / Tier-2 (`tier="t2"`, compounding NAV) backtest (`evaluate_t1_nav`, `simulate_nav_backtest`, `lab.backtest`) &
      mechanical PIT causality audit (`audit_truncation(..., tol=0.0)`)
 
 Usage:

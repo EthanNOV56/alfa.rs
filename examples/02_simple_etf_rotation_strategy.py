@@ -4,7 +4,7 @@ Demonstrates the complete Rust-backed allocation pipeline:
   Public Factors (`alfars-expr`)
     -> Rank-Average Signal Blend (`BlendSpec`)
     -> Clarabel QP Portfolio Optimization (`BookSpec`: long-only, weight caps, L1 turnover penalty)
-    -> Realistic Account Backtest (`ExecutionSpec`: fees, slippage, periodic rebalancing)
+    -> Realistic Tier-2 (`tier="t2"`, compounding NAV) Account Backtest & PM Tearsheet (`ExecutionSpec`)
     -> Causality Audit (`lab.audit_truncation(..., tol=0.0)`)
 
 Usage:
@@ -45,17 +45,11 @@ def main() -> None:
     dates = sorted(df["trade_date"].astype(str).unique())
     start_date, end_date = dates[0], dates[-1]
 
-    mode_label = "SYNTHETIC FIXTURE" if args.synthetic else "PUBLIC AKSHARE ETFs"
+    mode_label = "[SYNTHETIC] FIXTURE" if args.synthetic else "PUBLIC AKSHARE ETFs"
     print(f"=== alfa.rs Simple Rotation Strategy ({mode_label}) ===")
     print(f"Range: {start_date} .. {end_date} ({len(dates)} trading days)")
 
     spec = al.DataSpec(primary=al.TableSource(parquet_path))
-    lab = al.AlfarsLab.from_data_spec(
-        spec,
-        cutoff=end_date,
-        data_range=(start_date, end_date),
-    )
-
     # Simple, transparent 2-factor rotation: 60% 20d Momentum + 40% 20d Low-Volatility
     pipe = al.Pipeline(
         name="public_mom_lowvol_rotation",
@@ -86,29 +80,63 @@ def main() -> None:
         ),
     )
 
-    run = lab.run_pipeline(pipe)
-    bt = run.backtest
-    assert bt is not None, "Expected BacktestResult from Pipeline run"
+    with al.AlfarsLab.from_data_spec(
+        spec,
+        cutoff=end_date,
+        data_range=(start_date, end_date),
+    ) as lab:
+        run = lab.run_pipeline(pipe)
+        bt = run.backtest
+        assert bt is not None, "Expected BacktestResult from Pipeline run"
 
-    print("\n--- Strategy Performance Summary ---")
-    print(f"  CAGR         : {bt.cagr:.2%}" if bt.cagr is not None else "  CAGR         : n/a")
-    print(f"  Sharpe       : {bt.sharpe:.2f}" if bt.sharpe is not None else "  Sharpe       : n/a")
-    print(
-        f"  Max Drawdown : {bt.max_drawdown:.2%}"
-        if bt.max_drawdown is not None
-        else "  Max Drawdown : n/a"
-    )
-    summary = bt.summary_dict()
-    for key in ("ann_vol", "calmar", "avg_daily_turnover", "total_return"):
-        if key in summary and summary[key] is not None:
-            val = summary[key]
-            print(f"  {key:<13s}: {val:.4f}" if isinstance(val, float) else f"  {key:<13s}: {val}")
+        summary = bt.summary_dict()
+        ts = bt.tearsheet()
 
-    # Verify strict causality: truncating future bars cannot alter historical weights/signals
-    mid_date = dates[len(dates) // 2]
-    audit = lab.audit_truncation(pipe, trunc_dates=[mid_date], tol=0.0)
-    print(f"\n--- Causality Audit (trunc_date={mid_date}, tol=0.0) ---")
-    print(f"  Passed: {audit.passed} (max_diff={audit.max_abs_diff:.3e})")
+        print("\n--- Strategy Performance Summary (Tier-2 Compounding NAV) ---")
+        print(f"  {'CAGR':<24s}: {bt.cagr:.2%}" if bt.cagr is not None else f"  {'CAGR':<24s}: n/a")
+        print(
+            f"  {'Sharpe':<24s}: {bt.sharpe:.2f}"
+            if bt.sharpe is not None
+            else f"  {'Sharpe':<24s}: n/a"
+        )
+        print(
+            f"  {'Max Drawdown':<24s}: {bt.max_drawdown:.2%}"
+            if bt.max_drawdown is not None
+            else f"  {'Max Drawdown':<24s}: n/a"
+        )
+        summary_rows = [
+            ("Annualized Vol", "ann_vol", ".2%"),
+            ("Calmar", "calmar", ".2f"),
+            ("Total Return", "total_return", ".2%"),
+            ("Avg Daily Turnover (1w)", "avg_daily_turnover_1way", ".4f"),
+            ("Avg Daily Turnover (2w)", "avg_daily_turnover_2way", ".4f"),
+        ]
+        for label, key, fmt in summary_rows:
+            val = summary.get(key)
+            if isinstance(val, (int, float)):
+                print(f"  {label:<24s}: {val:{fmt}}")
+
+        print("\n--- PM Tearsheet Highlights (`bt.tearsheet()`) ---")
+        tearsheet_rows = [
+            ("Sortino", "sortino", ".2f"),
+            ("Ulcer Index", "ulcer_index", ".4f"),
+            ("CVaR 95% (1d)", "cvar_95", ".2%"),
+            ("Worst Month", "worst_month", ".2%"),
+            ("Monthly Win Rate", "monthly_win_rate", ".1%"),
+            ("Max Underwater Days", "max_underwater_days", "d"),
+            ("Mean Active Holdings", "holdings_mean", ".2f"),
+            ("Ret / Turnover (bps)", "ret_per_turnover_bps", ".2f"),
+        ]
+        for label, key, fmt in tearsheet_rows:
+            val = ts.get(key)
+            if isinstance(val, (int, float)):
+                print(f"  {label:<24s}: {val:{fmt}}")
+
+        # Verify strict causality: truncating future bars cannot alter historical weights/signals
+        mid_date = dates[len(dates) // 2]
+        audit = lab.audit_truncation(pipe, trunc_dates=[mid_date], tol=0.0)
+        print(f"\n--- Causality Audit (trunc_date={mid_date}, tol=0.0) ---")
+        print(f"  Passed: {audit.passed} (max_diff={audit.max_abs_diff:.3e})")
 
 
 if __name__ == "__main__":

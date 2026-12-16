@@ -16,8 +16,8 @@ Demonstrates the complete PIT-safe quantitative workflow in `alfa.rs`:
      - Every evaluated factor (all 431 live / 450 synthetic),
      - Equal-weight & rank-average composite signals,
      - Clarabel QP weight trajectories (with causal off-cadence drift),
-     - T+1 compounding NAV backtest parity.
-  4. End-to-end allocation & realistic suspension-safe NAV backtest for BOTH:
+     - Tier-1 (`tier="t1"`) matrix NAV backtest parity.
+  4. End-to-end allocation & realistic suspension-safe Tier-2 (`tier="t2"`, compounding NAV) backtest for BOTH:
      - Equal-weight composite -> Clarabel QP -> NAV Backtest
      - Rank-average composite -> Clarabel QP -> NAV Backtest
   5. Mechanical PIT causality certification via `lab.audit_truncation(..., tol=0.0)`.
@@ -368,7 +368,7 @@ def _verify_t1_nav_oracle(
     *,
     has_adj_factor: bool,
 ) -> None:
-    """Verify end-to-end T+1 NAV backtest parity against `t1_nav_backtest_oracle`."""
+    """Verify end-to-end Tier-1 (`tier="t1"`) NAV backtest parity against `t1_nav_backtest_oracle`."""
     zoo_oracle = _import_alpha_zoo_oracle()
     buy_fee, sell_fee = 0.0005, 0.0015
     buy_slip, sell_slip = 0.001, 0.001
@@ -437,7 +437,7 @@ def _verify_t1_nav_oracle(
                 np.max(np.abs(np.asarray(run.backtest["turnover"]) - exp_bt["turnover"]))
             )
             print(
-                f"  T+1 NAV Oracle Parity [{method:<12s}] ({n_days}d, {start_date}..{end_date}): "
+                f"  Tier-1 (t1) NAV Oracle Parity [{method:<12s}] ({n_days}d, {start_date}..{end_date}): "
                 f"ret_diff={ret_diff:.3e} | nav_diff={nav_diff:.3e} | to_diff={to_diff:.3e}"
             )
             assert ret_diff < 1e-10 and nav_diff < 1e-10 and to_diff < 1e-10
@@ -480,6 +480,12 @@ def _run_workflow(
         if config_toml is not None and config_toml.is_file():
             print("\n--- Step 1: DataSpec vs. from_config Bit-for-Bit Parity ---")
             _verify_live_config_parity(lab, config_toml, start_date, end_date)
+        else:
+            print("\n--- Step 1: Synthetic Panel Assembly ([SYNTHETIC]) ---")
+            print(
+                f"  Loaded deterministic synthetic OHLCV + benchmark + industry + cap panel "
+                f"({n_days} trading days x {n_assets} symbols; live config parity skipped)."
+            )
 
         # Build target catalog (431 PV+benchmark live, or 450 full synthetic with industry/cap)
         if has_industry:
@@ -620,22 +626,22 @@ def _run_workflow(
                 f"PIT truncation audit failed for {method}: {audit.per_date}"
             )
 
-        print("\n--- Tearsheet Summary (T+2 Realistic Suspension-Safe NAV Backtest) ---")
+        print("\n--- Tearsheet Summary (Tier-2 [tier='t2'] Realistic Suspension-Safe Compounding NAV) ---")
         for row in summary_rows:
             print(row)
 
-    # T+1 compounding NAV oracle verification on the maximal suspension-free prefix
+    # Tier-1 (`tier="t1"`) matrix NAV oracle verification on the maximal suspension-free prefix
     if verify_oracle:
-        print("\n--- Step 4: T+1 Compounding NAV Oracle Verification ---")
+        print("\n--- Step 4: Tier-1 (tier='t1') Matrix NAV Oracle Verification ---")
         if n_missing == 0:
             t1_end = end_date
         else:
-            # Stop right before the first real suspension day so frictionless T+1 stays finite
+            # Stop right before the first real suspension day so frictionless Tier-1 stays finite
             first_susp_t = int(np.argwhere(np.any(~present, axis=1))[0, 0])
             t1_end = dates[first_susp_t - 1]
             print(
                 f"  Note: Live market contains {n_missing} suspended stock-days starting at "
-                f"{dates[first_susp_t]}; running frictionless T+1 oracle parity on the "
+                f"{dates[first_susp_t]}; running frictionless Tier-1 (t1) oracle parity on the "
                 f"suspension-free live prefix ({dates[0]} .. {t1_end})."
             )
         _verify_t1_nav_oracle(
@@ -665,7 +671,7 @@ def main() -> None:
     parser.add_argument(
         "--verify-oracle",
         action="store_true",
-        help="Cross-check all factors, blends, Clarabel QP weights, and T+1 NAV against "
+        help="Cross-check all factors, blends, Clarabel QP weights, and Tier-1 (t1) NAV against "
         "independent zero-alfars `alpha_zoo_oracle.py`.",
     )
     parser.add_argument(
@@ -688,7 +694,7 @@ def main() -> None:
         with tempfile.TemporaryDirectory(prefix="alfars_alpha_zoo_demo_") as tmp:
             fixture = _build_synthetic_panel(Path(tmp))
             _run_workflow(
-                mode_label="SYNTHETIC FIXTURE",
+                mode_label="SYNTHETIC",
                 spec=fixture["spec"],
                 start_date=fixture["start_date"],
                 end_date=fixture["end_date"],

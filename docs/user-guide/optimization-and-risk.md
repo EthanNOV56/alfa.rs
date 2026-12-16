@@ -1,63 +1,173 @@
-# Risk Modeling & Book Construction (`alfars-risk`, `alfars-book`)
+# Risk Modeling & Portfolio Optimization (`BookSpec`, `alfars-risk`, `alfars-book`)
 
-Allocation flows unidirectionally through ex-ante risk modeling, single-sleeve book construction, multi-sleeve portfolio planning, and execution. Both `alfars-risk` and `alfars-book` are pure, stateless, value-returning L2 engines with zero `alfars-audit` or L1 (`alfars-data`/`alfars-persistence`) dependencies — they consume signals and read-only market views via L0b `alfars-contracts` (`alpha::signal`, `market::{data_views, prices}`) alongside L0a `alfars-core` (`time::{Timestamp, TradingDate, MarketTz}`, canonical hashing), and emit structured values for L3 `alfars-lab`/`alfars-audit` persistence. Downstream, `alfars-portfolio` is likewise zero-L1 and zero-solver (`3 prod / 0 dev` deps: `alfars-core`, `alfars-contracts`, `serde`), consuming borrowed target weight/price slices and L0 `trading::{account_snapshot, exec}` contracts for multi-sleeve blending, MTM valuation, weight deadzone filtering, canonical lot quantization, and parent rebalance planning (see [execution-and-backtest.md](execution-and-backtest.md)):
+Allocation flows unidirectionally from ex-ante risk modeling to single-sleeve book optimization, multi-sleeve rebalance planning, and execution:
 
 `alfars-risk` → `alfars-book` → `alfars-portfolio` → `alfars-executor`
 
-> **Ex-Ante Purity (Invariant I-08)**: `alfars-risk` produces strictly **ex-ante** risk estimates, spectral conditioning, ex-ante portfolio risk attribution, and cross-sectional style exposures/pure portfolios. Ex-post performance analytics and VaR/coverage backtesting belong strictly to `alfars-diag`, single-book target weight construction belongs strictly to `alfars-book`, and multi-sleeve netting belongs strictly to `alfars-portfolio`.
+All risk and book engines are pure, stateless, and strictly **ex-ante**: every covariance matrix, style exposure, and optimizer weight on decision day `t` uses information strictly prior to `t`.
 
-## Ex-Ante Risk Modeling, Spectral Conditioning & Style Factors (`alfars-risk`)
+---
 
-- **Covariance Estimation (`cov::{dense, compact, masked}`)**:
-  - **Ledoit-Wolf shrinkage toward scaled identity $\mu I$**: Exact $O(TN)$ row-norm shrinkage ($\mu = \operatorname{tr}(S)/N$, `ddof = 0` MLE) available in both dense (`CovarianceView`, `ledoit_wolf_from_view`) and low-rank centered-return compact (`CompactCovarianceView`, `compact_ledoit_wolf_from_view`) forms unified through `CovarianceRef<'a>`, plus pairwise-complete masked Ledoit-Wolf with symmetric PSD flooring (`ledoit_wolf_pairwise_psd`) and exact workspace sizing (`dense_lw_workspace_bytes`, `compact_lw_workspace_bytes`).
-  - **Causal Pairwise-Complete EWMA (`ewma_covariance_pairwise_psd`)**: Exponentially weighted moving covariance (`halflife > 0`) with reliability-weighted unbiased per-asset variance, variance-preserving diagonal shrinkage (`diag_shrink` in `[0, 1]` keeps per-asset variances unchanged while shrinking off-diagonals), and symmetric PSD flooring.
-  - **Complete-Case Sample & Masked Diagonal Estimators**: `sample_covariance_complete_case` (unbiased `ddof = 1` over jointly finite rows) and `diagonal_variance_masked` (NaN-safe per-asset `ddof = 1` variance, never zero-filling unlisted/missing dates).
-  - **Unified Masked Window Dispatch (`cov::masked`) & Python Surface**: `count_finite_returns_in_window`, `estimate_masked_covariance`, and `expand_to_dense` provide NaN-preserving trailing-window slicing across `MaskedCovarianceMethod::{Diagonal, LedoitWolf, Sample, Ewma}`. In Python, `alfars.estimate_covariance(returns, method="ledoit_wolf" | "ewma" | "sample" | "diagonal", min_obs=2, halflife=20.0, diag_shrink=0.0)` exposes direct read-only estimation over 2D `(T, N)` NumPy arrays.
-- **Symmetric Spectral Conditioning & Effective Rank (`spectral`)**:
-  - `project_psd_in_place(matrix, dim, abs_floor, rel_floor)` projects symmetric matrices onto the positive semidefinite cone via eigenvalue flooring ($\max(\text{abs\_floor}, \text{rel\_floor}\cdot\lambda_{\max})$) with a zero-reconstruction fast path when already well-conditioned.
-  - `condition_number`, variance-preserving `shrink_off_diagonal`, and eigenvalue participation ratio `effective_rank_eigen` ($N_{\text{eff}} = (\sum \lambda_i^+)^2 / \sum (\lambda_i^+)^2$) serve both `alfars-book` conditioning and `alfars-lab` trial-ledger diagnostics.
-- **Ex-Ante Portfolio Risk Attribution (`attribution`)**:
-  - `portfolio_variance` ($w^\top \Sigma w$), `portfolio_vol` ($\sigma_p = \sqrt{w^\top \Sigma w}$ with roundoff guard), `marginal_risk_contribution` ($\mathrm{MRC} = \Sigma w / \sigma_p$), and fractional `risk_contributions` ($\mathrm{RC}_i = w_i (\Sigma w)_i / (w^\top \Sigma w)$, satisfying Euler conservation $\sum w_i \mathrm{MRC}_i = \sigma_p$ and $\sum \mathrm{RC}_i = 1$).
-- **Configurable Cross-Sectional Style Engine & Pure-Style Portfolios (`styles::{preprocess, descriptors, pure_portfolios}`)**:
-  - **Unified Preprocessing (`styles::preprocess`)**: Discrete `lower`/`higher` order-statistic quantile winsorization (`floor(q*(m-1))`, `ceil((1-q)*(m-1))`) paired with `ddof = 1` cross-sectional z-score standardization (`ExposurePreprocessDeclaration`, `StyleExposureInput`, `StyleExposureView`, `style_exposures`).
-  - **Configurable Descriptors & Market Timezone (`styles::descriptors`)**: `DailyStyleDeclaration` accepts any valid non-empty ordered subset of `StyleDescriptorKind` (`Size`, `NonlinearSize` [requires `Size`], `Beta`, `Momentum`, `ResidualVolatility`, `Liquidity`, `BookToPrice`) and any L0a `MarketTz` (`Asia/Shanghai`, `UTC`, or fixed offset `±HH:MM`), shipping the 7-factor A-share Barra slate as the explicit default preset `StyleModelPreset::AsiaBarra7` (`DailyStyleDeclaration::asia_barra7()`, `#[serde(default)]` backwards compatible).
-  - **Dynamic $K$-Factor WLS-SVD Pure Portfolios (`styles::pure_portfolios`)**: `PureStylePortfolioReport` solves minimum-variance, industry-neutral, unit-exposure diagnostic portfolios dynamically for $K = \text{style\_names().len()}$ descriptors using thin SVD — applying overflow-safe Barra root-cap WLS weights when `Size` is present and uniform OLS weights ($q_r = 1/n_s$) on non-`Size` factor slates.
+## 1. `BookSpec` Financial Semantics & Researcher Gotchas
 
-## Single-Sleeve Book Construction & Convex Optimization (`alfars-book`)
+Before tuning optimizer hyperparameters in `al.BookSpec(...)` or `lab.opt.optimize(...)`, keep these five financial conventions in mind — they account for almost every surprising optimizer result in practice:
 
-`alfars-book` (exposed as `alfars::book` in Rust, configured via `BookSpec` in `lab.opt.optimize(...)`, and accessible directly via `alfars.solve_kkt(...)` in Python) is the pure-compute, zero-L1-dependency single-book weight construction plane (`clarabel` and `amd` isolated exclusively here). It unifies **zero-solver heuristic allocation** and **constrained linearly constrained convex QP / exact KKT / ERC risk-budgeting optimization** across an acyclic Rust 2024 module DAG (`error`, `numerics`, `book`, `heuristic`, `prep`, `kkt`, `qp`, `controls`, `erc`):
+### 1.1 QP Objective Scaling (`1/2` Factor) & Daily Return Variance Units
 
-- **Lightweight Heuristic Single-Book Allocation (`heuristic`)**:
-  - `SignalAllocation`, `SignalMatrixView`, `HeuristicWeights`, `signal_to_weights`, and deterministic FNV-1a + SplitMix64 `tie_break_hash` construct weights with **zero Clarabel and zero risk-model overhead**.
-  - Supports **Long-Only Top-$K$ Equal-Weight** (with `top_hold` retention hysteresis, strict `min_score` floor, and optional defensive `fallback` sleeve receiving unfilled mass) and **Cross-Sectional Rank-Centered $+1/-1$ Dollar-Neutral** allocation (with an explicit zero-dispersion guard emitting flat zero weights on constant cross-sections).
-  - Enforces a minimum 1-session causality lag (`warmup.max(1)`) and optional `(close, exec)` priceability filtering.
+`solver="qp"` solves the linearly constrained convex quadratic program via Clarabel (strictly linear `ZeroConeT` / `NonnegativeConeT` cones — deterministic and reproducible):
 
-- **Pre-Solve Alpha Transformation, Constraint Preparation & Weight Transitions (`prep`)**:
-  - **Cross-Sectional Alpha Transformation (`AlphaTransform`, `transform_alpha`)**: `None`, `Zscore`, `ZscoreClip` (clamped to $[-3, +3]$ with ineligible default fill `-3.0`), and average-tie `Rank` mapped to $[-0.5, +0.5]$.
-  - **Liquidity Caps, Pinning & Active/Pinned Partitioning (`effective_max_weights`, `pinned_disqualified_weight`, `prepare_section`)**: Combines per-asset bounds with ADV participation caps ($\text{adv\_cap\_frac} \cdot \text{adv}_i / \max(\text{aum}, 1)$), enforces `can_buy`/`can_sell` trading-ability gating and `DisqualifiedPolicy::{ForceExit, Hold}` (trim/cover-only bands on disqualified incumbents), and partitions assets lacking covariance history into pinned weights with exact residual target-sum, gross-leverage, and turnover budgets.
-  - **Minimum-Feasible Turnover Floor (`min_feasible_turnover`, `adjust_turnover_cap_for_feasibility`)**: Analytically computes the exact box-clamp + net-shift lower bound $\tau_{\min} = \frac{1}{2}(\|c - h_{\text{prev}}\|_1 + \Delta_{\text{net}})$ and lifts cold-start or unavoidable infeasibility caps before calling a solver.
-  - **Causal Weight Drift, Hard Exits & Hysteresis (`drift_weights_causal`, `apply_off_rebalance_hard_exits`, `should_rebalance_hysteresis`)**: Shared single-section transition primitives reused identically across research backtesting (`alfars-lab::research_opt`) and live prediction (`alfars-lab::live_predict`); multi-date rebalance cadence schedules (`rebalance_every`, `rebalance_anchor`) are orchestrated by L3 `alfars-lab`.
+$$\min_{w} \; \frac{\gamma_{\text{risk}}}{2}(w - \tilde{w}_b)^\top \Sigma (w - \tilde{w}_b) + \frac{\rho_2}{2}\|w - \tilde{w}_b\|_2^2 + \frac{\tau_2}{2}\|w - h_{\text{prev}}\|_2^2 - \alpha^\top w + \tau_1 \|w - h_{\text{prev}}\|_1$$
 
-- **Exact KKT Dual-Bisection / Active-Set Solver (`kkt`, `alfars.solve_kkt`)**:
-  - `solve_l1_capped_simplex` and `solve_kkt_section` (`KktSolveParams`) solve the strictly convex box-constrained L1-turnover simplex QP without Clarabel:
-    $$\min_{l \le w \le u,\; \mathbf{1}^\top w = S} \; \frac{\gamma}{2}\|w\|_2^2 - \alpha^\top w + \lambda_{\text{tc}}\|w - h_{\text{prev}}\|_1$$
-    via zero-allocation safeguarded piecewise-linear Newton/bisection over the exact proximal soft-thresholding map, supporting optional per-group concentration caps (projected dual ascent + glidepath), hard 1-way turnover caps (1D dual bisection), and iterative active-set minimum-position dust elimination (`min_pos_weight`).
-  - Exposed directly in Python as stateless `alfars.solve_kkt(alpha, h_prev, lb, ub, *, gamma=10.0, turnover_l1=0.45, group_ids=None, max_group_weight=None, max_turnover_1way=None, min_pos_weight=0.0, target_sum=1.0)` (and `lab.opt.solve_kkt(...)`).
+where $\gamma_{\text{risk}} = \text{risk\_aversion}$, $\rho_2 = \text{regularization\_l2}$, $\tau_2 = \text{turnover\_l2}$, $\tau_1 = \text{turnover\_l1}$, and $\tilde{w}_b$ is `benchmark_weights` when `active_risk=True` (else `0`).
 
-- **Linearly Constrained Convex QP via Clarabel (`qp`)**:
-  - Every Clarabel formulation in `alfars-book` (`qp`, `controls`, and quarantined `legacy::neutral_qp`) routes through one shared deterministic single-threaded QDLDL runner (`ClarabelSolverDeclaration`) using strictly **`ZeroConeT`** (equalities) and **`NonnegativeConeT`** (inequalities) — **zero `SecondOrderConeT` (SOCP) cones**.
-  - `solve_research_qp` (`ResearchQpProblem`, `ResearchQpMode::{LongOnly, MarketNeutral}`, `ResearchQpCovariance::{None, Diagonal, Dense}`) solves:
-    $$\min_{w, u, v} \; \frac{\gamma_{\text{risk}}}{2}(w - \tilde{w}_b)^\top \Sigma (w - \tilde{w}_b) + \frac{\rho_2}{2}\|w - \tilde{w}_b\|_2^2 + \frac{\tau_2}{2}\|w - h_{\text{prev}}\|_2^2 - \alpha^\top w + \tau_1 \sum_i u_i$$
-    subject to box bounds `[lb, ub]` (tightened by `max_active_weight` around `benchmark_weights` when active), L1 turnover epigraph ($-u_i \le w_i - h^{\text{prev}}_i \le u_i$, $u_i \ge 0$, optional $\frac{1}{2}\sum u_i \le \tau_{\max}$), full-investment / neutral equality or directional `signed` `net_bounds` ($\text{lo} \le \sum w_i \le \text{hi}$), gross leverage epigraph ($|w_i| \le v_i$, $\sum v_i \le L_{\text{gross}}$), and optional group or style neutrality / active tolerance bands — plus active-set minimum-position dust cleanup and unified box-simplex cleanup (`numerics::project_box_simplex`).
+- **Exact `1/2` scaling**: All quadratic terms carry the standard `1/2` factor, so `solver="qp"` with `covariance="none"` matches `solver="kkt"` identically when `regularization_l2 == gamma`.
+- **`Sigma` is daily return covariance (NOT annualized!)**: Trailing equity daily return variances are typically around $2 \times 10^{-4}$ to $10^{-3}$ ($\sigma_{\text{daily}} \approx 1.5\%\text{–}3\%$, **not** multiplied by 252).
+  - If your `alpha` is a cross-sectional z-score ($\sigma_\alpha \approx 1.0$) or rank in $[-0.5, +0.5]$, `risk_aversion=1.0` produces a variance term $\sim 10^{-4}$ that is dwarfed by $-\alpha^\top w \sim 1.0$. Either scale `risk_aversion` up (e.g., `500`–`5000` for z-scored alpha) or scale `alpha` into expected daily return units (e.g., $\sim 10^{-3}$).
 
-- **Convex Risk Budgeting & Equal Risk Contribution (`erc`)**:
-  - `solve_risk_budget` solves Spinu's (2013) strictly convex log-barrier formulation $\min_{y > 0} \frac{1}{2} y^\top \Sigma y - \sum_i \tilde{b}_i \ln y_i$ via damped Newton with Cholesky Hessian solves and Armijo backtracking, automatically falling back to Roncalli's (2013) Cyclical Coordinate Descent (CCD) on ill-conditioned matrices.
-  - Excludes non-positive or non-finite budgets cleanly, normalizes active weights to `target_sum`, and co-locates hierarchical group budget resolution (`GroupRiskBudgetSpec::{EqualGroup, GroupMap}`, `group_labels_row_from_ids`, `resolve_group_risk_budgets`) for `BookSpec(solver="erc" | "risk_budget")`.
+### 1.2 `turnover_l1` Is Priced in Alpha Units
 
-- **Generalized Projected Long-Only Controls & `amd` Fill-Bound Preflight (`controls`)**:
-  - `solve_projected_long_only_controls` (`LongOnlyControls`, `ProjectedLongOnlyControlInput`, `LongOnlyControlOutput`) operates over arbitrary dynamic style dimensions $1 \le K = \text{styles.style\_names().len()} \le 128$ and explicit market timezones `styles.declaration().market_tz` (aligning with `alfars-risk`'s configurable `StyleDescriptorKind` slate and `MarketTz`).
-  - Exploit low-rank `CompactCovarianceView` factorizations paired with pre-allocation `amd` symbolic QDLDL KKT factorization fill bounds (`max_task_allocation_bytes`) and two-pass post-solve residual / numerical-zero cleanup.
+`turnover_l1` ($\tau_1$) multiplies the **two-sided** L1 trade vector $\|w - h_{\text{prev}}\|_1 = 2 \times \text{one-way turnover}$ directly in the same units as $\alpha^\top w$:
 
-- **Single-Book Metadata & Policy-Quarantined Legacy Shells (`book`, `legacy::{optimizer, neutral_qp}`)**:
-  - `Book` carries deterministic L0a canonical-JSON fingerprints, explicit `MarketTz` metadata validation (`Book::verified_metadata`), `ConstraintDeclId`, `NumericalQualityMarkers`, and `RelaxStep`/`RelaxEvent` audit records for L3 `alfars-audit` persistence.
-  - Legacy stateful `Optimizer` + `RelaxLadder` (`legacy::optimizer`) and warehouse CR-083 benchmark-neutral `OptRun` memory preflight (`legacy::neutral_qp`, delegating Clarabel solving to core `qp`) remain isolated behind `tools/policy.toml` quarantine allowlists with zero core back-edges.
+- If `alpha` is in **expected daily return** units ($\sim 10^{-3}$), `turnover_l1=0.0005` acts like a 5 bps one-way (10 bps round-trip) transaction cost hurdle.
+- If `alpha` is **cross-sectionally z-scored** ($\sigma_\alpha \approx 1.0$), `turnover_l1=0.002` is almost negligible; use a proportionally larger value (e.g., `0.05`–`0.50`) or add a hard one-way turnover budget `max_turnover_1way=0.20` (where `0.20` means at most 20% of NAV bought and 20% sold on a rebalance day).
+
+### 1.3 Covariance Models (`ledoit_wolf`, `ewma`, `sample`, `diagonal`) & Automatic Low-Rank Speedup
+
+Set `covariance=` in `BookSpec`:
+
+- **`"ledoit_wolf"`** (shrinkage toward scaled identity $\mu I$, `cov_lookback=60`, `cov_min_obs=20`): Robust default for single-asset-class equity books where asset volatilities are broadly comparable.
+- **`"ewma"`** (`cov_halflife=60.0`, `cov_diag_shrink=0.10`): Exponentially weighted moving covariance with **variance-preserving off-diagonal shrinkage** (`cov_diag_shrink` in `[0.0, 1.0]` shrinks off-diagonal correlations toward zero while keeping each asset's own variance untouched). Prefer `"ewma"` over `"ledoit_wolf"` for **multi-asset or risk-parity books** (e.g., bonds + equities + gold), where shrinking toward scaled identity $\mu I$ would artificially inflate low-volatility bond variance and under-allocate rates.
+- **`"diagonal"` / `"sample"` / `"none"`**: Per-asset variance only, complete-case sample covariance (`ddof=1`), or no risk matrix (alpha + L2 regularization only).
+- **Automatic Exact Low-Rank QP (`LowRank`)**: Whenever `covariance` is `"ledoit_wolf"` or `"sample"` on complete-case trailing windows with $T_{\text{cov}} \ll N$, `alfa.rs` automatically factorizes $\Sigma = \operatorname{diag}(d) + B^\top B$ and solves the **mathematically identical** QP via auxiliary variables $y = B w \in \mathbb{R}^K$ ($\max |w_{\text{lr}} - w_{\text{dense}}| \le 10^{-7}$), cutting Clarabel KKT cost from $O(N^3)$ to $O(NK^2)$ for large universes.
+
+### 1.4 Drift-Band Rebalancing Hysteresis (`drift_band`, `max_hold_days`)
+
+Beyond fixed calendar cadence (`rebalance_every`, `rebalance_anchor`), `BookSpec` supports threshold-based rebalancing:
+
+- On each cadence date, the optimizer computes candidate weights $w^{\text{cand}}$ and compares them against the causally drifted reference weights $w^{\text{ref}}$.
+- A trade is executed only if at least one condition holds: (1) first rebalance, (2) eligible universe membership changed, (3) $\max_i |w^{\text{cand}}_i - w^{\text{ref}}_i| \ge \text{drift\_band}$, or (4) `days_since_rebalance >= max_hold_days`.
+- Off-rebalance hard risk exits (assets whose `max_weight` drops to `0.0`) still exit immediately without waiting for `drift_band` or the next cadence date.
+
+### 1.5 Dual-Mask Entry / Hold Hysteresis Recipe
+
+In equity and ETF sleeves, you often want a **stricter filter to enter** a new position (`U_entry`, e.g., high liquidity and clean signal) than to **keep holding** an existing position (`U_hold`, e.g., still tradable and not suspended/ST). Combine three `BookSpec` fields:
+
+```python
+lab.universe.register(
+    al.UniverseSpec("U_entry", "volume > 1000000"),
+    al.UniverseSpec("U_hold", "volume > 300000"),
+)
+
+book = al.BookSpec(
+    solver="qp",
+    mode="long_only",
+    mask="U_entry",                           # Only U_entry names may enter or be increased
+    disqualified_policy="hold",               # Incumbents leaving U_entry are held/trimmed, not dumped
+    max_weight="where(U_hold, 0.15, 0.0)",    # Leaving U_hold sets cap=0.0 -> immediate hard exit
+    turnover_l1=0.05,
+    rebalance_every=5,
+)
+```
+
+Registered `UniverseSpec` names resolve directly as causal `1.0 / 0.0` predicates inside `max_weight` (you can also write `where(in_universe('U_hold'), 0.15, 0.0)`). Existing positions outside `U_entry` but still inside `U_hold` stay bounded by their drifted weight and `cap`, while any position dropping out of `U_hold` is immediately liquidated to `0.0` — even on off-rebalance days.
+
+---
+
+## 2. Solver Modes (`kkt`, `qp`, `erc`, `risk_budget`, and Heuristic Top-K)
+
+| Solver / Mode | Best For | Key Options |
+|---|---|---|
+| **`solver="kkt"`** (default) | Fast box-constrained simplex QP with L1 turnover & optional group caps (zero Clarabel overhead) | `gamma`, `turnover_l1`, `max_weight`, `max_group_weight`, `max_turnover_1way`, `min_pos_weight`, `target_sum` |
+| **`solver="qp"`** | Full Clarabel convex QP: covariance risk, style/group neutrality, active risk vs. benchmark, signed / market-neutral books | `mode="long_only" \| "market_neutral" \| "signed"`, `covariance`, `risk_aversion`, `regularization_l2`, `turnover_l1`, `turnover_l2`, `max_turnover_1way`, `group_neutral`, `styles`, `style_neutral`, `style_bounds`, `benchmark_weights`, `active_risk`, `max_active_weight`, `net_bounds`, `gross_limit` |
+| **`solver="erc"`** | Equal Risk Contribution (Spinu log-barrier Newton with Roncalli CCD fallback); works with `factors=None` | `covariance="ewma" \| "ledoit_wolf" \| "sample"`, `cov_lookback`, `cov_halflife`, `cov_diag_shrink`, `target_sum` |
+| **`solver="risk_budget"`** | Custom per-asset or hierarchical group risk budgets; works with `factors=None` | `risk_budgets` (`"equal_group"`, field name, dict, or sequence), `group`, `group_risk_budgets={"rates": 0.5, "equity": 0.3, "gold": 0.2}` |
+| **Heuristic Top-K** (`lab.backtest(sig, top_k=20)`) | Zero-solver equal-weight Top-$K$ screening with `top_hold` hysteresis & `min_score` floor | `top_k`, `top_hold`, `min_score`, `fallback`, `rebalance_every` |
+
+### Runnable Example: QP + EWMA Drift Band & Hierarchical Group Risk Budgeting
+
+```python
+import numpy as np
+import pandas as pd
+import alfars as al
+
+# [SYNTHETIC] Multi-asset daily panel: 2 low-vol bond sleeves + 2 equity sleeves + 1 gold sleeve
+rng = np.random.default_rng(11)
+dates = pd.bdate_range("2024-01-02", periods=140).strftime("%Y-%m-%d").tolist()
+assets = [
+    ("BOND_A", "rates", 0.0001, 0.0020),
+    ("BOND_B", "rates", 0.0001, 0.0022),
+    ("EQ_A", "equity", 0.0004, 0.0150),
+    ("EQ_B", "equity", 0.0003, 0.0160),
+    ("GOLD", "gold", 0.0002, 0.0090),
+]
+rows = []
+for code, _grp, mu, vol in assets:
+    px = 100.0 * np.exp(np.cumsum(rng.normal(mu, vol, size=len(dates))))
+    for d, c in zip(dates, px, strict=True):
+        rows.append(
+            {"trade_date": d, "ts_code": code, "open": c, "high": c * 1.005, "low": c * 0.995, "close": c, "volume": 1e6}
+        )
+df = pd.DataFrame(rows)
+group_map = {code: grp for code, grp, _, _ in assets}
+
+with al.AlfarsLab.from_dataframe(df, cutoff=dates[-1], data_range=(dates[0], dates[-1])) as lab:
+    # 1. Alpha-driven Clarabel QP with Ledoit-Wolf covariance (daily variance units!) + drift band
+    qp_pipe = al.Pipeline(
+        name="qp_lw_drift",
+        factors={"mom_20d": "cs_zscore(ts_delta(close, 20) / ts_delay(close, 20))"},
+        optimizer=al.BookSpec(
+            solver="qp",
+            mode="long_only",
+            covariance="ledoit_wolf",
+            cov_lookback=60,
+            cov_min_obs=20,
+            risk_aversion=200.0,       # scaled for z-scored alpha vs. daily return variance
+            turnover_l1=0.05,          # priced in alpha (z-score) units
+            max_weight=0.45,
+            rebalance_every=5,
+            drift_band=0.03,           # skip rebalance if max |w_cand - w_ref| < 3%
+            max_hold_days=20,
+        ),
+        execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", fee=0.0002, tradable=False),
+    )
+    qp_run = lab.run_pipeline(qp_pipe, inference_window=(dates[65], dates[-1]))
+    print("QP Sharpe:", round(qp_run.backtest.sharpe, 2))
+
+    # 2. Alpha-free hierarchical Risk-Budget sleeve (EWMA covariance preserves low bond vol!)
+    rp_pipe = al.Pipeline(
+        name="all_weather_group_rb",
+        factors=None,                  # pure risk-allocation pipeline (no alpha factors required)
+        optimizer=al.BookSpec(
+            solver="risk_budget",
+            mode="long_only",
+            covariance="ewma",
+            cov_lookback=60,
+            cov_min_obs=20,
+            cov_halflife=30.0,
+            cov_diag_shrink=0.10,      # variance-preserving off-diagonal shrinkage
+            group=group_map,
+            group_risk_budgets={"rates": 0.50, "equity": 0.30, "gold": 0.20},
+            # or use risk_budgets="equal_group" for equal 1/3 risk across all 3 buckets
+            max_weight=1.0,
+            target_sum=1.0,
+            rebalance_every=5,
+        ),
+        execution=al.ExecutionSpec(tier="t2", sizing="nav", execution="open", fee=0.0002, tradable=False),
+    )
+    rp_run = lab.run_pipeline(rp_pipe, inference_window=(dates[65], dates[-1]))
+    print("Final Risk-Budget weights:", {k: round(v, 3) for k, v in rp_run.opt.weights_at().items()})
+```
+
+---
+
+## 3. Stateless Risk & KKT Helpers
+
+You can also invoke covariance estimation and the exact KKT simplex solver directly on NumPy arrays without instantiating `AlfarsLab`:
+
+- **`alfars.estimate_covariance(returns, method="ledoit_wolf" | "ewma" | "sample" | "diagonal", min_obs=2, halflife=20.0, diag_shrink=0.0)`**: NaN-safe ex-ante covariance estimation over a 2D `(T, N)` daily return matrix with symmetric PSD flooring.
+- **`alfars.solve_kkt(alpha, h_prev, lb, ub, *, gamma=10.0, turnover_l1=0.45, group_ids=None, max_group_weight=None, max_turnover_1way=None, min_pos_weight=0.0, target_sum=1.0)`**: Exact box-constrained L1-turnover simplex QP without Clarabel, supporting optional group caps, hard 1-way turnover ceilings, and iterative active-set minimum-position dust elimination.
+- **Cross-Sectional Style Factors (`lab.opt.daily_styles`, `lab.opt.pure_style_portfolios`)**: Configurable style descriptors (`Size`, `NonlinearSize`, `Beta`, `Momentum`, `ResidualVolatility`, `Liquidity`, `BookToPrice`, defaulting to the 7-factor `AsiaBarra7` slate) with order-statistic quantile winsorization, z-score standardization, and WLS-SVD industry-neutral unit-exposure pure-style diagnostic portfolios.
+
+## 4. Independent Numerical Verification
+
+Ledoit-Wolf / EWMA covariance, PSD spectral conditioning, style preprocessing, exact KKT dual bisection, Clarabel QP (dense & low-rank), and Spinu ERC / hierarchical group risk budgets are continuously cross-checked in CI against independent zero-`alfars` pure-Python/NumPy oracles (`py-alfars/tests/oracles/cov_and_neutralize_oracle.py`, `py-alfars/tests/oracles/qp_optimizer_oracle.py`).

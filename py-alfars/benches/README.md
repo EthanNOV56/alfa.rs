@@ -4,7 +4,7 @@ Reproducible performance harnesses separated cleanly across the Python and Rust 
 
 1. **Python-vs-Rust End-to-End Benchmark (`py-alfars/benches/bench_python_vs_rust.py`)**:
    - Compares `alfa.rs` (compiled `--release`) against `pandas`, pure `numpy`, and optional `polars` on identical deterministic synthetic panels (default: 500 instruments × 500 trading days = 250,000 cells).
-   - Measures cold Parquet-to-panel and warm in-memory 4-factor TS+CS evaluation, Clarabel QP portfolio optimization + T+1 account backtest, and truncation-invariance causality audit latency.
+   - Measures cold Parquet-to-panel and warm in-memory 4-factor TS+CS evaluation, Clarabel QP portfolio optimization + Tier-2 (`tier="t2"`, compounding NAV) account backtest, and truncation-invariance causality audit latency.
    - Run locally:
      ```sh
      cd py-alfars && uv run maturin develop --release && cd ..
@@ -29,14 +29,14 @@ Reproducible performance harnesses separated cleanly across the Python and Rust 
      - **450-Factor `eval_many_raw`**: `1.65 s` (`500 × 500`), `3.53 s` (`500 × 1,000`), `5.62 s` (`500 × 2,000`, `80.0 Mcells/s`; Wave 6A `3.7x–4.5x` speedup over pre-optimization baseline).
      - **Composite Synthesis (`K=420`)**: Equal-weight **`2.3x–4.6x`** vs. NumPy `nanmean`; rank-average **`16.3x–17.6x`** vs. SciPy `rankdata` (`11x–18x` Wave 6A speedup).
      - **Covariance & Low-Rank Clarabel QP (`T_cov=60`, 50 rebalances)**: Ledoit-Wolf **`13.7x–71.6x`** vs. single-thread-BLAS `sklearn` (`0.95 ms` at `N=500`, `3.44 ms` at `N=1,000`); rolling `QP_LW` (`to=0.002`) **`6.1x–13.1x`** vs. Python `sklearn` + dense `clarabel` (`1.05 s` at `N=500`, `114.6 ms` / `120.1x` parallel at `to=0.0`; `2.61 s` at `N=1,000`).
-     - **Live 300-Stock CSI 300 (`955 × 300`, `431` factors)**: `1.53 s` evaluation (`80.6 Mcells/s`), `4.28–6.75 s` full 401-factor E2E QP+T+2 pipeline, `audit_truncation(..., tol=0.0)` `max_abs_diff = 0.0`.
+     - **Live 300-Stock CSI 300 (`955 × 300`, `431` factors)**: `1.53 s` evaluation (`80.6 Mcells/s`), `4.28–6.75 s` full 401-factor E2E QP + Tier-2 (`tier="t2"`, compounding NAV) pipeline, `audit_truncation(..., tol=0.0)` `max_abs_diff = 0.0`.
 
 3. **Rust Criterion Micro-Benchmarks (`crates/alfars/benches/*.rs`)**:
    - `expr_eval.rs`: Expression AST parse, canonicalization, and type checking.
    - `data_slice.rs`: Window slice filtering over synthetic (or `ALFARS_BENCH_DATA`) tick rows.
-   - `opt_solve.rs`: Optimizer objective/solver/relax-ladder assembly.
+   - `opt_solve.rs`: Pure-compute `alfars-book` single-book solver benchmarks (`solve_kkt_section`, `solve_research_qp` diagonal & dense, `solve_risk_budget`, and `signal_to_weights` Top-K heuristic).
    - `executor_matching.rs`: 4 real Criterion execution & matching benchmarks over deterministic in-memory synthetic panels (`nav_account_continuous_sqrt_impact`, `nav_account_lot_greedy_topup_min_comm`, `intraday_snapshot_replay`, `intraday_mbo_lob_replay`).
-   - `executor_matrix_screen.rs`: T1/T2 date-serial vs. rejected SIMD plane rewrite on 4,000 × 250 × 10 panels.
+   - `executor_matrix_screen.rs`: Tier-1 (`t1_nav_flat_core`) date-serial kernel vs. rejected SIMD plane rewrite on 4,000 × 250 × 10 synthetic panels.
    - `executor_matrix_screen_gpu.rs`: Optional CUDA (`--features gpu`) matrix-screen throughput vs. CPU reference.
    - Run locally:
      ```sh

@@ -6,12 +6,12 @@ and measures:
      volume-price correlation + cross-sectional z-score) — `alfa.rs` Rust DAG engine vs.
      `pandas`, pure `numpy`, and optional `polars` (both E2E from Parquet and warm in-memory).
   2. End-to-end research pipeline (2 factors -> rank blend -> Clarabel QP optimization
-     with L1 turnover penalty -> T+1 account backtest).
+     with L1 turnover penalty -> Tier-2 (`tier="t2"`, compounding NAV) account backtest).
   3. Truncation-invariance causality audit (`audit_truncation(..., tol=0.0)`).
 
-Usage:
-    uv run maturin develop --release
-    uv run --no-sync python benches/bench_python_vs_rust.py
+Usage (from repository root):
+    cd py-alfars && uv run maturin develop --release && cd ..
+    uv run --project py-alfars --no-sync python py-alfars/benches/bench_python_vs_rust.py
 """
 
 from __future__ import annotations
@@ -229,7 +229,9 @@ def main() -> None:
     args = parser.parse_args()
 
     cells = args.days * args.assets
-    print(f"=== alfa.rs Benchmark ({args.assets} assets x {args.days} days = {cells:,} cells) ===")
+    print(
+        f"=== alfa.rs Benchmark [SYNTHETIC] ({args.assets} assets x {args.days} days = {cells:,} cells) ==="
+    )
     print(f"Platform: {platform.system()} {platform.machine()} | Python {platform.python_version()}")
 
     with tempfile.TemporaryDirectory() as td:
@@ -277,55 +279,60 @@ def main() -> None:
             f"alfa.rs={rs_warm_ms:5.1f} ms"
         )
 
-        # 2. Full allocation pipeline on a 50-asset rebalanceable subset (Clarabel QP + T+1)
+        # 2. Full allocation pipeline on a 50-asset rebalanceable subset (Clarabel QP + Tier-2 NAV)
         sub_days, sub_assets = 250, 50
         sub_dir = Path(td) / "sub"
         sub_dir.mkdir()
         sub_path, sub_s, sub_e, _, _, _, _ = make_panel(sub_dir, sub_days, sub_assets)
-        sub_lab = al.AlfarsLab.from_data_spec(
+        with al.AlfarsLab.from_data_spec(
             al.DataSpec(primary=al.TableSource(sub_path)),
             cutoff=sub_e,
             data_range=(sub_s, sub_e),
-        )
-        full_pipe = al.Pipeline(
-            name="bench_qp_t1",
-            factors={"mom_20d": FACTORS["mom_20d"], "low_vol_20d": FACTORS["low_vol_20d"]},
-            blend=al.BlendSpec(method="rank_average", weights={"mom_20d": 0.6, "low_vol_20d": 0.4}),
-            optimizer=al.BookSpec(
-                solver="qp",
-                mode="long_only",
-                max_weight=0.10,
-                rebalance_every=5,
-                turnover_l1=0.002,
-                regularization_l2=0.05,
-            ),
-            execution=al.ExecutionSpec(
-                tier="t2",
-                sizing="nav",
-                execution="open",
-                fee=0.0005,
-                slippage=0.0002,
-                booksize=1_000_000.0,
-                tradable=True,
-            ),
-        )
-        qp_t1_ms = time_ms(lambda: sub_lab.run_pipeline(full_pipe), repeats=3)
-        print(
-            f"2. End-to-End Pipeline (50 assets x 250 days, 2 factors -> Clarabel QP -> T+1): "
-            f"{qp_t1_ms:6.1f} ms"
-        )
+        ) as sub_lab:
+            full_pipe = al.Pipeline(
+                name="bench_qp_t2",
+                factors={"mom_20d": FACTORS["mom_20d"], "low_vol_20d": FACTORS["low_vol_20d"]},
+                blend=al.BlendSpec(
+                    method="rank_average", weights={"mom_20d": 0.6, "low_vol_20d": 0.4}
+                ),
+                optimizer=al.BookSpec(
+                    solver="qp",
+                    mode="long_only",
+                    max_weight=0.10,
+                    rebalance_every=5,
+                    turnover_l1=0.002,
+                    regularization_l2=0.05,
+                ),
+                execution=al.ExecutionSpec(
+                    tier="t2",
+                    sizing="nav",
+                    execution="open",
+                    fee=0.0005,
+                    slippage=0.0002,
+                    booksize=1_000_000.0,
+                    tradable=True,
+                ),
+            )
+            qp_t2_ms = time_ms(lambda: sub_lab.run_pipeline(full_pipe), repeats=3)
+            print(
+                "2. End-to-End Pipeline "
+                "(50 assets x 250 days, 2 factors -> Clarabel QP -> Tier-2 [t2] NAV): "
+                f"{qp_t2_ms:6.1f} ms"
+            )
 
-        # 3. Mechanical causality audit (truncation invariance tol=0.0)
-        mid_date = pd.bdate_range("2023-01-03", periods=sub_days)[sub_days // 2].strftime("%Y-%m-%d")
-        audit_ms = time_ms(
-            lambda: sub_lab.audit_truncation(full_pipe, trunc_dates=[mid_date], tol=0.0),
-            repeats=3,
-        )
-        audit = sub_lab.audit_truncation(full_pipe, trunc_dates=[mid_date], tol=0.0)
-        print(
-            f"3. Truncation Causality Audit (tol=0.0): {audit_ms:6.1f} ms "
-            f"(passed={audit.passed}, max_abs_diff={audit.max_abs_diff:.1e})"
-        )
+            # 3. Mechanical causality audit (truncation invariance tol=0.0)
+            mid_date = pd.bdate_range("2023-01-03", periods=sub_days)[sub_days // 2].strftime(
+                "%Y-%m-%d"
+            )
+            audit_ms = time_ms(
+                lambda: sub_lab.audit_truncation(full_pipe, trunc_dates=[mid_date], tol=0.0),
+                repeats=3,
+            )
+            audit = sub_lab.audit_truncation(full_pipe, trunc_dates=[mid_date], tol=0.0)
+            print(
+                f"3. Truncation Causality Audit (tol=0.0): {audit_ms:6.1f} ms "
+                f"(passed={audit.passed}, max_abs_diff={audit.max_abs_diff:.1e})"
+            )
 
 
 if __name__ == "__main__":

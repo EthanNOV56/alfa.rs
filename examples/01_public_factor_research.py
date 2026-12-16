@@ -4,7 +4,7 @@ Demonstrates:
   1. Loading a Parquet daily panel via declarative `DataSpec` + `AlfarsLab.from_data_spec`.
   2. Enforcing a mechanical research epoch cutoff (`cutoff=...`).
   3. Evaluating classic public benchmark factors in the Rust expression engine (`alfars-expr`).
-  4. Running cross-sectional IC / Rank-IC / quantile spread diagnostics (`lab.backtest_quantiles`).
+  4. Running cross-sectional IC / Rank-IC / quantile spread diagnostics (`lab.backtest_quantiles_many`).
 
 Usage:
     python examples/01_public_factor_research.py --synthetic
@@ -55,30 +55,54 @@ def main() -> None:
     dates = sorted(df["trade_date"].astype(str).unique())
     start_date, end_date = dates[0], dates[-1]
 
-    mode_label = "SYNTHETIC FIXTURE" if args.synthetic else "PUBLIC AKSHARE ETFs"
+    mode_label = "[SYNTHETIC] FIXTURE" if args.synthetic else "PUBLIC AKSHARE ETFs"
     print(f"=== alfa.rs Public Factor Research ({mode_label}) ===")
     print(f"Dataset : {parquet_path.name} ({start_date} .. {end_date}, {len(dates)} trading days)")
 
     spec = al.DataSpec(primary=al.TableSource(parquet_path))
-    lab = al.AlfarsLab.from_data_spec(
+    with al.AlfarsLab.from_data_spec(
         spec,
         cutoff=end_date,
         data_range=(start_date, end_date),
-    )
+    ) as lab:
+        pipe = al.Pipeline(factors=PUBLIC_FACTORS)
+        run = lab.run_pipeline(pipe)
+        factors = run.factors
+        print(f"Evaluated {len(factors)} public factors in Rust (`alfars-expr`).")
 
-    pipe = al.Pipeline(factors=PUBLIC_FACTORS)
-    run = lab.run_pipeline(pipe)
-    factors = run.factors
-    print(f"Evaluated {len(factors)} public factors in Rust (`alfars-expr`).")
+        q_reports = lab.backtest_quantiles_many(
+            factors,
+            groups=5,
+            tradable=False,
+            mr_bootstrap_reps=200,
+            mr_seed=42,
+        )
+        summary = q_reports.summary_table()
 
-    q_reports = lab.backtest_quantiles_many(
-        factors,
-        groups=5,
-        tradable=False,
+    display_cols = [
+        col
+        for col in (
+            "factor",
+            "mean_ic",
+            "ann_icir",
+            "hac_t",
+            "bh_q",
+            "ls_ann_ret",
+            "ls_sharpe",
+            "top_sharpe",
+            "mono",
+            "mr_pvalue",
+            "rank_autocorr",
+        )
+        if col in summary.columns
+    ]
+    print("\n--- Cross-Sectional Factor Diagnostics (5 Quantiles, MR Bootstrap = 200) ---")
+    print(
+        summary[display_cols].to_string(
+            index=False,
+            float_format=lambda v: f"{v:.4f}",
+        )
     )
-    summary = q_reports.summary_table()
-    print("\n--- Cross-Sectional Factor Diagnostics (5 Quantiles) ---")
-    print(summary)
 
 
 if __name__ == "__main__":

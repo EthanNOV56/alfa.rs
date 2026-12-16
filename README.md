@@ -66,17 +66,21 @@ Quantitative workflows routinely break down at the handoff between research note
 
 ## Installation
 
-Install pre-built wheels from [PyPI](https://pypi.org/project/alfars/) for **Python 3.11–3.14** on **Linux `x86_64` (`manylinux_2_28`)** and **macOS `arm64`** (Windows pre-built wheels are on the roadmap):
+Install pre-built `cp311-abi3` universal wheels from [PyPI](https://pypi.org/project/alfars/) for **Python 3.11–3.14** on **Linux `x86_64` (`manylinux_2_28`)** and **macOS `arm64`** (Windows pre-built wheels are on the roadmap), or add the pure-Rust workspace facade from [crates.io](https://crates.io/crates/alfars):
 
 ```sh
+# Python (PyPI — v0.6.0)
 pip install alfars
 # optional: Pandas, Polars, and PyArrow DataFrame interop
 pip install "alfars[interop]"
 # or with uv
 uv add alfars
+
+# Rust (crates.io — v0.6.0 pure-Rust L0-L3 facade, zero Python dependency)
+cargo add alfars
 ```
 
-> **Release note:** PyPI currently hosts `v0.5.0`; recent additions on `master` (including `alfars.alpha_zoo`, `alfars.akshare`, `fetch-akshare`, and the newest stateless compute APIs) are available now by building from source below and will ship in the next release.
+> **`v0.6.0` highlights:** Ships `cp311-abi3` universal Python wheels on PyPI and pure-Rust crates on crates.io — including `alfars.alpha_zoo` (450 built-in factors), first-class `alfars.akshare` / `fetch-akshare`, exact low-rank Clarabel QP, and stateless compute APIs.
 
 <details>
 <summary><b>Build from source (for latest <code>master</code> features &amp; Rust CLIs)</b></summary>
@@ -132,7 +136,7 @@ run = lab.run_pipeline(
 print(lab.backtest_quantiles_many(run.factors, groups=5).summary_table())
 ```
 
-Swap in built-in open-source catalogs (`"alpha158"`, `"alpha101_pv"`, `"alpha191_pv"`, or `"all"` for all 450 factors — available on `master` and in the next PyPI release) in three lines, or browse stored warehouse results locally with `python -m alfars board`:
+Swap in built-in open-source catalogs (`"alpha158"`, `"alpha101_pv"`, `"alpha191_pv"`, or `"all"` for all 450 factors) in three lines, or browse stored warehouse results locally with `python -m alfars board`:
 
 ```python
 from alfars.alpha_zoo import get_catalog
@@ -145,7 +149,7 @@ See [examples/01_public_factor_research.py](examples/01_public_factor_research.p
 
 ### Portfolio Manager and Strategist: Declarative Pipeline and Causality Proof
 
-Compose factors, signal blending, Clarabel convex QP optimization, realistic T+1/NAV execution, PM tearsheet metrics, and a mechanical zero-lookahead proof in one declarative `Pipeline` (continuing from `lab` above):
+Compose factors, signal blending, Clarabel convex QP optimization, realistic Tier-2 (`tier="t2"`) compounding NAV execution, PM tearsheet metrics, and a mechanical zero-lookahead proof in one declarative `Pipeline` (continuing from `lab` above):
 
 ```python
 pipe = al.Pipeline(
@@ -196,7 +200,7 @@ See [examples/02_simple_etf_rotation_strategy.py](examples/02_simple_etf_rotatio
   spec = AkShareLake(".data/akshare").data_spec("etf")
   ```
 - **Data & config CLIs** — Use `fetch-tushare` for Tushare Pro multi-asset lakes, `migrate_lake` for verified Hive Parquet migrations, and `alfars init` to bootstrap a config template (see [examples/configs/config.example.toml](examples/configs/config.example.toml)).
-- **Pure-Rust embedding** — Depend on the [`crates/alfars`](crates/alfars/Cargo.toml) facade crate to embed data loading, expression evaluation, risk, optimization, execution, and diagnostics directly in Rust services with zero Python dependencies.
+- **Pure-Rust embedding** — Run `cargo add alfars` (or depend on the [`crates/alfars`](crates/alfars/Cargo.toml) workspace facade) to embed data loading, expression evaluation, risk, optimization, execution, and diagnostics directly in Rust services with zero Python dependencies.
 - **Distributed research & HTTP control plane** — Scale factor mining across workers with `alfars-coordinator` and `alfars-worker`, or serve governance, read-only warehouse, and audit-WAL verification endpoints via `alfars-server` (Axum HTTP).
 
 See [examples/README.md](examples/README.md) and [docs/developer/architecture/overview.md](docs/developer/architecture/overview.md) for deployment and configuration details.
@@ -236,7 +240,7 @@ Measured locally on **Intel Core Ultra 9 285H** (16 CPUs, Linux `x86_64`, Python
 | **Rank-Average Synthesis** (`K=420`) | 500 × 1,000 | 10,653.5 ms (`scipy.stats.rankdata`) | **604.1 ms** | **17.64x** |
 | **Ledoit-Wolf Covariance** (`T=60`, 1 day) | `N=1,000` | 246.2 ms (`sklearn`, 1 thr) | **3.44 ms** | **71.6x** |
 | **Rolling LW + Clarabel QP** (`T_cov=60`, 50 rebs, `to=0.002`) | `N=500` | ~13,764 ms (`sklearn` + dense `clarabel`) | **1,053.6 ms** | **13.1x** *(parallel `to=0`: **114.6 ms**, **120.1x**)* |
-| **T1 / T2 NAV Backtest** *(+ 10M matrix screen)* | 500 × 1,000 / 10M cells | 89.8–175.5 ms (NumPy 10M screen) | **5.2 ms** (`t1`) · **12.6 ms** (`t2`) · **51.2 ms** (10M) | **1.8x–3.4x** (10M screen) |
+| **Tier-1 / Tier-2 NAV Backtest** *(+ 10M matrix screen)* | 500 × 1,000 / 10M cells | 89.8–175.5 ms (NumPy 10M screen) | **5.2 ms** (`t1`) · **12.6 ms** (`t2`) · **51.2 ms** (10M) | **1.8x–3.4x** (10M screen) |
 
 > **Polars vs. `alfa.rs`**: Native Rust Polars leads on single-axis pure time-series rolling windows (`Alpha158`) where cross-sectional alignment is not required. Once expressions interleave time-series and cross-sectional ranks or z-scores (`Alpha101`-style), `alfa.rs`'s dense `(T, N)` panel layout eliminates repeated cross-axis hash-shuffling — running **1.35x–1.91x faster than Polars** while guaranteeing exact `NaN`-mask parity against 120-digit `Decimal` reference oracles.
 
@@ -261,8 +265,8 @@ Measured locally on **Intel Core Ultra 9 285H** (16 CPUs, Linux `x86_64`, Python
 | **Rank-Average Synthesis** (`K=420`) | 500 × 1,000 | 10,653.5 ms (`scipy.stats.rankdata`) | **604.1 ms** | **17.64x** | `500 × 500`: `4,918.0 ms → 302.5 ms` (`16.26x`) |
 | **Ledoit-Wolf Covariance** (`T=60`, 1 day) | `N=500` / `N=1,000` | 31.1 ms / 246.2 ms (`sklearn`, 1 thr) | **0.95 ms** / **3.44 ms** | **32.8x** / **71.6x** | `N=300`: `7.89 ms → 0.42 ms` (`18.7x`); `N=100`: `13.7x` |
 | **Rolling LW + Clarabel QP** (`T_cov=60`, 50 rebs, `to=0.002`) | `N=300` / `N=500` | ~3,506 ms / ~13,764 ms (`sklearn` + dense `clarabel`) | **573.7 ms** / **1,053.6 ms** | **6.1x** / **13.1x** | Exact low-rank $O(NK^2)$ ($\max\|w_{\text{lr}} - w_{\text{dense}}\| \le 10^{-7}$); `to=0` parallel: **63.6 ms** (`55.1x`) / **114.6 ms** (`120.1x`); `N=1,000`: **2.61 s** |
-| **T1 / T2 NAV Backtest & Matrix Screen** | 500 × 1,000 / 10M cells | 89.8–175.5 ms (NumPy 10M screen) | **5.2 ms** (`t1`) · **12.6 ms** (`t2`) · **51.2 ms** (10M) | **1.8x–3.4x** | 10M-cell Criterion kernel with 1% suspension freeze |
-| **End-to-End Allocation + `audit_truncation`** | 50 × 250 (2f → QP → T+1) | — | **30.3 ms** / **27.7 ms** | — | `max_abs_diff = 0.0e+00`; 4-factor cold E2E (`500 × 500`): **108.4 ms** vs Pandas `118.8 ms` (`1.10x`) |
+| **Tier-1 / Tier-2 NAV Backtest & Matrix Screen** | 500 × 1,000 / 10M cells | 89.8–175.5 ms (NumPy 10M screen) | **5.2 ms** (`t1`) · **12.6 ms** (`t2`) · **51.2 ms** (10M) | **1.8x–3.4x** | 10M-cell Criterion kernel with 1% suspension freeze |
+| **End-to-End Allocation + `audit_truncation`** | 50 × 250 (2f → QP → Tier-2 NAV) | — | **30.3 ms** / **27.7 ms** | — | `max_abs_diff = 0.0e+00`; 4-factor cold E2E (`500 × 500`): **108.4 ms** vs Pandas `118.8 ms` (`1.10x`) |
 
 See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) and [ADR-025](docs/developer/decisions/ADR-025-akshare-first-class-source-alpha-zoo-and-engine-perf.md) to reproduce all benchmarks locally.
 
@@ -299,7 +303,7 @@ flowchart TB
 | `crates/` | Pure virtual 21-crate Rust workspace (`L0`–`L4`), including the `crates/alfars` facade and Criterion benchmarks |
 | `py-alfars/` | Python package (`alfars/`, `.pyi` stubs, `alpha_zoo`, `akshare`), pytest suites, independent math oracles (`tests/oracles/`), and 4-way benchmarks |
 | `examples/` | Self-contained public demos (live AkShare ETFs / CSI 300 Alpha Zoo or `--synthetic` offline fixtures) and example TOML configs |
-| `assets/` | Public benchmark factor catalog (`factor_library/daily-v1.json`) and exchange rules |
+| `assets/` | Project logos and exchange rules (benchmark factor library lives in `crates/alfars-lab/assets/factor_library/daily-v1.json`) |
 | `docs/` | Audience-split documentation ([`user-guide/`](docs/README.md) for researchers/users and [`developer/`](docs/developer/README.md) for contributors) |
 | `tools/` | Automated workspace policy checks ([`check_policy.py`](tools/check_policy.py): crate layering, unsafe-code boundaries, structural hygiene, and OSS checks) |
 
@@ -312,7 +316,7 @@ Read [`docs/developer/architecture/overview.md`](docs/developer/architecture/ove
 
 `alfa.rs` follows a transparent **human-in-the-loop (carbon-silicon)** discipline documented in [`AGENTS.md`](AGENTS.md) and [`docs/developer/architecture/engineering-workflow.md`](docs/developer/architecture/engineering-workflow.md): humans own financial invariants, crate boundaries, and independent mathematical oracles, while standard toolchains (`rustfmt`, `clippy`, `cargo-deny`, `ruff`, `pytest`) and [`tools/check_policy.py`](tools/check_policy.py) guard code quality, dependencies, and repository hygiene.
 
-- **Verified foundation**: Legacy-free 21-crate layered architecture, independent zero-`alfars` mathematical oracles across core compute and workflow surfaces (including 450/450 synthetic and 431/431 live CSI 300 Alpha Zoo parity with zero `audit_truncation` drift), and Python 3.11–3.14 wheel packaging (`abi3` universal wheels ready for the next release). See [`docs/developer/decisions/README.md`](docs/developer/decisions/README.md) for living architecture decision records.
+- **Verified foundation**: Legacy-free 21-crate layered architecture, independent zero-`alfars` mathematical oracles across core compute and workflow surfaces (including 450/450 synthetic and 431/431 live CSI 300 Alpha Zoo parity with zero `audit_truncation` drift), and `v0.6.0` releases shipping Python 3.11–3.14 `cp311-abi3` universal wheels on PyPI alongside the pure-Rust `alfars` crate on crates.io. See [`docs/developer/decisions/README.md`](docs/developer/decisions/README.md) for living architecture decision records.
 - **Next priorities**:
   - Extend low-rank covariance factorization to handle sparse intra-window missingness and stock suspensions in live universes
   - Expand independent point-in-time join oracles
