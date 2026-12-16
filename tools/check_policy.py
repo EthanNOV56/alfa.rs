@@ -2,7 +2,7 @@
 """Minimal workspace policy guard for `alfa.rs`.
 
 Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
-Makefile and CI. This script enforces the six workspace-specific invariants
+justfile and CI. This script enforces the six workspace-specific invariants
 that standard tools do not provide out of the box:
 
   1. arch                - Acyclic L0->L4 crate DAG, heavy-dep isolation & permanent zero-legacy guard

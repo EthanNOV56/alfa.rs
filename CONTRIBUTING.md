@@ -7,15 +7,16 @@ Thank you for your interest in contributing to `alfa.rs`!
 ### Prerequisites
 - Rust toolchain (edition 2024, `cargo`, `rustfmt`, `clippy`)
 - Python 3.11+ and [`uv`](https://docs.astral.sh/uv/)
+- [`just`](https://github.com/casey/just) command runner (`cargo install just`)
 - Optional: `cargo-deny` (`cargo install cargo-deny`) for supply-chain and license checks
 
 ### Build & Test Locally
 
 ```bash
-make sync    # install Python dev/interop/demo dependencies into py-alfars/.venv
-make build   # compile release PyO3 extension via maturin
-make check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
-make test    # Rust unit/integration suites + Python oracle/policy/contract tests
+just sync    # install Python dev/interop/demo dependencies into py-alfars/.venv
+just build   # compile release PyO3 extension via maturin
+just check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
+just test    # Rust unit/integration suites + Python oracle/policy/contract tests
 ```
 
 ## Architecture & Engineering Standards

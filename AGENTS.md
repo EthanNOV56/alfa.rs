@@ -63,11 +63,11 @@ Code is organized as a pure virtual **21-crate Cargo workspace** (`crates/*`) pa
 ## Verification Commands
 
 ```bash
-make check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
-make test    # Rust unit/integration suites + Python oracle/policy/contract tests
-make demo    # Offline synthetic public examples
+just check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
+just test    # Rust unit/integration suites + Python oracle/policy/contract tests
+just demo    # Offline synthetic public examples
 
 # Fast targeted feedback
 cargo test -p <crate>
-uv run --project py-alfars --no-sync python tools/check_policy.py --diff
+just policy --diff
 ```

@@ -211,17 +211,17 @@ Run the independent pure-Python mathematical oracle gate (zero `alfars` imports 
 
 ```sh
 uv run --project py-alfars --no-sync pytest py-alfars/tests/test_human_oracles.py -q
-make demo
+just demo
 ```
 
 <details>
-<summary><b>Makefile verification targets</b></summary>
+<summary><b>justfile verification recipes</b></summary>
 
 ```sh
-make check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
-make test    # Rust unit/integration suites + Python oracle/policy/contract tests
-make demo    # Offline synthetic public examples
-make bench   # Reproducible Python-vs-Rust benchmark
+just check   # rustfmt, clippy, ruff, cargo-deny, tools/check_policy.py, cargo check
+just test    # Rust unit/integration suites + Python oracle/policy/contract tests
+just demo    # Offline synthetic public examples
+just bench   # Reproducible Python-vs-Rust benchmark
 ```
 
 </details>

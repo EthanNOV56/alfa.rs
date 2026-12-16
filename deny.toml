@@ -1,5 +1,5 @@
 # Production supply-chain, dependency security & license policy for `alfa.rs`.
-# Enforced via `cargo deny check advisories bans sources licenses` in Makefile and CI.
+# Enforced via `cargo deny check advisories bans sources licenses` in justfile and CI.
 
 [graph]
 all-features = false
@@ -65,7 +65,7 @@ ignore = true
 [advisories]
 yanked = "deny"
 # Only one unavoidable upstream informational exception remains (zero security/unsound CVEs).
-# Any NEW CVE, unsound, unmaintained, or yanked crate immediately fails CI and `make check`.
+# Any NEW CVE, unsound, unmaintained, or yanked crate immediately fails CI and `just check`.
 ignore = [
     # --- Unavoidable upstream informational notice (zero security vulnerability) ---
     { id = "RUSTSEC-2026-0543", reason = "Upstream unmaintained notice for `chrono 0.4` (transitively required by `arrow 60.2.0` / `parquet 60.2.0` and `calamine 0.40.0`; zero security vulnerability); tracked for ecosystem migration to `jiff`/`time`." },
