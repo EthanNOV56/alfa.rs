@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use alfars_core::time::{Date, TradingDate};
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
+use so_core::{HacKernel, SoError};
+use so_infer::{HacBandwidth, HacSpec, InferenceRequest, InferenceStatus, InferenceVcov, Sample};
 
 use crate::multiple_testing::two_sided_normal_p;
 use crate::stats::rank_ic;
@@ -46,51 +48,50 @@ pub struct HacInferenceResult {
     pub raw_two_sided_p_value: f64,
 }
 
-fn normalized_long_run_variance(lrv: f64, tolerance: f64) -> Result<f64, HacFailureReason> {
-    if !lrv.is_finite() || !tolerance.is_finite() || tolerance < 0.0 {
-        return Err(HacFailureReason::InvalidInput);
+fn map_hac_so_error(err: SoError) -> HacFailureReason {
+    match err {
+        SoError::NumericalInstability(_) => HacFailureReason::MaterialNegativeLongRunVariance,
+        _ => HacFailureReason::InvalidInput,
     }
-    if lrv < -tolerance {
-        return Err(HacFailureReason::MaterialNegativeLongRunVariance);
-    }
-    Ok(if lrv < 0.0 { 0.0 } else { lrv })
 }
 
 /// Centered asymptotic Newey-West/Bartlett HAC inference over already-measured
 /// observations (`newey-west-centered.v1`, matching `sandwich::NeweyWest(..., prewhite=FALSE,
 /// adjust=FALSE)`).
 ///
-/// Uses `1 / n` autocovariance normalization, Bartlett kernel `w_k = 1 - k / (lag + 1)`,
-/// scale-aware roundoff guard `tol = 64 * (lag + 1) * f64::EPSILON * scale` (clamping
-/// `[-tol, 0)` to `0.0` and failing closed on `< -tol`), and
-/// [`two_sided_normal_p`] (zero `statrs`).
+/// Delegates compensated `1 / n` Bartlett HAC variance estimation and tail-accurate normal
+/// inference to `so-infer` / `so-stats` (zero `statrs`).
 pub fn hac_inference(values: &[f64], lag: usize) -> Result<HacInferenceResult, HacFailureReason> {
     if values.len() < 2 || lag >= values.len() || values.iter().any(|value| !value.is_finite()) {
         return Err(HacFailureReason::InsufficientObservations);
     }
     let n = values.len();
-    let n_f = n as f64;
-    let mean = values.iter().sum::<f64>() / n_f;
-    let centered: Vec<f64> = values.iter().map(|value| value - mean).collect();
-    let gamma0 = centered.iter().map(|value| value * value).sum::<f64>() / n_f;
-    let mut lrv = gamma0;
-    let mut scale = gamma0.abs();
-    for k in 1..=lag {
-        let gamma = (k..n).map(|t| centered[t] * centered[t - k]).sum::<f64>() / n_f;
-        let weight = 1.0 - k as f64 / (lag + 1) as f64;
-        lrv += 2.0 * weight * gamma;
-        scale += 2.0 * (weight * gamma).abs();
-    }
-    let tolerance = 64.0 * (lag + 1) as f64 * f64::EPSILON * scale;
-    lrv = normalized_long_run_variance(lrv, tolerance)?;
-    let standard_error = (lrv / n_f).sqrt();
-    if standard_error == 0.0 {
+    let ids: Vec<i64> = (0..n).map(|i| i as i64).collect();
+    let sample = Sample::new(&ids, None)
+        .and_then(|s| s.with_time_axis(&ids))
+        .map_err(|_| HacFailureReason::InvalidInput)?;
+    let rows = sample.rows();
+    let est = so_stats::mean_estimate(&rows, values).map_err(map_hac_so_error)?;
+    let req = InferenceRequest::new(InferenceVcov::Hac(HacSpec {
+        kernel: HacKernel::Bartlett,
+        bandwidth: HacBandwidth::FixedLags(lag),
+    }));
+    let inf = est.infer(&req).map_err(map_hac_so_error)?;
+    if inf.status == InferenceStatus::Degenerate {
         return Err(HacFailureReason::ZeroStandardError);
     }
-    let statistic = mean / standard_error;
-    let raw_two_sided_p_value = two_sided_normal_p(statistic);
+    let standard_error = inf.std_error.ok_or(HacFailureReason::InvalidInput)?;
+    if !standard_error.is_finite() || standard_error <= 0.0 {
+        return Err(HacFailureReason::ZeroStandardError);
+    }
+    let statistic = inf.statistic.ok_or(HacFailureReason::InvalidInput)?;
+    let raw_two_sided_p_value = if inf.p_value_underflow {
+        0.0
+    } else {
+        inf.p_value.ok_or(HacFailureReason::InvalidInput)?
+    };
     Ok(HacInferenceResult {
-        effect: mean,
+        effect: inf.estimate,
         standard_error,
         statistic,
         observation_count: n,
@@ -205,9 +206,9 @@ pub fn summarize_ic_slice(vals: &[f64], horizon: usize) -> YearlyRankIc {
             win_rate: 0.0,
         };
     }
-    let m = vals.iter().sum::<f64>() / (k as f64);
+    let m = so_stats::mean(vals).unwrap_or_else(|_| vals.iter().sum::<f64>() / (k as f64));
     let sd = if k > 1 {
-        (vals.iter().map(|x| (x - m).powi(2)).sum::<f64>() / ((k - 1) as f64)).sqrt()
+        so_stats::std_dev(vals, 1).unwrap_or(f64::NAN)
     } else {
         0.0
     };
@@ -348,13 +349,12 @@ pub fn summarize_rank_ic_streaming(
 
     let n = ics.len();
     let mean_ic = if n > 0 {
-        ics.iter().sum::<f64>() / (n as f64)
+        so_stats::mean(&ics).unwrap_or(0.0)
     } else {
         0.0
     };
     let std_ic = if n > 1 {
-        let var = ics.iter().map(|x| (x - mean_ic).powi(2)).sum::<f64>() / ((n - 1) as f64);
-        var.sqrt()
+        so_stats::std_dev(&ics, 1).unwrap_or(0.0)
     } else {
         0.0
     };
@@ -617,16 +617,20 @@ mod tests {
             Err(HacFailureReason::ZeroStandardError)
         );
 
-        let tol = 1.0e-12;
         assert_eq!(
-            normalized_long_run_variance(-2.0 * tol, tol),
-            Err(HacFailureReason::MaterialNegativeLongRunVariance)
+            map_hac_so_error(SoError::NumericalInstability("negative lrv".to_owned())),
+            HacFailureReason::MaterialNegativeLongRunVariance
         );
-        assert_eq!(normalized_long_run_variance(-0.5 * tol, tol), Ok(0.0));
         assert_eq!(
-            normalized_long_run_variance(f64::NAN, tol),
-            Err(HacFailureReason::InvalidInput)
+            map_hac_so_error(SoError::InvalidInput("invalid hac input".to_owned())),
+            HacFailureReason::InvalidInput
         );
+        // Extreme statistic triggers p-value underflow -> maps cleanly to 0.0.
+        let extreme: Vec<f64> = (0..100)
+            .map(|i| 100.0 + if i % 2 == 0 { 1e-3 } else { -1e-3 })
+            .collect();
+        let ext_res = hac_inference(&extreme, 1).expect("extreme HAC");
+        assert_eq!(ext_res.raw_two_sided_p_value, 0.0);
     }
 
     #[test]

@@ -57,7 +57,7 @@ fn core_stats_public_api_contract() {
 
 #[test]
 fn core_multiple_testing_and_hac_public_api_contract() {
-    // Zero-statrs normal CDF/ICDF precision via L0 alfars-finmath.
+    // Zero-statrs normal CDF/ICDF precision via so-special.
     let z_975 = inv_norm_cdf(0.975);
     assert!((z_975 - 1.959_963_984_540_054).abs() < 1e-14);
     assert!((two_sided_normal_p(z_975) - 0.05).abs() < 1e-14);

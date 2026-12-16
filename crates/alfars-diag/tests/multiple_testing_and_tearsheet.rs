@@ -9,7 +9,7 @@ use alfars_diag::tearsheet_metrics::{
 use chrono::{Datelike, Duration, NaiveDate};
 use std::f64::consts::{E, EULER_GAMMA};
 
-use alfars_finmath::norm_cdf;
+use so_special::norm_cdf;
 
 struct TestRng(u64);
 

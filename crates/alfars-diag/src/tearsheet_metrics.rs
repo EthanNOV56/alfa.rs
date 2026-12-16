@@ -7,6 +7,7 @@
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
+use so_stats::QuantileMethod;
 use std::collections::BTreeMap;
 
 use crate::stats::{linear_quantile_sorted, pearson_corr, return_moments};
@@ -210,20 +211,11 @@ fn cagr_from_returns(rets: &[f64], periods_per_year: f64) -> f64 {
 }
 
 fn mean_slice(vals: &[f64]) -> f64 {
-    if vals.is_empty() {
-        return f64::NAN;
-    }
-    vals.iter().sum::<f64>() / (vals.len() as f64)
+    so_stats::mean(vals).unwrap_or(f64::NAN)
 }
 
 fn sample_std(vals: &[f64]) -> f64 {
-    let n = vals.len();
-    if n < 2 {
-        return f64::NAN;
-    }
-    let m = mean_slice(vals);
-    let ss: f64 = vals.iter().map(|&x| (x - m) * (x - m)).sum();
-    (ss / ((n - 1) as f64)).max(0.0).sqrt()
+    so_stats::std_dev(vals, 1).unwrap_or(f64::NAN)
 }
 
 fn max_drawdown_from_returns(rets: &[f64]) -> f64 {
@@ -247,12 +239,11 @@ fn max_drawdown_from_returns(rets: &[f64]) -> f64 {
 }
 
 fn quantile_unsorted(vals: &[f64], q: f64) -> f64 {
-    let mut clean: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
-    if clean.is_empty() {
+    if !q.is_finite() {
         return f64::NAN;
     }
-    clean.sort_by(f64::total_cmp);
-    linear_quantile_sorted(&clean, q)
+    let clean: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    so_stats::quantile(&clean, q.clamp(0.0, 1.0), QuantileMethod::R7).unwrap_or(f64::NAN)
 }
 
 fn slice_group_mean(opt_slice: Option<&[f64]>, idxs: &[usize]) -> f64 {

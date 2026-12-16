@@ -9,8 +9,9 @@
 //!   (`probability_of_backtest_overfitting`)
 //! - Two-sided normal statistical power (`statistical_power`)
 
-use alfars_finmath::{norm_cdf, norm_inv_scalar};
 use serde::{Deserialize, Serialize};
+use so_special::{norm_cdf, norm_ppf, norm_sf};
+use so_stats::{MultipleTestingMethod, adjust_pvalues, mean, std_dev};
 use std::collections::HashSet;
 use std::f64::consts::{E, EULER_GAMMA};
 
@@ -24,18 +25,18 @@ pub fn two_sided_normal_p(t_stat: f64) -> f64 {
     if !t_stat.is_finite() {
         return f64::NAN;
     }
-    2.0 * norm_cdf(-t_stat.abs())
+    (2.0 * norm_sf(t_stat.abs())).clamp(0.0, 1.0)
 }
 
-/// Upper-tail one-sided standard normal p-value for `H1: mu > 0`: `Phi(-t_stat)`.
+/// Upper-tail one-sided standard normal p-value for `H1: mu > 0`: `1 - Phi(t_stat)`.
 ///
-/// Uses the direct tail complement `norm_cdf(-t_stat)` to avoid cancellation near `1.0`
-/// for large positive `t_stat`. Returns `f64::NAN` if `t_stat` is non-finite.
+/// Uses `so_special::norm_sf` to avoid cancellation near `1.0` for large positive `t_stat`.
+/// Returns `f64::NAN` if `t_stat` is non-finite.
 fn one_sided_normal_p(t_stat: f64) -> f64 {
     if !t_stat.is_finite() {
         return f64::NAN;
     }
-    norm_cdf(-t_stat)
+    norm_sf(t_stat)
 }
 
 /// Directional standard normal p-value dispatching on `alternative`:
@@ -57,34 +58,27 @@ pub fn normal_p_value(t_stat: f64, alternative: &str) -> f64 {
 }
 
 fn step_up_fdr_nan_safe(pvalues: &[f64], benjamini_yekutieli: bool) -> Vec<f64> {
-    let n = pvalues.len();
-    let mut out = vec![f64::NAN; n];
-    let mut valid: Vec<(usize, f64)> = pvalues
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &p)| if p.is_finite() { Some((idx, p)) } else { None })
-        .collect();
-    let m = valid.len();
-    if m == 0 {
+    let mut out = vec![f64::NAN; pvalues.len()];
+    let mut indices = Vec::with_capacity(pvalues.len());
+    let mut finite_p = Vec::with_capacity(pvalues.len());
+    for (idx, &p) in pvalues.iter().enumerate() {
+        if p.is_finite() {
+            indices.push(idx);
+            finite_p.push(if p == 0.0 { 0.0 } else { p.clamp(0.0, 1.0) });
+        }
+    }
+    if finite_p.is_empty() {
         return out;
     }
-
-    valid.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let m_f = m as f64;
-    let c_m: f64 = if benjamini_yekutieli {
-        (1..=m).map(|k| 1.0 / (k as f64)).sum()
+    let method = if benjamini_yekutieli {
+        MultipleTestingMethod::BenjaminiYekutieli
     } else {
-        1.0
+        MultipleTestingMethod::BenjaminiHochberg
     };
-    let mut running_min = f64::INFINITY;
-    for k in (0..m).rev() {
-        let rank = (k + 1) as f64;
-        let q_raw = valid[k].1 * m_f * c_m / rank;
-        if q_raw < running_min {
-            running_min = q_raw;
+    if let Ok(res) = adjust_pvalues(&finite_p, 0.05, method) {
+        for (idx, q) in indices.into_iter().zip(res.adjusted_pvalues) {
+            out[idx] = q;
         }
-        out[valid[k].0] = running_min.clamp(0.0, 1.0);
     }
     out
 }
@@ -118,23 +112,11 @@ pub fn by_fdr_nan_safe(pvalues: &[f64]) -> Vec<f64> {
 /// - `p == 0.0` => `f64::NEG_INFINITY`
 /// - `p == 1.0` => `f64::INFINITY`
 /// - `p == 0.5` => `0.0`
-/// - `p in (0.0, 1.0)` => delegates directly to L0 [`alfars_finmath::norm_inv_scalar`]
+/// - `p in (0.0, 1.0)` => delegates directly to `so_special::norm_ppf`
 ///   (`< 1e-14` absolute error across `(1e-15, 1 - 1e-15)`).
 #[must_use]
 pub fn inv_norm_cdf(p: f64) -> f64 {
-    if !p.is_finite() || !(0.0..=1.0).contains(&p) {
-        return f64::NAN;
-    }
-    if p == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p == 1.0 {
-        return f64::INFINITY;
-    }
-    if p == 0.5 {
-        return 0.0;
-    }
-    norm_inv_scalar(p)
+    norm_ppf(p)
 }
 
 /// Output of Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR).
@@ -288,17 +270,17 @@ pub fn deflated_sharpe_ratio(
         return nan_dsr(t_len, eff_trials);
     }
 
-    let t_f = t_len as f64;
-    let mean = ex.iter().sum::<f64>() / t_f;
-
-    let s2: f64 = ex.iter().map(|&x| (x - mean) * (x - mean)).sum();
-    let sample_var = s2 / ((t_len - 1) as f64);
-    let sample_std = sample_var.sqrt();
-    if !sample_std.is_finite() || sample_std <= 1e-15 {
+    let Ok(mean_ex) = mean(&ex) else {
+        return nan_dsr(t_len, eff_trials);
+    };
+    let Ok(sample_std) = std_dev(&ex, 1) else {
+        return nan_dsr(t_len, eff_trials);
+    };
+    if !mean_ex.is_finite() || !sample_std.is_finite() || sample_std <= 1e-15 {
         return nan_dsr(t_len, eff_trials);
     }
 
-    let sr_ann = (mean / sample_std) * periods_per_year.sqrt();
+    let sr_ann = (mean_ex / sample_std) * periods_per_year.sqrt();
     let (g3, excess_kurtosis) = return_moments(&ex);
     deflated_sharpe_from_moments(
         sr_ann,

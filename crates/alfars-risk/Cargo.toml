@@ -16,6 +16,8 @@ alfars-core.workspace = true
 nalgebra.workspace = true
 rayon.workspace = true
 serde.workspace = true
+so-linalg.workspace = true
+so-stats.workspace = true
 
 [lints]
 workspace = true

@@ -1,5 +1,7 @@
 //! Dense stateless covariance estimators (sealed Ledoit-Wolf view & NaN-safe slice kernels).
 
+use std::borrow::Cow;
+
 use alfars_contracts::market::data_views::DailyReturnView;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::time::Timestamp;
@@ -395,43 +397,33 @@ pub fn diagonal_variance_masked(
         )));
     }
 
-    let mut counts = vec![0usize; n_assets];
-    let mut sums = vec![0.0_f64; n_assets];
-    for row in returns.chunks_exact(n_assets) {
-        for ((cnt, sum), &v) in counts.iter_mut().zip(sums.iter_mut()).zip(row) {
+    let mut col_vals = Vec::with_capacity(t_rows);
+    let mut vars = Vec::with_capacity(n_assets);
+    for j in 0..n_assets {
+        col_vals.clear();
+        for row in returns.chunks_exact(n_assets) {
+            let v = row[j];
             if v.is_finite() {
-                *cnt += 1;
-                *sum += v;
+                col_vals.push(v);
             }
         }
-    }
-    let mut means = Vec::with_capacity(n_assets);
-    for (j, (&count, &sum)) in counts.iter().zip(sums.iter()).enumerate() {
-        if count < eff_min {
+        if col_vals.len() < eff_min {
             return Err(RiskError::InvalidInput(format!(
-                "diagonal_variance_masked asset {j} has only {count} finite observations (< {eff_min})"
+                "diagonal_variance_masked asset {j} has only {} finite observations (< {eff_min})",
+                col_vals.len()
             )));
         }
-        means.push(sum / (count as f64));
-    }
-    let mut ss = vec![0.0_f64; n_assets];
-    for row in returns.chunks_exact(n_assets) {
-        for ((acc, &mean), &v) in ss.iter_mut().zip(means.iter()).zip(row) {
-            if v.is_finite() {
-                let d = v - mean;
-                *acc += d * d;
-            }
-        }
-    }
-    let mut vars = Vec::with_capacity(n_assets);
-    for (j, (&s, &count)) in ss.iter().zip(counts.iter()).enumerate() {
-        let var = (s / ((count - 1) as f64)).max(0.0);
-        if !var.is_finite() {
+        let raw_var = so_stats::variance(&col_vals, 1).map_err(|err| {
+            RiskError::ComputationFailed(format!(
+                "diagonal_variance_masked asset {j} failed: {err}"
+            ))
+        })?;
+        if !raw_var.is_finite() {
             return Err(RiskError::ComputationFailed(format!(
                 "diagonal_variance_masked asset {j} produced non-finite variance"
             )));
         }
-        vars.push(var);
+        vars.push(raw_var.max(0.0));
     }
     Ok(vars)
 }
@@ -712,45 +704,41 @@ pub fn sample_covariance_complete_case(
     }
 
     let n = n_assets;
-    let valid_rows: Vec<&[f64]> = returns
-        .chunks_exact(n)
-        .filter(|row| row.iter().all(|v| v.is_finite()))
-        .collect();
-    let m = valid_rows.len();
-    if m < eff_min {
+    let (complete_rows, complete_count): (Cow<'_, [f64]>, usize) =
+        if returns.iter().all(|v| v.is_finite()) {
+            (Cow::Borrowed(returns), t_rows)
+        } else {
+            let mut filtered = Vec::with_capacity(returns.len());
+            let mut count = 0usize;
+            for row in returns.chunks_exact(n) {
+                if row.iter().all(|v| v.is_finite()) {
+                    filtered.extend_from_slice(row);
+                    count += 1;
+                }
+            }
+            (Cow::Owned(filtered), count)
+        };
+    if complete_count < eff_min {
         return Err(RiskError::InvalidInput(format!(
-            "sample_covariance_complete_case requires >= {eff_min} complete rows, got {m}"
+            "sample_covariance_complete_case requires >= {eff_min} complete rows, got {complete_count}"
         )));
     }
 
-    let mut means = vec![0.0_f64; n];
-    for row in &valid_rows {
-        for (mean, &v) in means.iter_mut().zip(*row) {
-            *mean += v;
-        }
-    }
-    let m_f64 = m as f64;
-    for mean in &mut means {
-        *mean /= m_f64;
-    }
-
-    let mut scaled_centered = Vec::with_capacity(m * n);
-    let inv_sqrt_denom = 1.0 / ((m - 1) as f64).sqrt();
-    for row in &valid_rows {
-        for (&v, &mean) in row.iter().zip(&means) {
-            scaled_centered.push((v - mean) * inv_sqrt_denom);
-        }
-    }
-    let zeros = vec![0.0_f64; n];
-    let mut cov = syrk_plus_diag(&scaled_centered, m, n, &zeros);
-    for i in 0..n {
-        cov[i * n + i] = cov[i * n + i].max(0.0);
-    }
-
+    let view =
+        so_linalg::view::mat_ref_row_major(&complete_rows, complete_count, n).map_err(|err| {
+            RiskError::ComputationFailed(format!("sample_covariance_complete_case: {err}"))
+        })?;
+    let cov_mat = so_stats::cov_matrix(view, 1).map_err(|err| {
+        RiskError::ComputationFailed(format!("sample_covariance_complete_case: {err}"))
+    })?;
+    let mut cov = so_linalg::view::mat_to_row_major(cov_mat.as_ref());
     if cov.iter().any(|v| !v.is_finite()) {
         return Err(RiskError::ComputationFailed(
             "sample_covariance_complete_case produced non-finite covariance".into(),
         ));
+    }
+    for i in 0..n {
+        cov[i * n + i] = cov[i * n + i].max(0.0);
     }
     Ok(cov)
 }
@@ -1641,7 +1629,37 @@ mod tests {
                 "complete-case cov mismatch at {idx}: got {a}, expected {e}"
             );
         }
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                assert_eq!(cov[i * 3 + j], cov[j * 3 + i], "exact bitwise symmetry");
+            }
+        }
         assert!(sample_covariance_complete_case(&returns, 6, 3, 5).is_err());
+
+        // Zero-copy all-finite path must match the NaN-filtered 4 complete rows and diagonal_variance_masked.
+        let complete_only = vec![1.0, 2.0, -1.0, 3.0, 5.0, 1.0, 2.0, 4.0, 0.0, 6.0, 9.0, 4.0];
+        let cov_complete = sample_covariance_complete_case(&complete_only, 4, 3, 4).unwrap();
+        let diag_vars = diagonal_variance_masked(&complete_only, 4, 3, 4).unwrap();
+        for (idx, (&a, &b)) in cov_complete.iter().zip(&cov).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "all-finite path mismatch at {idx}"
+            );
+        }
+        for (i, &diag_var) in diag_vars.iter().enumerate() {
+            assert!((cov_complete[i * 3 + i] - diag_var).abs() <= 1e-14);
+        }
+        // Constant zero-variance column stays non-negative and exact 0.0.
+        let flat = vec![5.0, 1.0, 5.0, 3.0, 5.0, 5.0];
+        let cov_flat = sample_covariance_complete_case(&flat, 3, 2, 2).unwrap();
+        assert_eq!(cov_flat[0], 0.0);
+        assert_eq!(cov_flat[1], 0.0);
+        assert_eq!(cov_flat[2], 0.0);
+        assert!((cov_flat[3] - 4.0).abs() <= 1e-14);
+        let var_flat = diagonal_variance_masked(&flat, 3, 2, 2).unwrap();
+        assert_eq!(var_flat[0], 0.0);
+        assert!((var_flat[1] - 4.0).abs() <= 1e-14);
     }
 
     #[test]

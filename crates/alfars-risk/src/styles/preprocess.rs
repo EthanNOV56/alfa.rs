@@ -39,16 +39,8 @@ pub(crate) fn mean_std_ddof1(values: &[f64]) -> Option<(f64, f64)> {
     if values.len() < 2 {
         return None;
     }
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    let variance = values
-        .iter()
-        .map(|x| {
-            let diff = x - mean;
-            diff * diff
-        })
-        .sum::<f64>()
-        / (values.len() - 1) as f64;
-    let std = variance.sqrt();
+    let mean = so_stats::mean(values).ok()?;
+    let std = so_stats::std_dev(values, 1).ok()?;
     (mean.is_finite() && std.is_finite() && std > 0.0).then_some((mean, std))
 }
 
@@ -407,6 +399,16 @@ mod tests {
         assert!(winsorize_and_standardize_in_place(&mut constant, None, true).is_err());
         assert!(winsorize_and_standardize_in_place(&mut constant, None, false).is_ok());
         assert!(fit_winsorize_and_standardize(&constant, Some(0.1)).is_none());
+
+        // Direct mean_std_ddof1 edge cases & analytical parity.
+        assert_eq!(mean_std_ddof1(&[]), None);
+        assert_eq!(mean_std_ddof1(&[1.0]), None);
+        assert_eq!(mean_std_ddof1(&[3.0, 3.0, 3.0]), None);
+        assert_eq!(mean_std_ddof1(&[1.0, f64::NAN, 3.0]), None);
+        assert_eq!(mean_std_ddof1(&[1.0, f64::INFINITY, 3.0]), None);
+        let (m, s) = mean_std_ddof1(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert!((m - 2.5).abs() <= 1e-15);
+        assert!((s - (5.0_f64 / 3.0).sqrt()).abs() <= 1e-15);
     }
 
     #[test]

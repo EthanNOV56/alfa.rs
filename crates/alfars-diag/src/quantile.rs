@@ -771,7 +771,8 @@ pub fn compute_decile_geometry(
         .filter(|&k| gross_ann[k + 1] > gross_ann[k])
         .count();
     let step_pos_rate = (step_pos as f64) / ((g - 1) as f64);
-    let ew_decile_mean_gross_ann = gross_ann.iter().sum::<f64>() / (g as f64);
+    let ew_decile_mean_gross_ann =
+        so_stats::mean(gross_ann).map_err(|e| DiagError::InvalidParameter(e.to_string()))?;
     let spread_gross_ann = gross_ann[g - 1] - gross_ann[0];
     let top_step_gross_ann = gross_ann[g - 1] - gross_ann[g - 2];
     let (long_share, top_gap) = if spread_gross_ann > 1e-9 {
@@ -839,14 +840,13 @@ fn summarize_active_excess(top_ret: &[f64], ew_ret: &[f64]) -> (f64, f64, f64, f
     if n == 0 {
         return (0.0, 0.0, 0.0, 0.0);
     }
-    let nf = n as f64;
-    let mut sum = 0.0_f64;
+    let mut diffs = Vec::with_capacity(n);
     let mut cum = 0.0_f64;
     let mut peak = 0.0_f64;
     let mut max_dd = 0.0_f64;
     for i in 0..n {
         let e = top_ret[i] - ew_ret[i];
-        sum += e;
+        diffs.push(e);
         cum += e;
         if cum > peak {
             peak = cum;
@@ -856,16 +856,15 @@ fn summarize_active_excess(top_ret: &[f64], ew_ret: &[f64]) -> (f64, f64, f64, f
             max_dd = dd;
         }
     }
-    let mean = sum / nf;
+    let mean = so_stats::mean(&diffs).unwrap_or_else(|_| diffs.iter().sum::<f64>() / (n as f64));
     let ann = mean * TRADING_DAYS_PER_YEAR;
     let te = if n > 1 {
-        let mut var = 0.0_f64;
-        for i in 0..n {
-            let e = top_ret[i] - ew_ret[i];
-            let d = e - mean;
-            var += d * d;
-        }
-        (var / ((n - 1) as f64)).sqrt() * TRADING_DAYS_PER_YEAR.sqrt()
+        let sd = so_stats::std_dev(&diffs, 1).unwrap_or_else(|_| {
+            let var =
+                diffs.iter().map(|&e| (e - mean) * (e - mean)).sum::<f64>() / ((n - 1) as f64);
+            var.sqrt()
+        });
+        sd * TRADING_DAYS_PER_YEAR.sqrt()
     } else {
         0.0
     };

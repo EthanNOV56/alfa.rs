@@ -80,7 +80,11 @@ tokio = { version = "1", features = ["full"] }
 # Math / optimization / ML
 ndarray = "0.17"
 nalgebra = "0.34"
-libm = "=0.2.16"
+so-core = "0.5.0"
+so-special = "0.5.0"
+so-linalg = "0.5.0"
+so-stats = "0.5.0"
+so-infer = "0.5.0"
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"

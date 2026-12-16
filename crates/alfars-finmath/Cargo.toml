@@ -11,7 +11,7 @@ keywords = ["quantitative-finance", "options", "black-scholes", "fixed-income", 
 categories = ["finance", "mathematics", "algorithms"]
 
 [dependencies]
-libm.workspace = true
+so-special.workspace = true
 
 [lints]
 workspace = true
