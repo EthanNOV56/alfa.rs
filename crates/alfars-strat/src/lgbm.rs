@@ -1,13 +1,12 @@
-//! LightGBM isolation subtree (`params` <- `ffi` <- `booster`) and zero-I/O
-//! `FeatureColumnSource` trait port.
+//! Pure-Rust ArborSum GBDT isolation subtree (`params` <- `booster`, LightGBM `.txt`
+//! serialization interop) and zero-I/O `FeatureColumnSource` trait port.
 
 use crate::error::StratError;
 
 pub mod booster;
-pub(crate) mod ffi;
 pub mod params;
 
-/// Zero-I/O, read-only columnar feature source consumed by LightGBM block dataset assembly.
+/// Zero-I/O, read-only columnar feature source consumed by bounded streaming GBDT training.
 ///
 /// Object-safe so callers may supply either stack-backed in-memory matrices or L3 disk-spilled
 /// column stores without coupling `alfars-strat` to filesystem or scratch-directory primitives.
@@ -19,7 +18,7 @@ pub trait FeatureColumnSource {
     fn rows(&self) -> usize;
 
     /// Verify internal invariants (integrity hashes, sealed state, or buffer bounds) prior to
-    /// and immediately following C-API training.
+    /// and immediately following streaming GBDT training.
     fn validate(&self) -> Result<(), StratError>;
 
     /// Stream `(sample_position, value)` pairs for `feature` at each row index in `rows`.
@@ -30,6 +29,7 @@ pub trait FeatureColumnSource {
         consume: &mut dyn FnMut(usize, f64),
     ) -> Result<(), StratError>;
 
-    /// Materialize a contiguous row-major `(rows.len() x self.features())` block for inference.
+    /// Materialize a contiguous row-major `(rows.len() x self.features())` block for streaming
+    /// quantization and inference.
     fn read_rows(&self, rows: &[usize]) -> Result<Vec<f64>, StratError>;
 }

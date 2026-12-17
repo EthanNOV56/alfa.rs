@@ -41,8 +41,8 @@ libm = ["alfars-finmath"]
 pyo3 = ["alfars-py"]
 numpy = ["alfars-py"]
 axum = ["alfars-server"]
-lightgbm3 = ["alfars-strat"]
-lightgbm3-sys = ["alfars-strat"]
+arborsum-core = ["alfars-strat"]
+arborsum-gbdt = ["alfars-strat"]
 clarabel = ["alfars-book"]
 amd = ["alfars-book"]
 cudarc = ["alfars-executor"]
@@ -66,6 +66,7 @@ forbid_crates = [
     "crates/alfars-data/src/lib.rs",
     "crates/alfars-persistence/src/lib.rs",
     "crates/alfars-expr/src/lib.rs",
+    "crates/alfars-strat/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",
     "crates/alfars-risk/src/lib.rs",
     "crates/alfars-book/src/lib.rs",
@@ -86,7 +87,6 @@ forbid_crates = [
 ]
 
 [unsafe_audit.allowed_files]
-"crates/alfars-strat/src/lgbm/ffi.rs" = "FFI: LightGBM C-API bridge with RAII handles"
 "crates/alfars-py/src/arrow_bridge.rs" = "FFI: Arrow C Stream PyCapsule ABI ownership transfer"
 "crates/alfars-executor/src/gpu_t1.rs" = "GPU: CUDA kernel launch via cudarc (optional feature)"
 

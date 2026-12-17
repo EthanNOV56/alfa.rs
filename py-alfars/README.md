@@ -63,7 +63,7 @@ pip install "alfars[interop]"
 uv add alfars
 ```
 
-> **Platform note**: Windows wheel support is planned once upstream `lightgbm3-sys` Windows build compatibility is resolved.
+> **Platform note**: With the migration from C++ `lightgbm3` to pure-Rust `arborsum-core` / `arborsum-gbdt`, GBDT training and inference no longer require C++/CMake toolchains; pre-built Windows wheels can now be added cleanly in a follow-up release workflow update.
 
 Optional extras:
 

@@ -85,7 +85,7 @@ cargo add alfars
 <details>
 <summary><b>Build from source (for latest <code>master</code> features &amp; Rust CLIs)</b></summary>
 
-Requires **Rust** (stable, Edition 2024), `cmake` and `clang` (for the LightGBM C-API), **Python 3.11+**, and [`uv`](https://docs.astral.sh/uv/).
+Requires **Rust** (stable, Edition 2024), **Python 3.11+**, and [`uv`](https://docs.astral.sh/uv/) (zero C++/CMake toolchain needed — tree boosting runs in pure-Rust ArborSum).
 
 ```sh
 git clone https://github.com/EthanNOV56/alfa.rs.git
@@ -274,7 +274,7 @@ See [`py-alfars/benches/README.md`](py-alfars/benches/README.md) and [ADR-025](d
 
 ## Architecture & Engineering Governance
 
-`alfa.rs` is organized as a modular 5-layer Cargo workspace (`L0` Foundation → `L1` Data & Persistence → `L2` Compute & Allocation → `L3` Workflows & Governance → `L4` Python, CLI, and HTTP Surfaces) paired with the `py-alfars/` Python package. Dependencies flow strictly downward and heavy native backends (`lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) remain isolated to single owning crates, keeping core primitives lightweight and auditable.
+`alfa.rs` is organized as a modular 5-layer Cargo workspace (`L0` Foundation → `L1` Data & Persistence → `L2` Compute & Allocation → `L3` Workflows & Governance → `L4` Python, CLI, and HTTP Surfaces) paired with the `py-alfars/` Python package. Dependencies flow strictly downward and heavy compute/runtime backends (`arborsum-core`/`arborsum-gbdt`, `clarabel`, `pyo3`, `axum`, `cudarc`) remain isolated to single owning crates, keeping core primitives lightweight, pure-Rust, and auditable.
 
 <details>
 <summary><b>Workspace architecture diagram &amp; repository map</b></summary>

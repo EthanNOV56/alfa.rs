@@ -6,11 +6,12 @@ use alfars_contracts::market::data_views::DailyReturnView;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::time::Timestamp;
 use rayon::prelude::*;
+use so_linalg::{Par, SymEigSolver, mat_ref_row_major, mat_to_row_major};
 
 use super::{
     COVARIANCE_DOMAIN, CovarianceMatrix, CovarianceView, LedoitWolfDeclaration,
-    center_and_row_stats, compute_lw_shrinkage, digest_to_hex, finish_digest, hash_bytes, hash_str,
-    model_id_from_digest, producer_code_hash, validate_lw_return_view,
+    center_rows_row_major, digest_to_hex, finish_digest, hash_bytes, hash_str,
+    is_isotropic_centered, model_id_from_digest, producer_code_hash, validate_lw_return_view,
 };
 use crate::error::RiskError;
 use crate::spectral::project_psd_in_place;
@@ -295,37 +296,27 @@ pub fn ledoit_wolf_from_view(
     as_of: Timestamp,
 ) -> Result<CovarianceView, RiskError> {
     let (t, n) = validate_lw_return_view(declaration, input, as_of)?;
-    let stats = center_and_row_stats(input.values(), t, n);
-    let t_f = t as f64;
-    let mut empirical = vec![0.0_f64; n * n];
-    let mut delta_raw = 0.0_f64;
-    for i in 0..n {
-        for j in i..n {
-            let mut cross = 0.0_f64;
-            for row in stats.centered.chunks_exact(n) {
-                cross += row[i] * row[j];
-            }
-            let s_ij = cross / t_f;
-            empirical[i * n + j] = s_ij;
-            empirical[j * n + i] = s_ij;
-            delta_raw += if i == j {
-                s_ij * s_ij
-            } else {
-                2.0 * s_ij * s_ij
-            };
-        }
-    }
-    let shrinkage = compute_lw_shrinkage(&stats, delta_raw)?;
-    let mut covariance = vec![0.0_f64; n * n];
-    for i in 0..n {
-        for j in i..n {
-            let target = if i == j { stats.mu } else { 0.0 };
-            let val = (1.0 - shrinkage) * empirical[i * n + j] + shrinkage * target;
-            covariance[i * n + j] = val;
-            covariance[j * n + i] = val;
-        }
-    }
-    if covariance.iter().any(|value| !value.is_finite()) {
+    let x_ref = mat_ref_row_major(input.values(), t, n).map_err(|err| {
+        RiskError::ComputationFailed(format!("Ledoit-Wolf matrix view failed: {err}"))
+    })?;
+    let lw = so_multivar::ledoit_wolf_cov(x_ref).map_err(|err| {
+        RiskError::ComputationFailed(format!("Ledoit-Wolf covariance failed: {err}"))
+    })?;
+    let shrinkage = if lw.shrinkage == 1.0
+        && (n == 1
+            || lw.target_scale == 0.0
+            || is_isotropic_centered(
+                &center_rows_row_major(input.values(), t, n),
+                t,
+                n,
+                lw.target_scale,
+            )) {
+        0.0
+    } else {
+        lw.shrinkage
+    };
+    let covariance = mat_to_row_major(lw.covariance.as_ref());
+    if !shrinkage.is_finite() || covariance.iter().any(|value| !value.is_finite()) {
         return Err(RiskError::ComputationFailed(
             "Ledoit-Wolf covariance is nonfinite".into(),
         ));
@@ -1157,9 +1148,18 @@ fn ewma_complete_case_core(
                 "ewma_covariance_pairwise_psd thin Gram matrix is non-finite".into(),
             ));
         }
-        let eig = nalgebra::DMatrix::from_row_slice(t, t, &gram).symmetric_eigen();
+        let gram_ref = mat_ref_row_major(&gram, t, t).map_err(|err| {
+            RiskError::ComputationFailed(format!(
+                "ewma_covariance_pairwise_psd thin Gram view failed: {err}"
+            ))
+        })?;
+        let eig = SymEigSolver::factor_with_par(gram_ref, Par::Seq).map_err(|err| {
+            RiskError::ComputationFailed(format!(
+                "ewma_covariance_pairwise_psd thin eigendecomposition failed: {err}"
+            ))
+        })?;
         let mut max_eig = if has_zero_vol { 1e-12_f64 } else { 0.0_f64 };
-        for &lam in eig.eigenvalues.iter() {
+        for &lam in eig.eigenvalues() {
             if !lam.is_finite() {
                 return Err(RiskError::ComputationFailed(
                     "ewma_covariance_pairwise_psd thin eigendecomposition produced non-finite eigenvalue"
@@ -1176,10 +1176,10 @@ fn ewma_complete_case_core(
                 "ewma_covariance_pairwise_psd produced non-finite PSD floor".into(),
             ));
         }
-        let vecs = &eig.eigenvectors;
+        let vecs = eig.eigenvectors();
         let mut proj_factors = Vec::new();
         let mut k_kept = 0usize;
-        for (k, &lam) in eig.eigenvalues.iter().enumerate() {
+        for (k, &lam) in eig.eigenvalues().iter().enumerate() {
             if lam > eff_floor {
                 let scale = ((lam - eff_floor) / lam).sqrt();
                 let start = proj_factors.len();
@@ -1564,9 +1564,9 @@ mod tests {
                 assert_eq!(cov[i * n + j], cov[j * n + i], "symmetry at ({i},{j})");
             }
         }
-        let mat = nalgebra::DMatrix::from_row_slice(n, n, &cov);
-        let eig = mat.symmetric_eigen();
-        for &lam in eig.eigenvalues.iter() {
+        let eig = SymEigSolver::factor_with_par(mat_ref_row_major(&cov, n, n).unwrap(), Par::Seq)
+            .unwrap();
+        for &lam in eig.eigenvalues() {
             assert!(
                 lam > 0.0,
                 "expected strictly positive eigenvalue, got {lam}"
@@ -1835,8 +1835,10 @@ mod tests {
             staggered[0]
         );
         assert_eq!(staggered[1], staggered[2], "symmetry");
-        let eig2 = nalgebra::DMatrix::from_row_slice(2, 2, &staggered).symmetric_eigen();
-        for &lam in eig2.eigenvalues.iter() {
+        let eig2 =
+            SymEigSolver::factor_with_par(mat_ref_row_major(&staggered, 2, 2).unwrap(), Par::Seq)
+                .unwrap();
+        for &lam in eig2.eigenvalues() {
             assert!(
                 lam >= 0.0,
                 "staggered 2x2 must be PSD, got eigenvalue {lam}"
@@ -1861,8 +1863,10 @@ mod tests {
                 assert_eq!(cov3[i * n3 + j], cov3[j * n3 + i], "symmetry at ({i},{j})");
             }
         }
-        let eig3 = nalgebra::DMatrix::from_row_slice(n3, n3, &cov3).symmetric_eigen();
-        for &lam in eig3.eigenvalues.iter() {
+        let eig3 =
+            SymEigSolver::factor_with_par(mat_ref_row_major(&cov3, n3, n3).unwrap(), Par::Seq)
+                .unwrap();
+        for &lam in eig3.eigenvalues() {
             assert!(
                 lam > 0.0,
                 "non-PSD staggered pattern must be projected to strict PD, got eigenvalue {lam}"

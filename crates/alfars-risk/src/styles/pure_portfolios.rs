@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nalgebra::DMatrix;
+use so_linalg::{Mat, Par, SvdSolver};
 
 use alfars_contracts::market::data_views::{
     DailyStyleInputView, DailyStyleProjectionView, IndustryMembershipView,
@@ -137,21 +137,20 @@ fn supported_rows(styles: &DailyStyleReport, allow_pins: bool) -> Result<Vec<usi
     Ok(rows)
 }
 
-fn solve_weights(x: &DMatrix<f64>, q: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), RiskError> {
-    let (n, p) = x.shape();
+fn solve_weights(x: &Mat<f64>, q: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>), RiskError> {
+    let (n, p) = (x.nrows(), x.ncols());
     if k == 0 || p < k || n < p || q.len() != n {
         return Err(invalid(
             "insufficient assets for the full industry/style basis",
         ));
     }
-    if x.iter().any(|v| !v.is_finite()) || q.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+    if !x.as_ref().is_all_finite() || q.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return Err(invalid("nonfinite basis or nonpositive regression weight"));
     }
-    let b = DMatrix::from_fn(n, p, |i, j| q[i].sqrt() * x[(i, j)]);
-    let svd = b
-        .try_svd(true, true, 1e-14, 100_000)
-        .ok_or_else(|| invalid("SVD did not converge"))?;
-    let singular_values = svd.singular_values.as_slice().to_vec();
+    let b = Mat::from_fn(n, p, |i, j| q[i].sqrt() * x[(i, j)]);
+    let svd = SvdSolver::factor_thin_with_par(b.as_ref(), Par::Seq)
+        .map_err(|_| invalid("SVD did not converge"))?;
+    let singular_values = svd.singular_values().to_vec();
     let largest = singular_values[0];
     if !largest.is_finite()
         || largest <= 0.0
@@ -161,14 +160,14 @@ fn solve_weights(x: &DMatrix<f64>, q: &[f64], k: usize) -> Result<(Vec<f64>, Vec
     {
         return Err(invalid("rank-deficient industry/style basis"));
     }
-    let u = svd.u.ok_or_else(|| invalid("SVD lacks left vectors"))?;
-    let vt = svd.v_t.ok_or_else(|| invalid("SVD lacks right vectors"))?;
+    let u = svd.u();
+    let v = svd.v();
     let mut weights = vec![0.0; n * k];
     for i in 0..n {
         for col in 0..k {
             weights[i * k + col] = q[i].sqrt()
                 * (0..p)
-                    .map(|j| u[(i, j)] * vt[(j, p - k + col)] / singular_values[j])
+                    .map(|j| u[(i, j)] * v[(p - k + col, j)] / singular_values[j])
                     .sum::<f64>();
         }
     }
@@ -351,7 +350,7 @@ fn build_pure(
         .len()
         .checked_add(k)
         .ok_or_else(|| invalid("pure basis size overflow"))?;
-    let mut x = DMatrix::zeros(supported_rows.len(), p);
+    let mut x = Mat::zeros(supported_rows.len(), p);
     for (row, &i) in supported_rows.iter().enumerate() {
         let industry = represented
             .binary_search(&membership.industries()[i])
@@ -623,7 +622,7 @@ mod tests {
         // Rank-deficient basis (collinear style column) is rejected cleanly.
         let n = report4.styles().asset_keys().len();
         let m = report4.industry_names().len();
-        let mut x = DMatrix::from_fn(n, m + 4, |i, col| {
+        let mut x = Mat::from_fn(n, m + 4, |i, col| {
             if col < m {
                 if report4.industries()[i] == report4.industry_names()[col] {
                     1.0
@@ -634,7 +633,9 @@ mod tests {
                 report4.styles().values()[i * 4 + (col - m)].unwrap()
             }
         });
-        x.set_column(m + 1, &x.column(m).into_owned());
+        for i in 0..n {
+            x[(i, m + 1)] = x[(i, m)];
+        }
         let err = solve_weights(&x, report4.regression_weights(), 4)
             .unwrap_err()
             .to_string();

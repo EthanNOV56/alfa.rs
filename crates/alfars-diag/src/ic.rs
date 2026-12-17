@@ -10,7 +10,7 @@ use alfars_core::time::{Date, TradingDate};
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
 use so_core::{HacKernel, SoError};
-use so_infer::{HacBandwidth, HacSpec, InferenceRequest, InferenceStatus, InferenceVcov, Sample};
+use so_infer::{HacBandwidth, HacSpec, hac_mean_test};
 
 use crate::multiple_testing::two_sided_normal_p;
 use crate::stats::rank_ic;
@@ -59,43 +59,31 @@ fn map_hac_so_error(err: SoError) -> HacFailureReason {
 /// observations (`newey-west-centered.v1`, matching `sandwich::NeweyWest(..., prewhite=FALSE,
 /// adjust=FALSE)`).
 ///
-/// Delegates compensated `1 / n` Bartlett HAC variance estimation and tail-accurate normal
-/// inference to `so-infer` / `so-stats` (zero `statrs`).
+/// Delegates zero-allocation equilibrated `1 / n` Bartlett HAC variance estimation and
+/// tail-accurate normal inference to `so_infer::hac_mean_test` (zero `statrs`).
 pub fn hac_inference(values: &[f64], lag: usize) -> Result<HacInferenceResult, HacFailureReason> {
     if values.len() < 2 || lag >= values.len() || values.iter().any(|value| !value.is_finite()) {
         return Err(HacFailureReason::InsufficientObservations);
     }
-    let n = values.len();
-    let ids: Vec<i64> = (0..n).map(|i| i as i64).collect();
-    let sample = Sample::new(&ids, None)
-        .and_then(|s| s.with_time_axis(&ids))
-        .map_err(|_| HacFailureReason::InvalidInput)?;
-    let rows = sample.rows();
-    let est = so_stats::mean_estimate(&rows, values).map_err(map_hac_so_error)?;
-    let req = InferenceRequest::new(InferenceVcov::Hac(HacSpec {
+    let spec = HacSpec {
         kernel: HacKernel::Bartlett,
         bandwidth: HacBandwidth::FixedLags(lag),
-    }));
-    let inf = est.infer(&req).map_err(map_hac_so_error)?;
-    if inf.status == InferenceStatus::Degenerate {
-        return Err(HacFailureReason::ZeroStandardError);
-    }
-    let standard_error = inf.std_error.ok_or(HacFailureReason::InvalidInput)?;
-    if !standard_error.is_finite() || standard_error <= 0.0 {
-        return Err(HacFailureReason::ZeroStandardError);
-    }
-    let statistic = inf.statistic.ok_or(HacFailureReason::InvalidInput)?;
-    let raw_two_sided_p_value = if inf.p_value_underflow {
-        0.0
-    } else {
-        inf.p_value.ok_or(HacFailureReason::InvalidInput)?
     };
+    let res = hac_mean_test(values, spec, false).map_err(|err| match err {
+        SoError::InvalidInput(msg) if msg.contains("zero variance") => {
+            HacFailureReason::ZeroStandardError
+        }
+        other => map_hac_so_error(other),
+    })?;
+    if !res.se.is_finite() || res.se <= 0.0 {
+        return Err(HacFailureReason::ZeroStandardError);
+    }
     Ok(HacInferenceResult {
-        effect: inf.estimate,
-        standard_error,
-        statistic,
-        observation_count: n,
-        raw_two_sided_p_value,
+        effect: res.mean,
+        standard_error: res.se,
+        statistic: res.t_stat,
+        observation_count: res.n,
+        raw_two_sided_p_value: res.p_value,
     })
 }
 
@@ -155,8 +143,8 @@ pub struct RankAutocorrSummary {
 /// Newey-West/Bartlett HAC t-statistic `(t_stat, t_stat_hac)` with
 /// `max_lag = horizon.saturating_sub(1).min(n - 1)`.
 ///
-/// Distinct from asymptotic unadjusted [`hac_inference`]: guarantees `t_stat_hac == t_stat`
-/// identically at `horizon <= 1` (`max_lag == 0`).
+/// Delegates to `so_infer::hac_mean_test(..., small_sample_adjust = true)` while
+/// guaranteeing `t_stat_hac == t_stat` identically at `horizon <= 1` (`max_lag == 0`).
 fn compute_t_stats(ics: &[f64], mean_ic: f64, std_ic: f64, horizon: usize) -> (f64, f64) {
     let n = ics.len();
     if n < 2 {
@@ -172,23 +160,13 @@ fn compute_t_stats(ics: &[f64], mean_ic: f64, std_ic: f64, horizon: usize) -> (f
     if max_lag == 0 {
         return (t_stat, t_stat);
     }
-    let gamma0: f64 = ics.iter().map(|&x| (x - mean_ic).powi(2)).sum::<f64>() / nf;
-    let mut lrv = gamma0;
-    for lag in 1..=max_lag {
-        let w = 1.0 - (lag as f64) / ((max_lag + 1) as f64);
-        let mut cov = 0.0_f64;
-        for t in lag..n {
-            cov += (ics[t] - mean_ic) * (ics[t - lag] - mean_ic);
-        }
-        lrv += 2.0 * w * (cov / nf);
-    }
-    // Small-sample degrees-of-freedom factor n / (n - 1) so lag == 0 matches IID exactly.
-    let lrv_dof = (lrv * (nf / (nf - 1.0))).max(0.0);
-    let se_hac = (lrv_dof / nf).sqrt();
-    let t_stat_hac = if se_hac > 1e-12 {
-        mean_ic / se_hac
-    } else {
-        0.0
+    let spec = HacSpec {
+        kernel: HacKernel::Bartlett,
+        bandwidth: HacBandwidth::FixedLags(max_lag),
+    };
+    let t_stat_hac = match hac_mean_test(ics, spec, true) {
+        Ok(res) if res.se > 1e-12 && res.t_stat.is_finite() => res.t_stat,
+        _ => 0.0,
     };
     (t_stat, t_stat_hac)
 }

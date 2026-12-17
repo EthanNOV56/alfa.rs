@@ -56,11 +56,12 @@ online = lab.strat.research_online(
 bt = lab.backtest(online, top_k=10)
 ```
 
-### 3. Native Walk-Forward LightGBM (`LgbmSpec` / `lab.strat.research_lgbm`)
+### 3. Pure-Rust Walk-Forward GBDT (`LgbmSpec` / `lab.strat.research_lgbm`)
 
-Runs deterministic walk-forward GBDT training and inference through Rust-owned `lightgbm3` / `lightgbm3-sys` C-API bindings isolated strictly inside `alfars-strat::lgbm` (zero Python LightGBM runtime in the production path):
+Runs deterministic walk-forward GBDT training and inference through pure-Rust, `#![forbid(unsafe_code)]` [`arborsum-core` / `arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) isolated strictly inside `alfars-strat::lgbm` (zero C++/CMake build dependency and zero Python LightGBM runtime in the production path, with exact LightGBM v4 `.txt` model export/import interop):
 
-- Supports `regression`, `multiclass` (with `num_class`), and named or positional `monotone_constraints` validated against active feature ordering.
+- Supports `regression`/`l2`, `l1`/`mae`, `huber`, `quantile`, `poisson`, `tweedie`, `binary`, `multiclass`/`softmax` (with `num_class >= 3`), `boosting_type` (`"gbdt"` or `"goss"`), and named or positional `monotone_constraints` validated against active feature ordering.
+- Guarantees bit-exact (`0`-ULP) `1T == NT` thread-count determinism under `deterministic=True`.
 - Preserves native feature `NaN`s for split routing while propagating `MissingReason::NotInUniverse` and `MissingReason::NotTradable` masks unchanged.
 - **Ranking-mode guard**: cross-sectional ranking objectives (`lambdarank`, `rank_xendcg`, `xe_ndcg_mart`, etc.) require explicit per-date query-group boundaries (`group` counts) rather than flat pooled matrices; passing an unsupported ranking objective without group construction fails closed with `StratError::InvalidRequest` / `ValueError`.
 

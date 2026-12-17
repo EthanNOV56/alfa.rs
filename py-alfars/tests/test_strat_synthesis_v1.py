@@ -459,6 +459,7 @@ def test_af019_determinism_and_lgbm_parity():
             cadence_days=20,
             n_estimators=25,
             max_threads=1,
+            include_model_text=True,
         )
         t0 = time.perf_counter()
         r4 = lab.strat.research_lgbm(
@@ -468,6 +469,7 @@ def test_af019_determinism_and_lgbm_parity():
             cadence_days=20,
             n_estimators=25,
             max_threads=4,
+            include_model_text=True,
         )
         _ = time.perf_counter() - t0
 
@@ -476,14 +478,20 @@ def test_af019_determinism_and_lgbm_parity():
         assert mask.sum() > 0
         assert np.array_equal(r1.values[mask], r4.values[mask])
 
-        # Exact parity against Python lightgbm.LGBMRegressor under deterministic=True
+        # Exact LightGBM `.txt` interop + predictive parity against independent Python LightGBM
         X = np.stack([f.values for f in flist], axis=-1)
         y = r1.labels
         valid = np.any(np.isfinite(X), axis=-1)
         T, N, F = X.shape
+        txt_preds = np.full((T, N), np.nan)
         py_preds = np.full((T, N), np.nan)
-        for b0 in range(80, T, 20):
+        for w_idx, b0 in enumerate(range(80, T, 20)):
             b1 = min(b0 + 20, T)
+            x_inf = X[b0:b1].reshape(-1, F)
+            booster_from_txt = lgb.Booster(model_str=r1.windows[w_idx]["model_text"])
+            txt_block = booster_from_txt.predict(x_inf).reshape(b1 - b0, N)
+            txt_preds[b0:b1] = np.where(valid[b0:b1], txt_block, np.nan)
+
             tr = np.zeros((T, N), dtype=bool)
             tr[:b0] = valid[:b0] & np.isfinite(y[:b0])
             m = lgb.LGBMRegressor(
@@ -500,10 +508,20 @@ def test_af019_determinism_and_lgbm_parity():
                 verbose=-1,
             )
             m.fit(X[tr], y[tr])
-            block = m.booster_.predict(X[b0:b1].reshape(-1, F)).reshape(b1 - b0, N)
+            block = m.booster_.predict(x_inf).reshape(b1 - b0, N)
             py_preds[b0:b1] = np.where(valid[b0:b1], block, np.nan)
+
+        cmp_txt = np.isfinite(r1.values) & np.isfinite(txt_preds)
+        assert cmp_txt.sum() > 0
+        txt_drift = float(np.max(np.abs(r1.values[cmp_txt] - txt_preds[cmp_txt])))
+        assert txt_drift < 1e-12, f"ArborSum -> LightGBM .txt interop drift: {txt_drift}"
 
         cmp = np.isfinite(r1.values) & np.isfinite(py_preds)
         assert cmp.sum() > 0
-        max_abs_diff = float(np.max(np.abs(r1.values[cmp] - py_preds[cmp])))
-        assert max_abs_diff < 1e-10, f"LightGBM parity drift: {max_abs_diff}"
+        corr = float(np.corrcoef(r1.values[cmp], py_preds[cmp])[0, 1])
+        rmse_arborsum = float(np.sqrt(np.mean((r1.values[cmp] - y[cmp]) ** 2)))
+        rmse_lgb = float(np.sqrt(np.mean((py_preds[cmp] - y[cmp]) ** 2)))
+        assert corr > 0.85, f"ArborSum vs Python LightGBM correlation too low: {corr}"
+        assert abs(rmse_arborsum - rmse_lgb) <= 0.05 * max(rmse_lgb, 1e-6), (
+            f"ArborSum RMSE {rmse_arborsum:.6f} diverged from LightGBM RMSE {rmse_lgb:.6f}"
+        )

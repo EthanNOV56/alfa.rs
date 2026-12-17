@@ -16,8 +16,10 @@ including:
   https://arrow.apache.org/ / https://datafusion.apache.org/
 - Clarabel conic interior-point solver (Apache-2.0)
   https://github.com/oxfordcontrol/Clarabel.rs
-- Microsoft LightGBM via `lightgbm3` / `lightgbm3-sys` (MIT)
-  https://github.com/microsoft/LightGBM
+- StatOxide pure-Rust statistics, econometrics & linear algebra crates (`so-*`, MIT OR Apache-2.0)
+  https://github.com/EthanNOV56/StatOxide
+- ArborSum pure-Rust gradient boosted decision trees (`arborsum-core` / `arborsum-gbdt`, MIT OR Apache-2.0)
+  https://github.com/EthanNOV56/ArborSum
 - PyO3 & rust-numpy (MIT OR Apache-2.0)
   https://pyo3.rs/
 - Axum & Tokio (MIT)

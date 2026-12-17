@@ -23,7 +23,7 @@ just test    # Rust unit/integration suites + Python oracle/policy/contract test
 
 1. **Strict Acyclic Workspace Layering (L0 → L4)**:
    - Never introduce upward or cyclic crate dependencies.
-   - Keep heavy dependencies (`datafusion`, `lightgbm3`, `clarabel`, `pyo3`, `axum`, `cudarc`) isolated to their owning crates.
+   - Keep heavy dependencies (`arborsum-core`, `arborsum-gbdt`, `clarabel`, `pyo3`, `axum`, `cudarc`) isolated to their owning crates.
 2. **PIT & Causality Discipline**:
    - No look-ahead bias, no survivorship bias, no silent forward-filling across unavailable disclosure timestamps.
    - New statistical/financial algorithms should include independent oracle cross-checks (SciPy, NumPy, Polars, Clarabel, or LightGBM) with explicit numerical tolerances.
