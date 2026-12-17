@@ -1,15 +1,19 @@
-//! Native LightGBM training declarations, research hyperparameter overrides,
-//! and typed JSON parameter builders (zero C-API / CR-082 warehouse deps).
+//! Pure-Rust ArborSum GBDT training declarations, research hyperparameter overrides,
+//! and typed parameter builders (zero C-API / zero `unsafe` / zero CR-082 warehouse deps).
 
 use std::collections::BTreeMap;
 
+use arborsum_core::{
+    BinningConfig, BoostingConfig, DeterminismConfig, GossConfig, ObjectiveSpec, ParallelMode,
+    ParallelismConfig, RegularizationConfig, TreeGrowthConfig,
+};
 use serde::de::{DeserializeSeed, Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::error::StratError;
 
-pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "lightgbm3-1.0.10/lightgbm3-sys-1.0.8/lightgbm-4.6.0";
+pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "arborsum-core-0.1.0/arborsum-gbdt-0.1.0";
 
 fn native_lgbm_producer_code_hash() -> &'static str {
     alfars_core::provenance::git_hash()
@@ -219,6 +223,65 @@ impl LgbmTrainingDecl {
     pub fn producer_code_hash(&self) -> &str {
         &self.producer_code_hash
     }
+
+    pub(super) fn to_boosting_config(&self) -> Result<BoostingConfig, StratError> {
+        self.validate()?;
+        let parse_usize = |key: &str| -> Result<usize, StratError> {
+            self.parameters
+                .get(key)
+                .and_then(|value| value.parse::<usize>().ok())
+                .ok_or_else(|| invalid(format!("LightGBM {key} must be usize")))
+        };
+        let parse_f64 = |key: &str| -> Result<f64, StratError> {
+            self.parameters
+                .get(key)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid(format!("LightGBM {key} must be finite f64")))
+        };
+        let num_leaves = u32::try_from(parse_usize("num_leaves")?)
+            .map_err(|_| invalid("num_leaves exceeds u32::MAX"))?;
+        let max_depth = u32::try_from(parse_usize("max_depth")?)
+            .map_err(|_| invalid("max_depth exceeds u32::MAX"))?;
+        let n_estimators = u32::try_from(parse_usize("n_estimators")?)
+            .map_err(|_| invalid("n_estimators exceeds u32::MAX"))?;
+        let min_child_samples = u32::try_from(parse_usize("min_data_in_leaf")?)
+            .map_err(|_| invalid("min_data_in_leaf exceeds u32::MAX"))?;
+        let max_bin = u16::try_from(parse_usize("max_bin")?)
+            .map_err(|_| invalid("max_bin exceeds u16::MAX"))?;
+        let learning_rate = parse_f64("learning_rate")?;
+        let reg_alpha = parse_f64("lambda_l1")?;
+        let reg_lambda = parse_f64("lambda_l2")?;
+
+        let cfg = BoostingConfig {
+            objective: ObjectiveSpec::L2,
+            n_estimators,
+            learning_rate,
+            subsample: 1.0,
+            colsample_bytree: 1.0,
+            colsample_bynode: 1.0,
+            binning: BinningConfig::new().with_max_bin(max_bin),
+            growth: TreeGrowthConfig::new()
+                .with_leaf_wise(num_leaves, Some(max_depth))
+                .with_min_child_samples(min_child_samples),
+            regularization: RegularizationConfig::new()
+                .with_reg_alpha(reg_alpha)
+                .with_reg_lambda(reg_lambda),
+            parallelism: ParallelismConfig::new()
+                .with_threads(self.num_threads)
+                .with_mode(ParallelMode::ForceColWise),
+            determinism: DeterminismConfig::new()
+                .with_seed(self.seed)
+                .with_deterministic(true),
+            goss: None,
+            monotone_constraints: None,
+            interaction_constraints: None,
+            early_stopping_rounds: None,
+        };
+        cfg.validate()
+            .map_err(|err| invalid(format!("invalid ArborSum GBDT config: {err}")))?;
+        Ok(cfg)
+    }
 }
 
 fn typed_parameter(value: &str) -> Value {
@@ -248,12 +311,10 @@ pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<Valu
             "native LightGBM package tuple must be {NATIVE_LGBM_PACKAGE_VERSION}"
         )));
     }
-    // `lightgbm3::Dataset::from_slice` constructs the Dataset with LightGBM's
-    // default bin mapper. Keeping max_bin at the official default avoids a
-    // train-time Dataset/Booster parameter mismatch without using unsafe FFI.
+    // Keep max_bin at the canonical safe-profile default (255) for production declarations.
     if declaration.parameters.get("max_bin").map(String::as_str) != Some("255") {
         return Err(invalid(
-            "the safe lightgbm3 Dataset path requires max_bin=255",
+            "the native GBDT production profile requires max_bin=255",
         ));
     }
     let minimum_leaf = declaration
@@ -263,7 +324,7 @@ pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<Valu
         .ok_or_else(|| invalid("min_data_in_leaf must be usize"))?;
     if minimum_leaf < 20 {
         return Err(invalid(
-            "the safe lightgbm3 Dataset path requires min_data_in_leaf>=20",
+            "the native GBDT production profile requires min_data_in_leaf>=20",
         ));
     }
 
@@ -291,20 +352,68 @@ pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<Valu
     Ok(Value::Object(parameters))
 }
 
-/// Returns `true` when `objective` is a LightGBM multiclass objective requiring `num_class >= 3`.
+/// Returns `true` when `objective` is a multiclass softmax objective requiring `num_class >= 3`.
 pub(super) fn is_multiclass_objective(objective: &str) -> bool {
-    matches!(objective, "multiclass" | "multiclassova")
+    matches!(
+        objective.to_ascii_lowercase().as_str(),
+        "multiclass" | "softmax"
+    )
 }
 
-/// Returns `true` when a normalized LightGBM objective or metric token selects a ranking mode
+/// Maps a LightGBM-compatible objective name + optional `num_class` onto an ArborSum
+/// [`ObjectiveSpec`], rejecting unsupported objectives fail-closed.
+pub(super) fn parse_objective_spec(
+    objective: &str,
+    num_class: Option<usize>,
+) -> Result<ObjectiveSpec, StratError> {
+    match objective.to_ascii_lowercase().as_str() {
+        "regression"
+        | "regression_l2"
+        | "l2"
+        | "mean_squared_error"
+        | "mse"
+        | "l2_root"
+        | "root_mean_squared_error"
+        | "rmse" => Ok(ObjectiveSpec::L2),
+        "regression_l1" | "l1" | "mean_absolute_error" | "mae" => Ok(ObjectiveSpec::L1),
+        "huber" => Ok(ObjectiveSpec::Huber { delta: 1.0 }),
+        "quantile" => Ok(ObjectiveSpec::Quantile { alpha: 0.5 }),
+        "poisson" => Ok(ObjectiveSpec::Poisson {
+            max_delta_step: 0.7,
+        }),
+        "tweedie" => Ok(ObjectiveSpec::Tweedie {
+            variance_power: 1.5,
+        }),
+        "binary" | "binary_logloss" => Ok(ObjectiveSpec::BinaryLogLoss),
+        "multiclass" | "softmax" => {
+            let k = num_class.ok_or_else(|| {
+                invalid(format!(
+                    "LightGBM objective {objective:?} requires num_class >= 3"
+                ))
+            })?;
+            let k_u32 = u32::try_from(k)
+                .map_err(|_| invalid(format!("LightGBM num_class {k} exceeds u32::MAX")))?;
+            if k_u32 < 3 {
+                return Err(invalid(format!(
+                    "LightGBM num_class must be >= 3 for objective {objective:?} (got {k})"
+                )));
+            }
+            Ok(ObjectiveSpec::MulticlassSoftmax { num_classes: k_u32 })
+        }
+        _ => Err(invalid(format!(
+            "LightGBM objective {objective:?} is unsupported by pure-Rust ArborSum backend \
+             (supported: regression/l2/mse/rmse, regression_l1/l1/mae, huber, quantile, \
+             poisson, tweedie, binary/binary_logloss, multiclass/softmax)"
+        ))),
+    }
+}
+
+/// Returns `true` when a normalized objective or metric token selects a ranking mode
 /// (`lambdarank`, `rank_xendcg` and aliases, `ndcg`, `map`, `mean_average_precision`), stripping
 /// any `@k` cutoff suffix.
 ///
-/// In LightGBM 4.6.0 (`lightgbm3-sys-1.0.8`), `LambdarankNDCG::Init` and `NDCGMetric::NDCGMetric`
-/// unconditionally call `DCGCalculator::Init`, mutating unsynchronized process-global
-/// `static std::vector<double>` buffers (`label_gain_`, `discount_`). Concurrent walk-forward
-/// window training across Rayon threads (`window_workers > 1`) would trigger C++ data-race UB /
-/// heap corruption; moreover, `alfars-strat` never passes query groups.
+/// `alfars-strat` walk-forward GBDT workflows never supply query groups, so ranking objectives
+/// and metrics are rejected fail-closed.
 fn is_banned_ranking_token(raw: &str) -> bool {
     let head = raw.trim().split('@').next().unwrap_or("").trim();
     matches!(
@@ -536,20 +645,20 @@ impl ResearchLgbmParams {
         if !metric_explicit && is_multiclass_objective(&self.objective) && self.metric == "l2" {
             self.metric = "multi_logloss".into();
         }
-        self.validate()?;
         // AF-105: LightGBM silently ignores `bagging_fraction < 1.0` when `bagging_freq == 0`.
         // Automatically enable bagging every iteration (`bagging_freq = 1`) unless the caller
         // explicitly provided `bagging_freq` / `subsample_freq` (or `bagging_freq` is already > 0).
         if !bagging_freq_explicit && self.bagging_freq == 0 && self.bagging_fraction < 1.0 {
             self.bagging_freq = 1;
         }
+        self.validate()?;
         Ok(())
     }
 
     pub fn validate(&self) -> Result<(), StratError> {
-        if !matches!(self.boosting_type.as_str(), "gbdt" | "dart" | "goss" | "rf") {
+        if !matches!(self.boosting_type.as_str(), "gbdt" | "goss") {
             return Err(invalid(format!(
-                "LightGBM boosting_type {:?} is unsupported (expected 'gbdt', 'dart', 'goss', or 'rf')",
+                "LightGBM boosting_type {:?} is unsupported by pure-Rust ArborSum backend (expected 'gbdt' or 'goss')",
                 self.boosting_type
             )));
         }
@@ -566,7 +675,7 @@ impl ResearchLgbmParams {
         }
         if is_banned_ranking_token(&self.objective) {
             return Err(invalid(format!(
-                "LightGBM ranking objective {:?} is unsupported (no query groups and LightGBM C++ DCGCalculator global state is not thread-safe)",
+                "LightGBM ranking objective {:?} is unsupported (no query groups supplied)",
                 self.objective
             )));
         }
@@ -585,7 +694,7 @@ impl ResearchLgbmParams {
         for token in self.metric.split(',') {
             if is_banned_ranking_token(token) {
                 return Err(invalid(format!(
-                    "LightGBM ranking metric token {token:?} in {:?} is unsupported (no query groups and LightGBM C++ DCGCalculator global state is not thread-safe)",
+                    "LightGBM ranking metric token {token:?} in {:?} is unsupported (no query groups supplied)",
                     self.metric
                 )));
             }
@@ -635,16 +744,23 @@ impl ResearchLgbmParams {
                 self.bagging_fraction
             )));
         }
+        if self.boosting_type == "goss" && self.bagging_freq > 0 && self.bagging_fraction < 1.0 {
+            return Err(invalid(
+                "LightGBM boosting_type 'goss' cannot be combined with active row subsampling (bagging_fraction < 1.0 with bagging_freq > 0)",
+            ));
+        }
         if !self.lambda_l1.is_finite() || self.lambda_l1 < 0.0 {
             return Err(invalid("LightGBM lambda_l1 must be finite and >= 0"));
         }
         if !self.lambda_l2.is_finite() || self.lambda_l2 < 0.0 {
             return Err(invalid("LightGBM lambda_l2 must be finite and >= 0"));
         }
-        if self.max_bin != 255 {
-            return Err(invalid(
-                "the safe lightgbm3 Dataset path requires max_bin=255",
-            ));
+        if !(2..=usize::from(u16::MAX)).contains(&self.max_bin) {
+            return Err(invalid(format!(
+                "LightGBM max_bin must be in [2, {}] (got {})",
+                u16::MAX,
+                self.max_bin
+            )));
         }
         if self.num_threads == 0 || self.num_threads > i32::MAX as usize {
             return Err(invalid(format!(
@@ -653,30 +769,17 @@ impl ResearchLgbmParams {
                 self.num_threads
             )));
         }
-        if is_multiclass_objective(&self.objective) {
-            match self.num_class {
-                Some(k) if k >= 3 => {}
-                Some(k) => {
-                    return Err(invalid(format!(
-                        "LightGBM num_class must be >= 3 for objective {:?} (got {k})",
-                        self.objective
-                    )));
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "LightGBM objective {:?} requires num_class >= 3",
-                        self.objective
-                    )));
-                }
-            }
-        } else if let Some(k) = self.num_class {
+        let _ = parse_objective_spec(&self.objective, self.num_class)?;
+        if !is_multiclass_objective(&self.objective)
+            && let Some(k) = self.num_class
+        {
             if k < 3 {
                 return Err(invalid(format!(
                     "LightGBM num_class must be >= 3 (got {k})"
                 )));
             }
             return Err(invalid(format!(
-                "LightGBM num_class is only supported for multiclass/multiclassova objectives (got objective {:?})",
+                "LightGBM num_class is only supported for multiclass/softmax objectives (got objective {:?})",
                 self.objective
             )));
         }
@@ -757,25 +860,61 @@ impl ResearchLgbmParams {
         Value::Object(obj)
     }
 
-    /// Build the parameter object passed to `lightgbm3::Booster::train`.
-    ///
-    /// Note: `lightgbm3` formats each key/value as `format!("{k}={v}")`, so a JSON array
-    /// `[1,-1]` would pass literal brackets `[1,-1]` to LightGBM C++ (`StringToArray<int8_t>`),
-    /// which only strips quotation symbols and splits on `,`. Emitting `"1,-1"` ensures
-    /// LightGBM C++ parses and strictly enforces `monotone_constraints`.
-    pub(super) fn to_booster_json(&self) -> Value {
-        let mut json = self.to_json();
-        if let Some(ref mc) = self.monotone_constraints
-            && let Some(obj) = json.as_object_mut()
-        {
-            let csv = mc
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            obj.insert("monotone_constraints".into(), Value::String(csv));
-        }
-        json
+    /// Convert validated research parameters into a pure-Rust ArborSum [`BoostingConfig`].
+    pub(super) fn to_boosting_config(&self) -> Result<BoostingConfig, StratError> {
+        self.validate()?;
+        let objective = parse_objective_spec(&self.objective, self.num_class)?;
+        let num_leaves =
+            u32::try_from(self.num_leaves).map_err(|_| invalid("num_leaves exceeds u32::MAX"))?;
+        let max_depth = if self.max_depth < 0 {
+            None
+        } else {
+            Some(u32::try_from(self.max_depth).map_err(|_| invalid("max_depth exceeds u32::MAX"))?)
+        };
+        let n_estimators = u32::try_from(self.n_estimators)
+            .map_err(|_| invalid("n_estimators exceeds u32::MAX"))?;
+        let min_child_samples = u32::try_from(self.min_data_in_leaf)
+            .map_err(|_| invalid("min_data_in_leaf exceeds u32::MAX"))?;
+        let max_bin =
+            u16::try_from(self.max_bin).map_err(|_| invalid("max_bin exceeds u16::MAX"))?;
+        let subsample = if self.bagging_freq > 0 {
+            self.bagging_fraction
+        } else {
+            1.0
+        };
+        let goss = (self.boosting_type == "goss").then(GossConfig::default);
+        let cfg = BoostingConfig {
+            objective,
+            n_estimators,
+            learning_rate: self.learning_rate,
+            subsample,
+            colsample_bytree: self.feature_fraction,
+            colsample_bynode: 1.0,
+            binning: BinningConfig::new().with_max_bin(max_bin),
+            growth: TreeGrowthConfig::new()
+                .with_leaf_wise(num_leaves, max_depth)
+                .with_min_child_samples(min_child_samples),
+            regularization: RegularizationConfig::new()
+                .with_reg_alpha(self.lambda_l1)
+                .with_reg_lambda(self.lambda_l2),
+            parallelism: ParallelismConfig::new()
+                .with_threads(self.num_threads)
+                .with_mode(if self.force_col_wise {
+                    ParallelMode::ForceColWise
+                } else {
+                    ParallelMode::Auto
+                }),
+            determinism: DeterminismConfig::new()
+                .with_seed(self.seed)
+                .with_deterministic(self.deterministic),
+            goss,
+            monotone_constraints: self.monotone_constraints.clone(),
+            interaction_constraints: None,
+            early_stopping_rounds: None,
+        };
+        cfg.validate()
+            .map_err(|err| invalid(format!("invalid ArborSum GBDT config: {err}")))?;
+        Ok(cfg)
     }
 }
 
@@ -1036,20 +1175,19 @@ mod tests {
     }
 
     #[test]
-    fn strat_lightgbm3_dependency_tuple_exact() {
+    fn strat_arborsum_dependency_tuple_exact() {
         let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"));
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
-        assert!(
-            manifest.contains("lightgbm3 = { version = \"=1.0.10\", default-features = false }")
-        );
-        assert!(lock.contains("name = \"lightgbm3\"\nversion = \"1.0.10\""));
-        assert!(lock.contains("name = \"lightgbm3-sys\"\nversion = \"1.0.8\""));
-        assert!(
-            manifest.contains("lightgbm3-sys = { version = \"=1.0.8\", default-features = false }")
-        );
+        assert!(manifest.contains("arborsum-core = \"0.1.0\""));
+        assert!(manifest.contains("arborsum-gbdt = \"0.1.0\""));
+        assert!(!manifest.contains("lightgbm3"));
+        assert!(lock.contains("name = \"arborsum-core\"\nversion = \"0.1.0\""));
+        assert!(lock.contains("name = \"arborsum-gbdt\"\nversion = \"0.1.0\""));
+        assert!(!lock.contains("name = \"lightgbm3\""));
+        assert!(!lock.contains("name = \"lightgbm3-sys\""));
         assert_eq!(
             NATIVE_LGBM_PACKAGE_VERSION,
-            "lightgbm3-1.0.10/lightgbm3-sys-1.0.8/lightgbm-4.6.0"
+            "arborsum-core-0.1.0/arborsum-gbdt-0.1.0"
         );
     }
 
@@ -1225,18 +1363,19 @@ mod tests {
             Err(StratError::InvalidRequest { .. })
         ));
 
-        // Valid regression, binary, and multiclass objectives & metrics continue to pass
-        // (including `mape`, which shares the `map` prefix but is a regression metric).
+        // Valid ArborSum-backed regression, binary, and multiclass objectives & metrics pass.
         for (obj, metric, num_class) in [
             ("regression", "l2", None),
             ("regression", "rmse", None),
             ("regression", "rmse,mae", None),
             ("huber", "l2", None),
             ("l1", "mae", None),
-            ("mape", "mape", None),
+            ("quantile", "l1", None),
+            ("poisson", "poisson", None),
+            ("tweedie", "tweedie", None),
             ("binary", "binary_logloss", None),
             ("multiclass", "multi_logloss", Some(3)),
-            ("multiclassova", "multi_error", Some(4)),
+            ("softmax", "multi_error", Some(4)),
         ] {
             let mut p = ResearchLgbmParams::defaults(10);
             p.objective = obj.into();
@@ -1246,6 +1385,23 @@ mod tests {
                 p.validate().is_ok(),
                 "expected valid ({obj:?}, {metric:?}, {num_class:?}) to pass, got {:?}",
                 p.validate()
+            );
+            assert!(
+                p.to_boosting_config().is_ok(),
+                "expected valid ({obj:?}, {metric:?}, {num_class:?}) to build BoostingConfig"
+            );
+        }
+
+        // Unsupported legacy LightGBM-only objectives fail closed.
+        for unsupported_obj in ["mape", "multiclassova"] {
+            let mut p = ResearchLgbmParams::defaults(10);
+            p.objective = unsupported_obj.into();
+            if unsupported_obj == "multiclassova" {
+                p.num_class = Some(4);
+            }
+            assert!(
+                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
+                "expected unsupported objective {unsupported_obj:?} to be rejected"
             );
         }
     }
@@ -1355,14 +1511,27 @@ mod tests {
 
     #[test]
     fn research_params_reject_parameter_injection_and_nul_bytes() {
-        for valid_bt in ["gbdt", "dart", "goss", "rf"] {
+        for valid_bt in ["gbdt", "goss"] {
             let mut p = ResearchLgbmParams::defaults(10);
             p.apply_overrides(&BTreeMap::from([("boosting_type".into(), valid_bt.into())]))
                 .unwrap();
             assert_eq!(p.boosting_type, valid_bt);
+            assert!(p.to_boosting_config().is_ok());
         }
 
+        // GOSS + active row subsampling rejected fail-closed.
+        let mut goss_sub = ResearchLgbmParams::defaults(10);
+        assert!(matches!(
+            goss_sub.apply_overrides(&BTreeMap::from([
+                ("boosting_type".into(), "goss".into()),
+                ("subsample".into(), "0.8".into()),
+            ])),
+            Err(StratError::InvalidRequest { .. })
+        ));
+
         for bad_bt in [
+            "dart",
+            "rf",
             "gbdt objective=lambdarank",
             "gbdt\0",
             "gbdt metric=ndcg",

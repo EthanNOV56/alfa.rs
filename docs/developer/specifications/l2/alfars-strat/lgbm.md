@@ -2,15 +2,15 @@
 
 > Layer: **L2 Pure-Compute Alpha Modeling Plane (`alfars-strat` LightGBM Isolation)** · Architecture: [alfars-strat.md](../../../architecture/modules/l2/alfars-strat.md) · Governing ADR: [ADR-011](../../../decisions/ADR-011-l2-pure-compute-alpha-modeling-plane-decomposition.md)
 
-This specification defines the public contracts for the LightGBM isolation subtree (`lgbm.rs` ← `lgbm/{params, ffi, booster}.rs`), the zero-I/O `FeatureColumnSource` trait port that ejects disk scratch files to L3 `alfars-lab`, the sole audited `unsafe` C-API file boundary (`lgbm/ffi.rs`), and the Stage 1b deletion manifest removing fake `ModelContract` / `ModelRegistry` polymorphism.
+This specification defines the public contracts for the pure-Rust ArborSum GBDT isolation subtree (`lgbm.rs` ← `lgbm/{params, booster}.rs`, `#![forbid(unsafe_code)]`, LightGBM v4 `.txt` interop), the zero-I/O `FeatureColumnSource` trait port that ejects disk scratch files to L3 `alfars-lab`, and the Stage 1b deletion manifest removing fake `ModelContract` / `ModelRegistry` polymorphism.
 
 ## Compliance Baseline
 
-- **Strict Acyclic Submodule DAG**: `lgbm/params.rs` → `{error}`; `lgbm/ffi.rs` → `{error, lgbm::FeatureColumnSource, lgbm::params}`; `lgbm/booster.rs` → `{error, lgbm::FeatureColumnSource, lgbm::params, lgbm::ffi}`. Zero `ffi → booster` back-edges and zero `core → legacy` imports.
-- **Zero CR-082 Warehouse Dependencies**: `lgbm/{params, ffi, booster}` MUST NEVER import `StratTrainingBatch`, `LgbmArtifactSeries`, `LgbmWindowArtifact`, `ModelSnapshot`, or any other CR-082 carrier (those live strictly in `legacy::factor_warehouse`).
+- **Strict Acyclic Submodule DAG**: `lgbm/params.rs` → `{error}`; `lgbm/booster.rs` → `{error, lgbm::FeatureColumnSource, lgbm::params}` (2-pass streaming quantization via `arborsum_core::{StreamingRowBlockBuilder, StreamingQuantizer}` and boosting via `arborsum_gbdt::GbdtBooster`; legacy `lgbm/ffi.rs` C-API bridge deleted).
+- **Zero CR-082 Warehouse Dependencies**: `lgbm/{params, booster}` MUST NEVER import `StratTrainingBatch`, `LgbmArtifactSeries`, `LgbmWindowArtifact`, `ModelSnapshot`, or any other CR-082 carrier.
 - **Zero Physical Disk / OS I/O**: `alfars-strat` removes `alfars-persistence`, `std::fs`, and `std::path` completely. Disk-backed feature column spilling (`FeatureColumns`, `ScratchDirectory`) relocates to L3 `alfars-lab` and plugs into `lgbm` solely through the read-only `FeatureColumnSource` trait.
-- **Sole Audited `unsafe` File**: Crate root `crates/alfars-strat/src/lib.rs` sets `#![deny(unsafe_code)]`; `lgbm/ffi.rs` is the **sole** file in `alfars-strat` permitted to carry `#![allow(unsafe_code, reason = "...")]` and the sole `alfars-strat` entry in `tools/policy.toml [unsafe_audit.allowed_files]`.
-- **Single Owner of `lightgbm3` / `lightgbm3-sys`**: No other workspace crate may depend on `lightgbm3` or `lightgbm3-sys`.
+- **100% Safe Rust (`#![forbid(unsafe_code)]`)**: Crate root `crates/alfars-strat/src/lib.rs` enforces `#![forbid(unsafe_code)]` and is locked in `tools/policy.toml [unsafe_audit.forbid_crates]`.
+- **Single Owner of `arborsum-core` / `arborsum-gbdt`**: No other workspace crate may depend on `arborsum-core` or `arborsum-gbdt`; `lightgbm3` / `lightgbm3-sys` are banned workspace-wide in `deny.toml`.
 
 ---
 
@@ -31,7 +31,7 @@ pub trait FeatureColumnSource {
     fn rows(&self) -> usize;
 
     /// Verify internal invariants (integrity hashes, sealed state, or buffer bounds) prior to
-    /// and immediately following C-API training.
+    /// and immediately following streaming GBDT training.
     fn validate(&self) -> Result<(), StratError>;
 
     /// Stream `(sample_position, value)` pairs for `feature` at each row index in `rows`.
@@ -57,8 +57,7 @@ pub trait FeatureColumnSource {
 During Stage 1b, `crates/alfars-strat/src/model/columns.rs` (disk-backed `FeatureColumns` using `alfars_persistence::ScratchDirectory` + `std::fs::File`, plus `bounded_real` scratch helpers) is relocated into L3 `crates/alfars-lab/src/` (retaining `scratch_file`, `write_column`, `seal`, `read_column`, `write_order`, `read_order`) and implements `alfars_strat::lgbm::FeatureColumnSource`.
 
 - **Concrete Production Callers**:
-  - `alfars-strat/src/lgbm/ffi.rs` (`dataset` builder calling `features`, `rows`, `validate`, `gather_column`)
-  - `alfars-strat/src/lgbm/booster.rs` (`fit_native_columns` calling `features`, `rows`, `validate`, `read_rows`)
+  - `alfars-strat/src/lgbm/booster.rs` (`fit_native_columns` calling `features`, `rows`, `validate`, `gather_column`, `read_rows`)
   - `alfars-lab/src/strat_library_research.rs:18,1225,1327,1357,1507` (constructs disk `FeatureColumns`, passes `&columns` as `&dyn FeatureColumnSource` to `fit_native_columns`)
   - `alfars-lab/src/strat_catalog.rs:242,639` (disk column cache & order read/write)
   - `alfars-lab/src/strat_research_spill.rs:7,20,89` (bounded scratch-file spill lifecycle)
@@ -72,7 +71,7 @@ During Stage 1b, `crates/alfars-strat/src/model/columns.rs` (disk-backed `Featur
 ### 2.1 Constants & `LgbmTrainingDecl`
 
 ```rust
-pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "lightgbm3-1.0.10/lightgbm3-sys-1.0.8/lightgbm-4.6.0";
+pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "arborsum-core-0.1.0/arborsum-gbdt-0.1.0";
 
 pub fn native_lgbm_producer_code_hash() -> &'static str; // delegates to alfars_core::provenance::git_hash()
 
@@ -107,7 +106,8 @@ impl LgbmTrainingDecl {
     pub fn validate_submission(&self) -> Result<(), StratError>;
 }
 
-/// Convert a validated `LgbmTrainingDecl` into the JSON parameter object consumed by `lightgbm3`.
+/// Convert a validated `LgbmTrainingDecl` into the canonical JSON parameter snapshot
+/// (also translated into `arborsum_gbdt::BoostingConfig` via `to_boosting_config`).
 pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<serde_json::Value, StratError>;
 
 /// Returns `true` for `"multiclass"` and `"multiclassova"`.
@@ -156,7 +156,7 @@ impl ResearchLgbmParams {
     ) -> Result<(), StratError>;
     pub fn validate(&self) -> Result<(), StratError>;
     pub fn to_json(&self) -> serde_json::Value;
-    pub(crate) fn to_booster_json(&self) -> serde_json::Value;
+    pub(super) fn to_boosting_config(&self, feature_count: usize) -> Result<arborsum_gbdt::BoostingConfig, StratError>;
 }
 ```
 
@@ -164,7 +164,7 @@ impl ResearchLgbmParams {
 - **Sklearn Alias Resolution (`apply_overrides`)**: Maps `min_child_samples` → `min_data_in_leaf`, `colsample_bytree` → `feature_fraction`, `subsample` → `bagging_fraction`, `subsample_freq` → `bagging_freq`, `reg_alpha` → `lambda_l1`, `reg_lambda` → `lambda_l2`, `random_state` → `seed`, `num_iterations` → `n_estimators`. Unknown keys return `StratError::InvalidRequest`.
 - **Bagging Auto-Enable**: If `bagging_fraction < 1.0` and `bagging_freq` was not explicitly provided (`bagging_freq == 0`), `apply_overrides` sets `bagging_freq = 1` so LightGBM does not silently ignore subsampling.
 - **Multiclass Default Metric**: When `is_multiclass_objective(&self.objective)` is true and `metric` was not explicitly overridden (still `"l2"`), sets `metric = "multi_logloss"`. `validate()` requires `num_class >= Some(3)` for multiclass objectives and rejects `num_class.is_some()` for non-multiclass objectives.
-- **Booster CSV Serialization (`to_booster_json`)**: Emits `monotone_constraints` as a comma-separated string (`"1,-1,0"`) rather than a JSON array so `lightgbm3`'s `k=v` formatter matches LightGBM C++ `StringToArray<int8_t>` without bracket parsing errors.
+- **ArborSum Mapping (`to_boosting_config`)**: Maps validated `ResearchLgbmParams` (including `monotone_constraints: Option<Vec<i8>>`, `boosting_type ∈ {"gbdt", "goss"}`, `max_bin ∈ 2..=65535`, and supported regression/binary/multiclass objectives) directly into `arborsum_gbdt::BoostingConfig` with fail-closed validation on unsupported legacy options (`dart`, `rf`, `mape`, `multiclassova`, ranking tokens, or GOSS + active subsampling).
 
 ### 2.3 Absorbed Monotone Constraint & JSON Parameter Resolvers
 
@@ -211,8 +211,8 @@ pub fn json_lgbm_params_to_string_map(
 | Symbol | Concrete Production Callers |
 |---|---|
 | `NATIVE_LGBM_PACKAGE_VERSION` & `native_lgbm_producer_code_hash` | `alfars-strat/src/lgbm/params.rs`, `alfars-strat/src/legacy/factor_warehouse.rs`, `alfars-lab/src/strat_run.rs:1469`, `alfars-lab/src/strat_library_research.rs:1476` |
-| `LgbmTrainingDecl` (`new`, `validate`, `validate_submission`) | `alfars-strat/src/lgbm/{ffi,booster}.rs`, `alfars-strat/src/legacy/factor_warehouse.rs`, `alfars-lab/src/strat_library_research.rs:1472`, `alfars-py/src/strat.rs:241` |
-| `native_lightgbm_parameters` | `alfars-strat/src/lgbm/{ffi,booster}.rs` |
+| `LgbmTrainingDecl` (`new`, `validate`, `validate_submission`) | `alfars-strat/src/lgbm/booster.rs`, `alfars-lab/src/strat_library_research.rs:1472`, `alfars-py/src/strat.rs:241` |
+| `native_lightgbm_parameters` | `alfars-strat/src/lgbm/booster.rs` |
 | `is_multiclass_objective` | `alfars-strat/src/lgbm/{params,booster}.rs`, `alfars-lab/src/strat_lgbm_research.rs:943,1268` |
 | `ResearchLgbmParams` (`defaults`, `apply_overrides`, `validate`, `to_json`) | `alfars-lab/src/strat_lgbm_research.rs:867,1244`, `alfars-strat/src/lgbm/booster.rs` |
 | `resolve_lgbm_monotone_constraints` | `alfars-lab/src/strat_lgbm_research.rs:877,1252` |
@@ -222,55 +222,36 @@ pub fn json_lgbm_params_to_string_map(
 
 ---
 
-## 3. `lgbm::ffi` — Sole Audited LightGBM C-API FFI Boundary
+## 3. Pure-Rust Streaming Quantization & Memory Accounting (`lgbm::booster`)
 
-`lgbm::ffi` isolates every raw `lightgbm3_sys` C-API call behind RAII handle guards and bounded memory accounting.
+The historical `lgbm/ffi.rs` C-API bridge has been deleted; `alfars-strat` is now 100% safe Rust (`#![forbid(unsafe_code)]`) powered by `arborsum-core` and `arborsum-gbdt`:
 
-### 3.1 Safety & Policy Contract
-
-- File header: `#![allow(unsafe_code, reason = "Audited LightGBM C-API block dataset and booster FFI per ADR-011")]`.
-- `tools/policy.toml [unsafe_audit.allowed_files]`: replaces `crates/alfars-strat/src/model/gbdt_blocks.rs` with `crates/alfars-strat/src/lgbm/ffi.rs`.
-- Every `unsafe` block MUST carry an explicit `// SAFETY:` comment proving pointer validity, NUL-termination of `CString` parameters, non-null handle ownership, and exact buffer sizes.
-- Raw `DatasetHandle` and `BoosterHandle` MUST be wrapped in private RAII structs implementing `Drop` (`LGBM_DatasetFree`, `LGBM_BoosterFree`) so error early-returns can never leak native allocations.
-
-### 3.2 Public Items & Acyclic `ffi ← booster` Seam
+- **File Policy**: `crates/alfars-strat/src/lib.rs` carries `#![forbid(unsafe_code)]` and is locked in `tools/policy.toml [unsafe_audit.forbid_crates]`.
+- **Two-Pass Streaming Quantization**: `fit_native_columns` streams `FeatureColumnSource` chunks of `FEATURE_BLOCK_ROWS = 4096` rows through `arborsum_core::{StreamingRowBlockBuilder, StreamingQuantizer}` without materializing a dense `N × P` matrix, yielding `0`-ULP parity with dense `fit_native_lightgbm`.
+- **Public Streaming Constants & Estimator**:
 
 ```rust
-/// Row block size used for bounded streaming prediction over `FeatureColumnSource`.
+/// Row block size used for bounded streaming quantization and prediction over `FeatureColumnSource`.
 pub const FEATURE_BLOCK_ROWS: usize = 4096;
 
-/// Logical native memory estimate in bytes (excluding undocumented C++ allocator overhead):
-/// dataset bins (~4 B/cell) + learner vectors (~128 B/row) + histogram pool (`histogram_mb << 20`).
+/// Logical memory estimate in bytes for GBDT training:
+/// quantized bin matrix + learner gradient/hessian buffers + histogram pool (`histogram_mb << 20`).
 /// Returns `None` on overflow or if `rows > i32::MAX` / `features == 0` / `features > i32::MAX`.
 pub fn training_allocation(rows: usize, features: usize, histogram_mb: usize) -> Option<usize>;
-
-/// Internal crate seam: construct C-API dataset column-by-column from `FeatureColumnSource`,
-/// train the LightGBM booster for `n_estimators` iterations, serialize model text within
-/// `declaration.max_model_bytes_per_window`, extract gain feature importances, and drop all
-/// native training handles before returning `(model_bytes, feature_importance)`.
-pub(super) fn train_columns_raw(
-    declaration: &LgbmTrainingDecl,
-    columns: &dyn FeatureColumnSource,
-    rows: &[usize],
-    labels: &[f32],
-) -> Result<(Vec<u8>, Vec<f64>), StratError>;
 ```
 
-> **Cycle-Breaking Split (`ffi` ← `booster`)**: In the baseline codebase, `model/gbdt_blocks.rs:14` imported `FittedLgbmPredictor` and `NativeLgbmFit` from `model/gbdt.rs`. Under ADR-011's strictly acyclic `params ← ffi ← booster` DAG, `lgbm/ffi.rs` owns **only** `FEATURE_BLOCK_ROWS`, `training_allocation`, and `pub(super) fn train_columns_raw` (zero imports from `lgbm/booster.rs`). The 100%-safe post-training prediction and restart-parity verification loop lives in `lgbm/booster.rs::fit_native_columns` (keeping safe prediction code outside the `unsafe`-allowed file).
-
-### 3.3 Concrete Production Callers (`lgbm::ffi`)
+### 3.1 Concrete Production Callers (Streaming Helpers)
 
 | Symbol | Concrete Production Callers |
 |---|---|
-| `FEATURE_BLOCK_ROWS` | `alfars-strat/src/lgbm/booster.rs` (`fit_native_columns`), `alfars-lab/src/strat_research_allocation.rs:253` |
-| `training_allocation` | `alfars-lab/src/strat_research_allocation.rs:187` |
-| `pub(super) fn train_columns_raw` | `alfars-strat/src/lgbm/booster.rs` (`fit_native_columns`) |
+| `FEATURE_BLOCK_ROWS` | `alfars-strat/src/lgbm/booster.rs` (`fit_native_columns`), `alfars-lab/src/strat_research_allocation.rs` |
+| `training_allocation` | `alfars-lab/src/strat_research_allocation.rs` |
 
 ---
 
-## 4. `lgbm::booster` — Pure Booster Training & Prediction
+## 4. `lgbm::booster` — Pure-Rust ArborSum Training & LightGBM `.txt` Interop
 
-`lgbm::booster` provides safe Rust wrappers over `lightgbm3::{Booster, Dataset, ImportanceType}` plus block-wise `FeatureColumnSource` training/verification. It has **zero** dependency on `legacy::factor_warehouse`.
+`lgbm::booster` wraps `arborsum_core::{RowMajorView, RowBlockView, StreamingRowBlockBuilder, StreamingQuantizer, ThreadPool, TreeEnsemble}` and `arborsum_gbdt::{GbdtBooster, FitOptions}` plus block-wise `FeatureColumnSource` training/verification. Serialized models use LightGBM v4 `.txt` text (`to_lightgbm_text()` / `TreeEnsemble::from_lightgbm_text()`) with bit-exact (`to_bits()`) live-vs-reloaded parity and `< 1e-12` interop against Python `lightgbm.Booster(model_str=...)`.
 
 ### 4.1 Public Types
 
@@ -345,7 +326,7 @@ pub fn fit_native_columns(
    - Raw `n_rows * k` class probabilities `p_c` are reduced to a scalar expected score `Σ_{c=0}^{k-1} (-1 + 2c / (k - 1)) · p_c ∈ [-1, +1]`.
 2. **Restart Bit-Parity Verification (`fit_native_lightgbm`, `fit_native_columns`)**:
    - After training and enforcing `model_bytes.len() <= declaration.max_model_bytes_per_window` (`StratError::ResourceLimit { stage: StratStage::ModelPersistence }`), the booster is restored from serialized text and re-predicted on `inference_features` (or `FEATURE_BLOCK_ROWS` blocks via `columns.read_rows`). Any bit-level divergence (`left.to_bits() != right.to_bits()`) fails hard with `StratError::ArtifactMismatch` (or `StratError::Model` in column path).
-   - `fit_native_columns` calls `columns.validate()` both before `ffi::train_columns_raw` and after block prediction completes.
+   - `fit_native_columns` calls `columns.validate()` both before streaming quantization/training and after block prediction completes.
 3. **Finite Output Guard**: Non-finite predictions or non-finite gain feature importances fail hard with `StratError::Model`.
 
 ### 4.3 Concrete Production Callers (`lgbm::booster`)

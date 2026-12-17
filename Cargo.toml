@@ -79,17 +79,19 @@ tokio = { version = "1", features = ["full"] }
 
 # Math / optimization / ML
 ndarray = "0.17"
-nalgebra = "0.34"
-so-core = "0.5.0"
-so-special = "0.5.0"
-so-linalg = "0.5.0"
-so-stats = "0.5.0"
-so-infer = "0.5.0"
+so-core = "0.6.0"
+so-special = "0.6.0"
+so-linalg = "0.6.0"
+so-optim = "0.6.0"
+so-stats = "0.6.0"
+so-infer = "0.6.0"
+so-reg = "0.6.0"
+so-multivar = "0.6.0"
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
-lightgbm3 = { version = "=1.0.10", default-features = false }
-lightgbm3-sys = { version = "=1.0.8", default-features = false }
+arborsum-core = "0.1.0"
+arborsum-gbdt = "0.1.0"
 clarabel = { version = "=0.11.1", default-features = false, features = ["serde"] }
 amd = "=0.2.2"
 

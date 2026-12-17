@@ -322,17 +322,6 @@ pub fn compact_lw_workspace_bytes(n_assets: usize, n_dates: usize) -> Result<usi
         })
 }
 
-/// Shared O(T*N) centered return matrix and row-norm Ledoit-Wolf statistics used by both
-/// `cov::dense::ledoit_wolf_from_view` and `cov::compact::compact_ledoit_wolf_from_view`.
-pub(crate) struct CenteredLedoitWolf {
-    pub(crate) centered: Vec<f64>,
-    pub(crate) rows: usize,
-    pub(crate) cols: usize,
-    pub(crate) e_sum: f64,
-    pub(crate) mu: f64,
-    pub(crate) beta_raw: f64,
-}
-
 pub(crate) fn validate_lw_return_view(
     declaration: &LedoitWolfDeclaration,
     input: &dyn DailyReturnView,
@@ -369,9 +358,8 @@ pub(crate) fn validate_lw_return_view(
     Ok((t, n))
 }
 
-/// Center a complete finite `(t x n)` return matrix and accumulate `tr(S)`, `mu`, and the exact
-/// `O(T*N)` row-norm identity `beta_raw = sum_t (sum_i X_c[t, i]^2)^2` in a single pass.
-pub(crate) fn center_and_row_stats(values: &[f64], t: usize, n: usize) -> CenteredLedoitWolf {
+/// Center a complete finite `(t x n)` row-major return matrix in `O(T * N)` time.
+pub(crate) fn center_rows_row_major(values: &[f64], t: usize, n: usize) -> Vec<f64> {
     let mut means = vec![0.0_f64; n];
     for row in values.chunks_exact(n) {
         for (mean, &value) in means.iter_mut().zip(row) {
@@ -384,68 +372,75 @@ pub(crate) fn center_and_row_stats(values: &[f64], t: usize, n: usize) -> Center
     }
 
     let mut centered = Vec::with_capacity(t * n);
-    let mut total_sq = 0.0_f64;
-    let mut beta_raw = 0.0_f64;
     for row in values.chunks_exact(n) {
-        let mut row_norm_sq = 0.0_f64;
         for (&value, &mean) in row.iter().zip(&means) {
-            let c = value - mean;
-            centered.push(c);
-            row_norm_sq += c * c;
+            centered.push(value - mean);
         }
-        total_sq += row_norm_sq;
-        beta_raw += row_norm_sq * row_norm_sq;
     }
-    let e_sum = total_sq / t_f;
-    let mu = e_sum / (n as f64);
-    CenteredLedoitWolf {
-        centered,
-        rows: t,
-        cols: n,
-        e_sum,
-        mu,
-        beta_raw,
-    }
+    centered
 }
 
-/// Shared Ledoit-Wolf (2004) analytical shrinkage intensity given `CenteredLedoitWolf` and
-/// `delta_raw = ||S||_F^2`, guarding tiny negative IEEE-754 cancellation residuals.
-pub(crate) fn compute_lw_shrinkage(
-    stats: &CenteredLedoitWolf,
-    delta_raw: f64,
-) -> Result<f64, RiskError> {
-    let n_f = stats.cols as f64;
-    let t_f = stats.rows as f64;
-    let cells_f = (stats.rows * stats.cols) as f64;
-    let raw_delta = (delta_raw - 2.0 * stats.mu * stats.e_sum + n_f * stats.mu * stats.mu) / n_f;
-    let raw_beta_cand = (stats.beta_raw / t_f - delta_raw) / cells_f;
-    if [
-        stats.e_sum,
-        stats.mu,
-        stats.beta_raw,
-        delta_raw,
-        raw_delta,
-        raw_beta_cand,
-    ]
-    .iter()
-    .any(|v| !v.is_finite())
-    {
-        return Err(RiskError::ComputationFailed(
-            "nonfinite Ledoit-Wolf scalar".into(),
-        ));
+/// Returns `true` when the sample covariance `S = (1 / T) X_c^T X_c` is degenerate (`n <= 1`,
+/// zero variance) or numerically identical to the isotropic target `mu * I_n`.
+///
+/// Used to preserve `alfars-risk`'s `shrinkage == 0.0` convention on `n == 1`, all-zero, and
+/// exact scaled-identity panels (where `so_multivar::ledoit_wolf_cov*` reports `shrinkage == 1.0`
+/// for the identical covariance matrix `mu * I_n`).
+pub(crate) fn is_isotropic_centered(centered: &[f64], t: usize, n: usize, mu: f64) -> bool {
+    if n <= 1 || mu <= 0.0 {
+        return true;
     }
-    let delta = raw_delta.max(0.0);
-    let beta = raw_beta_cand.max(0.0).min(delta);
-    if stats.cols == 1 || beta == 0.0 || delta <= 0.0 {
-        return Ok(0.0);
+    let max_abs = centered.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs == 0.0 {
+        return true;
     }
-    let shrinkage = (beta / delta).clamp(0.0, 1.0);
-    if !shrinkage.is_finite() {
-        return Err(RiskError::ComputationFailed(format!(
-            "Ledoit-Wolf shrinkage {shrinkage} is nonfinite"
-        )));
+    let inv_s = 1.0 / max_abs;
+    let t_f = t as f64;
+    let mu_s = (mu * inv_s) * inv_s;
+    let tol = 1e-12 * mu_s.max(f64::MIN_POSITIVE);
+    for j in 0..n {
+        let mut s_jj = 0.0_f64;
+        for row in centered.chunks_exact(n) {
+            let v = row[j] * inv_s;
+            s_jj += v * v;
+        }
+        if ((s_jj / t_f) - mu_s).abs() > tol {
+            return false;
+        }
     }
-    Ok(shrinkage)
+    if n <= t {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let mut s_ij = 0.0_f64;
+                for row in centered.chunks_exact(n) {
+                    s_ij += (row[i] * inv_s) * (row[j] * inv_s);
+                }
+                if (s_ij / t_f).abs() > tol {
+                    return false;
+                }
+            }
+        }
+        true
+    } else {
+        let mut frob_k_sq = 0.0_f64;
+        for r in 0..t {
+            let row_r = &centered[r * n..(r + 1) * n];
+            for s in r..t {
+                let row_s = &centered[s * n..(s + 1) * n];
+                let dot: f64 = row_r
+                    .iter()
+                    .zip(row_s)
+                    .map(|(&a, &b)| (a * inv_s) * (b * inv_s))
+                    .sum::<f64>()
+                    / t_f;
+                frob_k_sq += if r == s { dot * dot } else { 2.0 * dot * dot };
+            }
+        }
+        let n_f = n as f64;
+        let delta2 = (frob_k_sq / n_f - mu_s * mu_s).max(0.0);
+        let tau_iso = (n_f * f64::EPSILON * mu_s).powi(2);
+        delta2 <= tau_iso
+    }
 }
 
 #[cfg(test)]

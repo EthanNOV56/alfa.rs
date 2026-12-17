@@ -3,9 +3,13 @@
 //! and strictly purged date-grouped TimeSeriesSplit CV (AF-017 / AF-019).
 
 use alfars_contracts::market::missing::MissingReason;
-use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use so_linalg::Mat;
+use so_optim::{
+    CoordinateDescentConfig, GramSufficientStats, solve_elastic_net_gram_cd,
+    solve_elastic_net_gram_path,
+};
 
 use crate::error::StratError;
 use crate::preprocess::{
@@ -345,22 +349,92 @@ impl GramStats {
         }
     }
 
-    /// Centered unnormalized `(X_c^T X_c, X_c^T y_c)` and means `(mx, my)`.
-    fn centered_unnormalized(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) {
+    /// Prepare symmetric `so_linalg::Mat` and cross-product vector `(G, c, x_mean, y_mean)`
+    /// for StatOxide Gram solvers, clamping exact-zero constant-column cancellation residuals
+    /// on the diagonal (and zeroing their corresponding row/column/cross-product noise) so
+    /// Cauchy-Schwarz and PSD invariants always hold on prefix-differenced windows.
+    fn to_so_gram_buffers(
+        &self,
+        fit_intercept: bool,
+    ) -> (Mat<f64>, Vec<f64>, Option<Vec<f64>>, Option<f64>) {
         let p = self.p;
-        let nf = self.n as f64;
-        let mx: Vec<f64> = self.sx.iter().map(|&s| s / nf).collect();
-        let my = self.sy / nf;
-        let mut g = vec![0.0; p * p];
-        let mut c = vec![0.0; p];
-        for i in 0..p {
-            c[i] = self.xty[i] - self.sx[i] * my;
-            for j in 0..p {
-                let val = self.xtx[i * p + j] - self.sx[i] * mx[j];
-                g[i * p + j] = if i == j { val.max(0.0) } else { val };
+        if fit_intercept {
+            let nf = self.n as f64;
+            let mx: Vec<f64> = self.sx.iter().map(|&s| s / nf).collect();
+            let my = self.sy / nf;
+            let mut g = Mat::<f64>::zeros(p, p);
+            let mut zero_col = vec![false; p];
+            for i in 0..p {
+                let diag = self.xtx[i * p + i] - self.sx[i] * mx[i];
+                if diag <= 0.0 {
+                    zero_col[i] = true;
+                } else {
+                    g[(i, i)] = diag;
+                }
             }
+            for i in 0..p {
+                if zero_col[i] {
+                    continue;
+                }
+                for j in (i + 1)..p {
+                    if zero_col[j] {
+                        continue;
+                    }
+                    let raw = 0.5 * (self.xtx[i * p + j] + self.xtx[j * p + i]);
+                    let val = raw - self.sx[i] * mx[j];
+                    g[(i, j)] = val;
+                    g[(j, i)] = val;
+                }
+            }
+            let c: Vec<f64> = (0..p)
+                .map(|i| {
+                    if zero_col[i] {
+                        0.0
+                    } else {
+                        self.xty[i] - self.sx[i] * my
+                    }
+                })
+                .collect();
+            (g, c, Some(mx), Some(my))
+        } else {
+            let mut g = Mat::<f64>::zeros(p, p);
+            let mut zero_col = vec![false; p];
+            for i in 0..p {
+                let diag = self.xtx[i * p + i];
+                if diag <= 0.0 {
+                    zero_col[i] = true;
+                } else {
+                    g[(i, i)] = diag;
+                }
+            }
+            for i in 0..p {
+                if zero_col[i] {
+                    continue;
+                }
+                for j in (i + 1)..p {
+                    if zero_col[j] {
+                        continue;
+                    }
+                    let avg = 0.5 * (self.xtx[i * p + j] + self.xtx[j * p + i]);
+                    g[(i, j)] = avg;
+                    g[(j, i)] = avg;
+                }
+            }
+            let c: Vec<f64> = (0..p)
+                .map(|i| if zero_col[i] { 0.0 } else { self.xty[i] })
+                .collect();
+            (g, c, None, None)
         }
-        (g, c, mx, my)
+    }
+
+    /// Centered unnormalized cross-product vector `X_c^T y_c`.
+    fn centered_xty(&self) -> Vec<f64> {
+        let my = self.sy / (self.n as f64);
+        self.xty
+            .iter()
+            .zip(&self.sx)
+            .map(|(&xy, &sx)| xy - sx * my)
+            .collect()
     }
 
     /// Validation mean squared error `(1/n) * sum_i (y_i - (x_i . w + intercept))^2` in O(p^2).
@@ -456,91 +530,66 @@ pub(crate) fn purged_date_tscv_splits(
     folds
 }
 
-#[inline]
-fn soft_threshold(z: f64, lambda: f64, positive: bool) -> f64 {
-    if positive {
-        (z - lambda).max(0.0)
-    } else if z > lambda {
-        z - lambda
-    } else if z < -lambda {
-        z + lambda
-    } else {
-        0.0
-    }
-}
-
 /// Closed-form Ridge / OLS solver matching `sklearn.linear_model.Ridge(alpha=alpha)`.
 ///
 /// Objective: `||y - X w - b||_2^2 + alpha * ||w||_2^2` (unnormalized `alpha`,
-/// matching `sklearn.linear_model.Ridge`).
+/// matching `sklearn.linear_model.Ridge`), delegated to `so_reg::solve_ridge_gram`.
 pub(crate) fn solve_ridge_gram(
     gram: &GramStats,
     alpha: f64,
     fit_intercept: bool,
     positive: bool,
 ) -> Result<(Vec<f64>, f64), StratError> {
-    let p = gram.p;
     if gram.n == 0 {
         return Err(invalid("linear model has no measured training rows"));
     }
-    if positive {
-        let mut w = vec![0.0; p];
-        let nf = gram.n as f64;
-        return solve_cd_gram(
-            gram,
-            0.0,
-            alpha / nf,
-            fit_intercept,
-            true,
-            &mut w,
-            1e-8,
-            5000,
-        );
-    }
-    let (mut g, c, mx, my) = if fit_intercept {
-        gram.centered_unnormalized()
-    } else {
-        (gram.xtx.clone(), gram.xty.clone(), vec![0.0; p], 0.0)
+    let (g_mat, c_vec, mx_opt, my_opt) = gram.to_so_gram_buffers(fit_intercept);
+    let so_gram = GramSufficientStats {
+        xtx: g_mat.as_ref(),
+        xty: &c_vec,
+        n: gram.n,
+        x_mean: mx_opt.as_deref(),
+        y_mean: my_opt,
     };
-    for i in 0..p {
-        g[i * p + i] += alpha;
-    }
-    let a = DMatrix::from_row_slice(p, p, &g);
-    let b = DVector::from_column_slice(&c);
-    let w_vec = if alpha > 0.0 {
-        if let Some(chol) = a.clone().cholesky() {
-            chol.solve(&b)
-        } else {
-            a.svd(true, true)
-                .solve(&b, 1e-12)
-                .map_err(|msg| StratError::FitInput {
-                    detail: format!("ridge SVD solve failed: {msg}"),
-                })?
+    match so_reg::solve_ridge_gram(&so_gram, alpha, positive) {
+        Ok(fit) => {
+            let w: Vec<f64> = fit
+                .coefficients
+                .into_iter()
+                .map(|v| if v.is_finite() { v } else { 0.0 })
+                .collect();
+            let intercept = if fit.intercept.is_finite() {
+                fit.intercept
+            } else {
+                0.0
+            };
+            Ok((w, intercept))
         }
-    } else {
-        a.svd(true, true)
-            .solve(&b, 1e-12)
-            .map_err(|msg| StratError::FitInput {
-                detail: format!("OLS SVD solve failed: {msg}"),
-            })?
-    };
-    let w: Vec<f64> = w_vec
-        .as_slice()
-        .iter()
-        .map(|&v| if v.is_finite() { v } else { 0.0 })
-        .collect();
-    let intercept = if fit_intercept {
-        my - mx.iter().zip(&w).map(|(&m, &wi)| m * wi).sum::<f64>()
-    } else {
-        0.0
-    };
-    Ok((w, intercept))
+        Err(_) if positive => {
+            let mut w = vec![0.0; gram.p];
+            let nf = gram.n as f64;
+            solve_cd_gram(
+                gram,
+                0.0,
+                alpha / nf,
+                fit_intercept,
+                true,
+                &mut w,
+                1e-8,
+                5000,
+            )
+        }
+        Err(err) => Err(StratError::FitInput {
+            detail: format!("ridge gram solve failed: {err}"),
+        }),
+    }
 }
 
 /// Exact Gram-matrix cyclic Coordinate Descent with active-set acceleration for
 /// Lasso and ElasticNet, matching `sklearn.linear_model.Lasso` / `ElasticNet`:
 ///
-/// Objective: `(1 / (2n)) ||y - X w - b||_2^2 + l1 * ||w||_1 + 0.5 * l2 * ||w||_2^2`.
+/// Objective: `(1 / (2n)) ||y - X w - b||_2^2 + l1 * ||w||_1 + 0.5 * l2 * ||w||_2^2`,
+/// delegated to `so_optim::solve_elastic_net_gram_cd`.
 #[allow(
     clippy::too_many_arguments,
     reason = "Gram-matrix coordinate descent takes explicit L1/L2 penalties, intercept/positivity flags, warm-start buffer, and convergence limits"
@@ -555,115 +604,39 @@ pub(crate) fn solve_cd_gram(
     tol: f64,
     max_iter: usize,
 ) -> Result<(Vec<f64>, f64), StratError> {
-    let p = gram.p;
     if gram.n == 0 {
         return Err(invalid("linear model has no measured training rows"));
     }
-    debug_assert_eq!(w.len(), p);
-    let inv_n = 1.0 / (gram.n as f64);
-    let (mut g, mut c, mx, my) = if fit_intercept {
-        gram.centered_unnormalized()
-    } else {
-        (gram.xtx.clone(), gram.xty.clone(), vec![0.0; p], 0.0)
+    debug_assert_eq!(w.len(), gram.p);
+    let (g_mat, c_vec, mx_opt, my_opt) = gram.to_so_gram_buffers(fit_intercept);
+    let so_gram = GramSufficientStats {
+        xtx: g_mat.as_ref(),
+        xty: &c_vec,
+        n: gram.n,
+        x_mean: mx_opt.as_deref(),
+        y_mean: my_opt,
     };
-    for v in &mut g {
-        *v *= inv_n;
-    }
-    for v in &mut c {
-        *v *= inv_n;
-    }
-    // Maintain residual correlation r = c - G w for O(p) incremental updates
-    // whenever a coordinate changes, giving O(p * nnz) per sweep.
-    let mut grad = c.clone();
-    for (j, &wj) in w.iter().enumerate().take(p) {
-        if wj != 0.0 {
-            let col = j * p;
-            for i in 0..p {
-                grad[i] -= g[col + i] * wj;
-            }
-        }
-    }
-
-    let mut active = vec![true; p];
-    let mut active_only = false;
-
-    for _iter in 0..max_iter {
-        let mut max_diff = 0.0_f64;
-        let mut max_w = 0.0_f64;
-        for j in 0..p {
-            if active_only && !active[j] {
-                continue;
-            }
-            let denom = g[j * p + j] + l2;
-            if denom <= 1e-18 {
-                if w[j] != 0.0 {
-                    let old = w[j];
-                    w[j] = 0.0;
-                    let col = j * p;
-                    for i in 0..p {
-                        grad[i] += g[col + i] * old;
-                    }
-                    max_diff = max_diff.max(old.abs());
-                }
-                continue;
-            }
-            let old = w[j];
-            let z = grad[j] + g[j * p + j] * old;
-            let new_w = soft_threshold(z, l1, positive) / denom;
-            let diff = new_w - old;
-            if diff != 0.0 {
-                w[j] = new_w;
-                let col = j * p;
-                for i in 0..p {
-                    grad[i] -= g[col + i] * diff;
-                }
-                max_diff = max_diff.max(diff.abs());
-            }
-            max_w = max_w.max(new_w.abs());
-        }
-        let converged = max_diff <= tol * max_w.max(1.0);
-        if converged {
-            if active_only {
-                // Verify KKT over all coordinates; switch back to full sweep if any inactive enters.
-                active_only = false;
-                let mut kkt_ok = true;
-                for j in 0..p {
-                    if active[j] {
-                        continue;
-                    }
-                    let denom = g[j * p + j] + l2;
-                    if denom <= 1e-18 {
-                        continue;
-                    }
-                    let new_w = soft_threshold(grad[j], l1, positive) / denom;
-                    if new_w.abs() > tol * max_w.max(1.0) {
-                        active[j] = true;
-                        kkt_ok = false;
-                    }
-                }
-                if kkt_ok {
-                    break;
-                }
-            } else {
-                // Full sweep converged; done!
-                break;
-            }
-        } else if !active_only {
-            for j in 0..p {
-                active[j] = w[j] != 0.0;
-            }
-            if active.iter().any(|&a| a) {
-                active_only = true;
-            }
-        }
-    }
-
-    let intercept = if fit_intercept {
-        my - mx.iter().zip(w.iter()).map(|(&m, &wi)| m * wi).sum::<f64>()
+    let lambda = l1 + l2;
+    let alpha = if lambda > 0.0 {
+        (l1 / lambda).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    Ok((w.to_vec(), intercept))
+    let cd_cfg = CoordinateDescentConfig {
+        alpha,
+        fit_intercept,
+        non_negative: positive,
+        max_iter,
+        tol,
+        penalty_factors: None,
+    };
+    let res = solve_elastic_net_gram_cd(&so_gram, lambda, Some(w), &cd_cfg).map_err(|err| {
+        StratError::FitInput {
+            detail: format!("elastic net gram CD solve failed: {err}"),
+        }
+    })?;
+    w.copy_from_slice(&res.coef);
+    Ok((res.coef, res.intercept))
 }
 
 #[derive(Debug, Clone)]
@@ -678,7 +651,7 @@ pub struct LinearWindowFit {
 fn default_lasso_alphas(gram: &GramStats, l1_ratio: f64, fit_intercept: bool) -> Vec<f64> {
     let inv_n = 1.0 / (gram.n.max(1) as f64);
     let c = if fit_intercept {
-        gram.centered_unnormalized().1
+        gram.centered_xty()
     } else {
         gram.xty.clone()
     };
@@ -970,20 +943,26 @@ pub fn fit_linear_window(
             } else {
                 let mut mse_sum = vec![0.0; grid.len()];
                 let mut mse_cnt = vec![0usize; grid.len()];
+                let cd_cfg = CoordinateDescentConfig {
+                    alpha: l1_ratio,
+                    fit_intercept: cfg.fit_intercept,
+                    non_negative: cfg.positive,
+                    max_iter: cfg.max_iter,
+                    tol: cfg.tol,
+                    penalty_factors: None,
+                };
                 for (tr, va) in &valid_folds {
-                    let mut warm_w = vec![0.0; p];
-                    for (idx, &alpha) in grid.iter().enumerate() {
-                        if let Ok((w, b)) = solve_cd_gram(
-                            tr,
-                            alpha * l1_ratio,
-                            alpha * (1.0 - l1_ratio),
-                            cfg.fit_intercept,
-                            cfg.positive,
-                            &mut warm_w,
-                            cfg.tol,
-                            cfg.max_iter,
-                        ) {
-                            let mse = va.mse(&w, b);
+                    let (g_mat, c_vec, mx_opt, my_opt) = tr.to_so_gram_buffers(cfg.fit_intercept);
+                    let so_gram = GramSufficientStats {
+                        xtx: g_mat.as_ref(),
+                        xty: &c_vec,
+                        n: tr.n,
+                        x_mean: mx_opt.as_deref(),
+                        y_mean: my_opt,
+                    };
+                    if let Ok(path) = solve_elastic_net_gram_path(&so_gram, &grid, &cd_cfg) {
+                        for (idx, res) in path.iter().enumerate() {
+                            let mse = va.mse(&res.coef, res.intercept);
                             if mse.is_finite() {
                                 mse_sum[idx] += mse;
                                 mse_cnt[idx] += 1;

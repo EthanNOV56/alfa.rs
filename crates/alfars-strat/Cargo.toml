@@ -6,20 +6,22 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "Purged walk-forward linear models, causal online experts, signal synthesis, and LightGBM C-API modeling for alfa.rs."
-keywords = ["quantitative-finance", "machine-learning", "lightgbm", "walk-forward", "alpha"]
+description = "Purged walk-forward linear models, causal online experts, signal synthesis, and pure-Rust ArborSum GBDT modeling for alfa.rs."
+keywords = ["quantitative-finance", "machine-learning", "gbdt", "arborsum", "walk-forward"]
 categories = ["finance", "science", "algorithms"]
 
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-expr.workspace = true
-lightgbm3.workspace = true
-lightgbm3-sys.workspace = true
-nalgebra.workspace = true
+arborsum-core.workspace = true
+arborsum-gbdt.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-reg.workspace = true
 so-stats.workspace = true
 
 [lints]

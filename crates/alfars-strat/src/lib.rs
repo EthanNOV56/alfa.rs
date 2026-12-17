@@ -1,8 +1,8 @@
 //! Strategy & signal synthesis layer: pure-compute walk-forward linear models,
-//! online Hedge experts, stateless preview blending, and native LightGBM C-API
-//! integration (`ADR-011`, zero L1 production dependencies, zero disk I/O).
+//! online Hedge experts, stateless preview blending, and pure-Rust ArborSum GBDT
+//! modeling (`ADR-011`, zero L1 production dependencies, zero `unsafe`, zero disk I/O).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(
@@ -31,9 +31,9 @@ mod tests;
 pub use error::{StratError, StratStage};
 pub use lgbm::FeatureColumnSource;
 pub use lgbm::booster::{
-    FittedLgbmPredictor, NativeLgbmFit, ResearchLgbmFit, fit_native_columns, fit_predict_research,
+    FEATURE_BLOCK_ROWS, FittedLgbmPredictor, NativeLgbmFit, ResearchLgbmFit, fit_native_columns,
+    fit_predict_research, training_allocation,
 };
-pub use lgbm::ffi::{FEATURE_BLOCK_ROWS, training_allocation};
 pub use lgbm::params::{
     LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, ParsedMonotoneConstraints, ResearchLgbmParams,
     json_lgbm_params_to_string_map, monotone_to_json_value, native_lightgbm_parameters,

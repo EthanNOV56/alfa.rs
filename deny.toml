@@ -90,6 +90,8 @@ deny = [
     { crate = "ansi_term", reason = "Unmaintained (RUSTSEC-2021-0139)." },
     { crate = "md-5", reason = "Cryptographically broken hash; use `sha2`." },
     { crate = "sha-1", reason = "Cryptographically broken hash; use `sha2`." },
+    { crate = "lightgbm3", reason = "Replaced by pure-Rust `arborsum-core` / `arborsum-gbdt` (zero C++/CMake/unsafe FFI)." },
+    { crate = "lightgbm3-sys", reason = "Replaced by pure-Rust `arborsum-core` / `arborsum-gbdt` (zero C++/CMake/unsafe FFI)." },
 ]
 
 # ---------------------------------------------------------------------------

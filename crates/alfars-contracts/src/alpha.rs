@@ -4,7 +4,7 @@ pub mod signal {
     //! Shared L0 signal contract DTOs (`SignalCtx`, `SignalValues`, `InfoSet`, `SignalHealth`,
     //! `SignalError`, `Signal`, `SignalMapping`, `MappingShape`, `SignConvention`,
     //! `SignalArtifactRef`) sunk from `alfars-strat` so downstream crates like `alfars-book`
-    //! consume signals without depending on `alfars-strat` or `lightgbm3`.
+    //! consume signals without depending on `alfars-strat` or `arborsum-gbdt`.
 
     use std::fmt;
 

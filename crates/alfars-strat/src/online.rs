@@ -12,7 +12,6 @@
 
 use alfars_contracts::market::missing::MissingReason;
 use serde::{Deserialize, Serialize};
-use so_stats::TieMethod;
 
 use crate::error::StratError;
 use crate::preprocess::{
@@ -356,29 +355,10 @@ pub fn build_expert_planes(
 }
 
 fn spearman_rank_ic(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    let m = xs.len();
-    if m < 2 || ys.len() != m {
+    if xs.len() < 2 || ys.len() != xs.len() {
         return None;
     }
-    let rx = so_stats::rank_data(xs, TieMethod::Average).ok()?;
-    let ry = so_stats::rank_data(ys, TieMethod::Average).ok()?;
-    let mf = m as f64;
-    let mx = rx.iter().sum::<f64>() / mf;
-    let my = ry.iter().sum::<f64>() / mf;
-    let mut cov = 0.0;
-    let mut vx = 0.0;
-    let mut vy = 0.0;
-    for (&a, &b) in rx.iter().zip(&ry) {
-        let da = a - mx;
-        let db = b - my;
-        cov += da * db;
-        vx += da * da;
-        vy += db * db;
-    }
-    if vx <= 1e-18 || vy <= 1e-18 {
-        return None;
-    }
-    Some((cov / (vx * vy).sqrt()).clamp(-1.0, 1.0))
+    so_stats::spearman_corr(xs, ys).ok()
 }
 
 fn softmax_in_place(logits: &[f64], out: &mut [f64]) {

@@ -35,8 +35,10 @@ fn core_stats_public_api_contract() {
     let base = [1.0, 2.0, 4.0, 8.0];
     let tiny = [1e-14, 2e-14, 4e-14, 8e-14];
     assert_eq!(average_ranks(&base), average_ranks(&tiny));
-    assert_eq!(rank_ic(&base, &[10.0, 20.0, 30.0, 40.0]), Some(1.0));
-    assert_eq!(rank_ic(&tiny, &[10.0, 20.0, 30.0, 40.0]), Some(1.0));
+    let ic_base = rank_ic(&base, &[10.0, 20.0, 30.0, 40.0]).expect("base rank_ic");
+    let ic_tiny = rank_ic(&tiny, &[10.0, 20.0, 30.0, 40.0]).expect("tiny rank_ic");
+    assert!((ic_base - 1.0).abs() <= 1e-15);
+    assert_eq!(ic_base.to_bits(), ic_tiny.to_bits());
 
     let r = pearson_corr(&[1.0, f64::NAN, 2.0, 3.0], &[2.0, 99.0, 4.0, 6.0]).expect("pearson");
     assert!((r - 1.0).abs() < 1e-15);

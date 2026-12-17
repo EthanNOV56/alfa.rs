@@ -117,6 +117,10 @@ def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     heavy = arch["heavy_deps"]
     assert len(heavy) == 19
     assert heavy["libm"] == ["alfars-finmath"]
+    assert heavy["arborsum-core"] == ["alfars-strat"]
+    assert heavy["arborsum-gbdt"] == ["alfars-strat"]
+    assert "lightgbm3" not in heavy
+    assert "lightgbm3-sys" not in heavy
     assert heavy["windows-permissions"] == ["alfars-persistence"]
     assert heavy["winsafe"] == ["alfars-persistence"]
     assert heavy["lz4"] == ["alfars-persistence"]
@@ -135,8 +139,9 @@ def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     assert cp.scan_zero_legacy(REPO_ROOT, cfg) == []
 
     assert "crates/alfars-mine/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
+    assert "crates/alfars-strat/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
     assert "crates/alfars-mine/src/gpu_similarity.rs" not in cfg["unsafe_audit"]["allowed_files"]
-    assert "crates/alfars-strat/src/lgbm/ffi.rs" in cfg["unsafe_audit"]["allowed_files"]
+    assert "crates/alfars-strat/src/lgbm/ffi.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/model/gbdt_blocks.rs" not in cfg["unsafe_audit"]["allowed_files"]
     for cli_bin in (
         "crates/alfars-cli/src/bin/alfars.rs",

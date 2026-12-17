@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use alfars_risk::{portfolio_variance, portfolio_vol, risk_contributions};
-use nalgebra::{DMatrix, DVector};
+use so_linalg::{CholeskySolver, Par, col_ref_from_slice, mat_ref_row_major};
 
 use crate::error::FeasibilityError;
 
@@ -271,14 +271,21 @@ pub fn solve_risk_budget(
             }
             neg_g.push(bi / yi - syi);
         }
-        let h_mat = DMatrix::from_row_slice(m, m, &h_data);
-        let Some(chol) = h_mat.cholesky() else {
+        let Ok(h_ref) = mat_ref_row_major(&h_data, m, m) else {
             newton_failed = true;
             total_iters = iter;
             break;
         };
-        let rhs = DVector::from_column_slice(&neg_g);
-        let dy = chol.solve(&rhs);
+        let Ok(chol) = CholeskySolver::factor_with_par(h_ref, Par::Seq) else {
+            newton_failed = true;
+            total_iters = iter;
+            break;
+        };
+        let Ok(dy) = chol.solve(col_ref_from_slice(&neg_g)) else {
+            newton_failed = true;
+            total_iters = iter;
+            break;
+        };
         if dy.iter().any(|v| !v.is_finite()) {
             newton_failed = true;
             total_iters = iter;

@@ -1,9 +1,54 @@
 //! Symmetric matrix spectral regularization, conditioning, and effective rank (`spectral`; ADR-012).
 //!
 //! Pure-compute kernels operating on flat row-major square `dim x dim` slices via
-//! `nalgebra::SymmetricEigen`. Depends strictly on `crate::error::RiskError` and `nalgebra`.
+//! `so-linalg` (`SymEigSolver` and `CholeskySolver`). Depends strictly on
+//! `crate::error::RiskError` and `so-linalg`.
+
+use so_linalg::{CholeskySolver, Mat, Par, SymEigSolver, mat_from_row_major};
 
 use crate::error::RiskError;
+
+#[inline]
+fn exact_pow2_scale(v: f64) -> f64 {
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let highest_bit = 63 - v.to_bits().leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+/// Power-of-two equilibrated sequential symmetric eigendecomposition returning
+/// `(scale, SymEigSolver)` where true eigenvalues equal `scale * solver.eigenvalues()[k]`.
+fn sym_eig_seq_scaled(
+    matrix: &[f64],
+    dim: usize,
+    op: &str,
+) -> Result<(f64, SymEigSolver), RiskError> {
+    let mut max_abs = 0.0_f64;
+    for &v in matrix {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let scale = if max_abs > 0.0 && !(1e-150..=1e150).contains(&max_abs) {
+        exact_pow2_scale(max_abs)
+    } else {
+        1.0
+    };
+    let mat = if scale == 1.0 {
+        mat_from_row_major(matrix, dim, dim).map_err(|err| {
+            RiskError::ComputationFailed(format!("{op} matrix build failed: {err}"))
+        })?
+    } else {
+        Mat::from_fn(dim, dim, |i, j| matrix[i * dim + j] / scale)
+    };
+    let eig = SymEigSolver::factor_with_par(mat.as_ref(), Par::Seq).map_err(|err| {
+        RiskError::ComputationFailed(format!("{op} eigendecomposition failed: {err}"))
+    })?;
+    Ok((scale, eig))
+}
 
 fn validate_square(matrix: &[f64], dim: usize, op: &str) -> Result<(), RiskError> {
     let expected = dim
@@ -109,23 +154,24 @@ pub fn project_psd_in_place(
             let conservative_floor = rel_upper.max(abs_floor);
             let margin = 1e-12 * gershgorin_max.max(1.0);
             let shift = conservative_floor + margin;
-            if shift.is_finite() {
-                let mut shifted = nalgebra::DMatrix::from_row_slice(dim, dim, matrix);
+            if shift.is_finite()
+                && let Ok(mut shifted) = mat_from_row_major(matrix, dim, dim)
+            {
                 for i in 0..dim {
                     shifted[(i, i)] -= shift;
                 }
-                if nalgebra::Cholesky::new(shifted).is_some() {
+                if CholeskySolver::factor_with_par(shifted.as_ref(), Par::Seq).is_ok() {
                     return Ok(());
                 }
             }
         }
     }
 
-    let mat = nalgebra::DMatrix::from_row_slice(dim, dim, matrix);
-    let eig = mat.symmetric_eigen();
+    let (scale, eig) = sym_eig_seq_scaled(matrix, dim, "project_psd_in_place")?;
     let mut min_eig = f64::INFINITY;
     let mut max_eig = f64::NEG_INFINITY;
-    for &lam in eig.eigenvalues.iter() {
+    for &raw_lam in eig.eigenvalues() {
+        let lam = raw_lam * scale;
         if !lam.is_finite() {
             return Err(RiskError::ComputationFailed(
                 "project_psd_in_place eigendecomposition produced non-finite eigenvalue".into(),
@@ -147,15 +193,15 @@ pub fn project_psd_in_place(
 
     // Build row-major scaled eigenvector rows `w[k, i] = sqrt(max(lam_k, eff_floor)) * V[i, k]`
     // so reconstruction `W^T W` executes as contiguous unit-stride FMA updates.
-    let vecs = &eig.eigenvectors;
+    let vecs = eig.eigenvectors();
     let mut scaled_vecs = vec![0.0_f64; dim * dim];
-    for (k, (&lam, row_dst)) in eig
-        .eigenvalues
+    for (k, (&raw_lam, row_dst)) in eig
+        .eigenvalues()
         .iter()
         .zip(scaled_vecs.chunks_exact_mut(dim))
         .enumerate()
     {
-        let root = lam.max(eff_floor).sqrt();
+        let root = (raw_lam * scale).max(eff_floor).sqrt();
         for (i, slot) in row_dst.iter_mut().enumerate() {
             *slot = vecs[(i, k)] * root;
         }
@@ -202,11 +248,11 @@ pub fn condition_number(matrix: &[f64], dim: usize) -> Result<Option<f64>, RiskE
     }
 
     let sym = symmetrized_copy(matrix, dim);
-    let mat = nalgebra::DMatrix::from_row_slice(dim, dim, &sym);
-    let eig = mat.symmetric_eigen();
+    let (scale, eig) = sym_eig_seq_scaled(&sym, dim, "condition_number")?;
     let mut max_abs = 0.0_f64;
     let mut min_abs = f64::INFINITY;
-    for &lam in eig.eigenvalues.iter() {
+    for &raw_lam in eig.eigenvalues() {
+        let lam = raw_lam * scale;
         if !lam.is_finite() {
             return Err(RiskError::ComputationFailed(
                 "condition_number eigendecomposition produced non-finite eigenvalue".into(),
@@ -264,10 +310,9 @@ pub fn effective_rank_eigen(matrix: &[f64], dim: usize) -> Result<f64, RiskError
     }
 
     let sym = symmetrized_copy(matrix, dim);
-    let mat = nalgebra::DMatrix::from_row_slice(dim, dim, &sym);
-    let eig = mat.symmetric_eigen();
+    let (_scale, eig) = sym_eig_seq_scaled(&sym, dim, "effective_rank_eigen")?;
     let mut max_pos = 0.0_f64;
-    for &lam in eig.eigenvalues.iter() {
+    for &lam in eig.eigenvalues() {
         if !lam.is_finite() {
             return Err(RiskError::ComputationFailed(
                 "effective_rank_eigen eigendecomposition produced non-finite eigenvalue".into(),
@@ -283,7 +328,7 @@ pub fn effective_rank_eigen(matrix: &[f64], dim: usize) -> Result<f64, RiskError
 
     let mut sum_u = 0.0_f64;
     let mut sum_u2 = 0.0_f64;
-    for &lam in eig.eigenvalues.iter() {
+    for &lam in eig.eigenvalues() {
         if lam > 0.0 {
             let u = lam / max_pos;
             sum_u += u;
@@ -329,9 +374,13 @@ mod tests {
                 assert_eq!(indef[i * 3 + j], indef[j * 3 + i], "bitwise symmetry");
             }
         }
-        let eig = nalgebra::DMatrix::from_row_slice(3, 3, &indef).symmetric_eigen();
+        let eig = SymEigSolver::factor_with_par(
+            mat_from_row_major(&indef, 3, 3).unwrap().as_ref(),
+            Par::Seq,
+        )
+        .unwrap();
         let min_lam = eig
-            .eigenvalues
+            .eigenvalues()
             .iter()
             .copied()
             .fold(f64::INFINITY, f64::min);

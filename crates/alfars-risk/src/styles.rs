@@ -1,7 +1,7 @@
 //! Cross-sectional style-factor modeling domain (`styles::{preprocess, descriptors, pure_portfolios}`; ADR-012).
 //!
 //! Strictly orthogonal to `cov` (`styles _|_ cov`); depends only on `crate::error::RiskError`,
-//! L0 `alfars-core`/`alfars-contracts`, `nalgebra`, and `serde`.
+//! L0 `alfars-core`/`alfars-contracts`, `so-linalg`, and `serde`.
 
 use std::io::Write as _;
 

@@ -3,10 +3,11 @@
 use alfars_contracts::market::data_views::DailyReturnView;
 use alfars_core::codec::canonical_json::Sha256Sink;
 use alfars_core::time::Timestamp;
+use so_linalg::mat_ref_row_major;
 
 use super::{
-    LedoitWolfDeclaration, center_and_row_stats, compact_lw_workspace_bytes, compute_lw_shrinkage,
-    finish_hex, hash_bytes, hash_str, producer_code_hash, validate_lw_return_view,
+    LedoitWolfDeclaration, center_rows_row_major, compact_lw_workspace_bytes, finish_hex,
+    hash_bytes, hash_str, is_isotropic_centered, producer_code_hash, validate_lw_return_view,
 };
 use crate::error::RiskError;
 
@@ -188,26 +189,30 @@ pub fn compact_ledoit_wolf_from_view(
         )));
     }
     let (t, n) = validate_lw_return_view(declaration, input, as_of)?;
-    let stats = center_and_row_stats(input.values(), t, n);
-    let t_f = t as f64;
-    let mut delta_raw = 0.0_f64;
-    for r in 0..t {
-        let row_r = &stats.centered[r * n..(r + 1) * n];
-        for s in r..t {
-            let row_s = &stats.centered[s * n..(s + 1) * n];
-            let dot = row_r.iter().zip(row_s).map(|(a, b)| a * b).sum::<f64>() / t_f;
-            delta_raw += if r == s { dot * dot } else { 2.0 * dot * dot };
-        }
-    }
-    let shrinkage = compute_lw_shrinkage(&stats, delta_raw)?;
+    let x_ref = mat_ref_row_major(input.values(), t, n).map_err(|err| {
+        RiskError::ComputationFailed(format!("compact Ledoit-Wolf matrix view failed: {err}"))
+    })?;
+    let lw = so_multivar::ledoit_wolf_cov_low_rank(x_ref).map_err(|err| {
+        RiskError::ComputationFailed(format!("compact Ledoit-Wolf failed: {err}"))
+    })?;
+    let centered = center_rows_row_major(input.values(), t, n);
+    let shrinkage = if lw.shrinkage == 1.0
+        && (n == 1
+            || lw.target_scale == 0.0
+            || is_isotropic_centered(&centered, t, n, lw.target_scale))
+    {
+        0.0
+    } else {
+        lw.shrinkage
+    };
     let mut owner = CompactCovarianceView {
         at: as_of,
         asset_keys: input.asset_keys().to_vec(),
         declaration: declaration.clone(),
-        centered: stats.centered,
+        centered,
         rows: t,
         shrinkage,
-        target: stats.mu,
+        target: lw.target_scale,
         input_fingerprint: input.fingerprint().to_string(),
         producer: producer_code_hash()?,
         version: String::new(),

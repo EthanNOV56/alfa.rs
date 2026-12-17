@@ -1,16 +1,22 @@
-//! Pure safe Rust LightGBM booster training and prediction over row-major slices and
-//! `FeatureColumnSource` (zero `unsafe`, zero CR-082 warehouse deps).
+//! Pure safe Rust ArborSum GBDT booster training, 2-pass streaming quantization, and
+//! LightGBM `.txt` serialization/prediction over row-major slices and `FeatureColumnSource`
+//! (100% `#![forbid(unsafe_code)]`, zero C/C++ FFI, zero CR-082 warehouse deps).
 
 use std::ops::Range;
 
-use lightgbm3::{Booster, Dataset, ImportanceType};
+use arborsum_core::{
+    FeatureKind, RowBlockView, RowMajorView, StreamingRowBlockBuilder, ThreadPool, TreeEnsemble,
+};
+use arborsum_gbdt::{FitOptions, GbdtBooster};
 
 use super::FeatureColumnSource;
-use super::ffi::{FEATURE_BLOCK_ROWS, train_columns_raw};
 use super::params::{
     LgbmTrainingDecl, ResearchLgbmParams, is_multiclass_objective, native_lightgbm_parameters,
 };
-use crate::error::StratError;
+use crate::error::{StratError, StratStage};
+
+/// Row block size used for bounded 2-pass streaming quantization and block prediction.
+pub const FEATURE_BLOCK_ROWS: usize = 4096;
 
 fn invalid(detail: impl Into<String>) -> StratError {
     StratError::InvalidRequest {
@@ -20,13 +26,13 @@ fn invalid(detail: impl Into<String>) -> StratError {
 
 fn model_error(context: &str, error: impl std::fmt::Display) -> StratError {
     StratError::Model {
-        detail: format!("native LightGBM {context} failed: {error}"),
+        detail: format!("pure-Rust GBDT {context} failed: {error}"),
     }
 }
 
 fn validate_predict_shape(
     n_rows: usize,
-    n_classes: i32,
+    n_classes: usize,
     context: &str,
 ) -> Result<usize, StratError> {
     if n_rows == 0 || n_rows > i32::MAX as usize {
@@ -35,29 +41,55 @@ fn validate_predict_shape(
             i32::MAX
         )));
     }
-    let classes = usize::try_from(n_classes)
-        .ok()
-        .filter(|&k| k > 0)
-        .ok_or_else(|| invalid(format!("{context} class count {n_classes} must be > 0")))?;
+    if n_classes == 0 {
+        return Err(invalid(format!(
+            "{context} class count {n_classes} must be > 0"
+        )));
+    }
     let total = n_rows
-        .checked_mul(classes)
+        .checked_mul(n_classes)
         .ok_or_else(|| invalid(format!("{context} output size overflow")))?;
     if total > i64::MAX as usize {
         return Err(invalid(format!("{context} output size exceeds i64::MAX")));
     }
-    Ok(classes)
+    Ok(n_classes)
 }
 
-/// Restored once for bounded, read-only fitted-period prediction blocks.
+/// Conservative checked memory budget estimate (in logical bytes) for bounded 2-pass
+/// streaming GBDT training over `rows x features` with a histogram workspace hint.
+pub fn training_allocation(rows: usize, features: usize, histogram_mb: usize) -> Option<usize> {
+    if rows > i32::MAX as usize || features == 0 || features > i32::MAX as usize {
+        return None;
+    }
+    let bins = rows.checked_mul(features)?.checked_mul(4)?;
+    let sample = rows
+        .min(200_000)
+        .checked_mul(features)?
+        .checked_mul(12)?
+        .checked_add(features.checked_mul(80)?)?
+        .checked_add(rows.min(200_000).checked_mul(12)?)?;
+    let blocks = FEATURE_BLOCK_ROWS
+        .checked_mul(features)?
+        .checked_mul(8)?
+        .checked_add(FEATURE_BLOCK_ROWS * 32 + 64 * 1024)?;
+    let learner = rows
+        .checked_mul(128)?
+        .checked_add(histogram_mb.checked_mul(1024 * 1024)?)?;
+    bins.checked_add(sample.max(blocks).max(learner))?
+        .checked_add(rows.checked_mul(12)?)
+        .and_then(|owned| owned.checked_add(features.checked_mul(8)?))
+}
+
+/// Restored once from LightGBM v4 `.txt` model bytes for bounded, read-only prediction blocks.
 pub struct FittedLgbmPredictor {
-    booster: Booster,
+    ensemble: TreeEnsemble,
     features: usize,
 }
 
 impl FittedLgbmPredictor {
     pub fn model_text(&self) -> Result<String, StratError> {
-        self.booster
-            .save_string()
+        self.ensemble
+            .to_lightgbm_text()
             .map_err(|error| model_error("model serialization", error))
     }
 
@@ -67,12 +99,12 @@ impl FittedLgbmPredictor {
         }
         let description = std::str::from_utf8(model_bytes)
             .map_err(|error| model_error("model UTF-8 decode", error))?;
-        let booster = Booster::from_string(description)
+        let ensemble = TreeEnsemble::from_lightgbm_text(description)
             .map_err(|error| model_error("model restore", error))?;
-        if features == 0 || usize::try_from(booster.num_features()).ok() != Some(features) {
+        if features == 0 || ensemble.n_features() != features {
             return Err(invalid("fitted model feature count mismatch"));
         }
-        Ok(Self { booster, features })
+        Ok(Self { ensemble, features })
     }
 
     pub fn predict(&self, values: &[f64]) -> Result<Vec<f64>, StratError> {
@@ -80,27 +112,23 @@ impl FittedLgbmPredictor {
             return Err(invalid("fitted prediction block shape is invalid"));
         }
         let n_rows = values.len() / self.features;
-        let _ = validate_predict_shape(n_rows, self.booster.num_classes(), "fitted prediction")?;
-        let predictions = self
-            .booster
-            .predict_with_params(
-                values,
-                i32::try_from(self.features).map_err(|_| invalid("feature count exceeds i32"))?,
-                true,
-                "num_threads=1",
-            )
+        let n_outputs =
+            validate_predict_shape(n_rows, self.ensemble.num_outputs(), "fitted prediction")?;
+        let view = RowMajorView::try_new(values, n_rows, self.features)
+            .map_err(|error| model_error("fitted prediction view", error))?;
+        let pool = ThreadPool::new(1).map_err(|error| model_error("thread pool", error))?;
+        let mut predictions = vec![0.0_f64; n_rows * n_outputs];
+        self.ensemble
+            .predict_row_major_f64_into(view, false, &mut predictions, &pool)
             .map_err(|error| model_error("fitted prediction", error))?;
-        if predictions.len() == n_rows {
+        if n_outputs == 1 {
             if predictions.iter().any(|value| !value.is_finite()) {
                 return Err(invalid("fitted predictions have non-finite values"));
             }
             return Ok(predictions);
         }
-        if n_rows > 0 && predictions.len().is_multiple_of(n_rows) {
-            let k = predictions.len() / n_rows;
-            if k >= 3 {
-                return reduce_multiclass_probs(&predictions, n_rows, k);
-            }
+        if n_outputs >= 3 {
+            return reduce_multiclass_probs(&predictions, n_rows, n_outputs);
         }
         Err(invalid("fitted predictions have invalid shape or values"))
     }
@@ -120,7 +148,7 @@ fn reduce_multiclass_probs(
     if raw.len() != expected || raw.iter().any(|value| !value.is_finite()) {
         return Err(StratError::Model {
             detail: format!(
-                "native LightGBM multiclass predictions are invalid (len={}, expected={expected})",
+                "pure-Rust GBDT multiclass predictions are invalid (len={}, expected={expected})",
                 raw.len()
             ),
         });
@@ -192,7 +220,8 @@ pub struct ResearchLgbmFit {
     pub feature_importance: Vec<f64>,
 }
 
-/// Fast research LightGBM fit + predict without redundant save/reload/re-predict.
+/// Fast research GBDT fit + predict backed by pure-Rust `arborsum-gbdt` without redundant
+/// save/reload/re-predict.
 pub fn fit_predict_research(
     params: &ResearchLgbmParams,
     training_features: &[f64],
@@ -256,15 +285,28 @@ pub fn fit_predict_research(
     };
     let train_labels = mapped_labels.as_deref().unwrap_or(labels);
 
-    let width = i32::try_from(feature_count).map_err(|_| invalid("feature count exceeds i32"))?;
-    let dataset = Dataset::from_slice(training_features, train_labels, width, true)
-        .map_err(|error| model_error("Dataset construction", error))?;
-    let json = params.to_booster_json();
-    let booster = Booster::train(dataset, &json).map_err(|error| model_error("training", error))?;
-    let pred_params = format!("num_threads={}", params.num_threads);
-    let _ = validate_predict_shape(n_inf_rows, booster.num_classes(), "inference prediction")?;
-    let raw_predictions = booster
-        .predict_with_params(inference_features, width, true, &pred_params)
+    let cfg = params.to_boosting_config()?;
+    let pool = ThreadPool::from_config(&cfg.parallelism)
+        .map_err(|error| model_error("thread pool", error))?;
+    let booster = GbdtBooster::new(cfg).map_err(|error| model_error("configuration", error))?;
+    let train_view = RowMajorView::try_new(training_features, train_labels.len(), feature_count)
+        .map_err(|error| model_error("training view", error))?;
+    let model = booster
+        .fit_block_with_pool(
+            RowBlockView::from(train_view),
+            train_labels,
+            FitOptions::default(),
+            &pool,
+        )
+        .map_err(|error| model_error("training", error))?;
+
+    let n_outputs =
+        validate_predict_shape(n_inf_rows, model.num_outputs(), "inference prediction")?;
+    let inf_view = RowMajorView::try_new(inference_features, n_inf_rows, feature_count)
+        .map_err(|error| model_error("inference view", error))?;
+    let mut raw_predictions = vec![0.0_f64; n_inf_rows * n_outputs];
+    model
+        .predict_row_major_f64_into(inf_view, &mut raw_predictions, &pool)
         .map_err(|error| model_error("prediction", error))?;
     let predictions = if let Some(k) = multiclass_k {
         reduce_multiclass_probs(&raw_predictions, n_inf_rows, k)?
@@ -273,26 +315,31 @@ pub fn fit_predict_research(
             || raw_predictions.iter().any(|value| !value.is_finite())
         {
             return Err(StratError::Model {
-                detail: "native LightGBM predictions are invalid".into(),
+                detail: "pure-Rust GBDT predictions are invalid".into(),
             });
         }
         raw_predictions
     };
+
     let fitted_predictions = if let Some(fit_x) = fitted_features {
         if fit_x.is_empty() {
             Some(Vec::new())
         } else {
             let n_fit_rows = fit_x.len() / feature_count;
-            let _ = validate_predict_shape(n_fit_rows, booster.num_classes(), "fitted prediction")?;
-            let raw_fp = booster
-                .predict_with_params(fit_x, width, true, &pred_params)
+            let fit_outputs =
+                validate_predict_shape(n_fit_rows, model.num_outputs(), "fitted prediction")?;
+            let fit_view = RowMajorView::try_new(fit_x, n_fit_rows, feature_count)
+                .map_err(|error| model_error("fitted view", error))?;
+            let mut raw_fp = vec![0.0_f64; n_fit_rows * fit_outputs];
+            model
+                .predict_row_major_f64_into(fit_view, &mut raw_fp, &pool)
                 .map_err(|error| model_error("fitted prediction", error))?;
             let fp = if let Some(k) = multiclass_k {
                 reduce_multiclass_probs(&raw_fp, n_fit_rows, k)?
             } else {
                 if raw_fp.len() != n_fit_rows || !raw_fp.iter().all(|value| value.is_finite()) {
                     return Err(StratError::Model {
-                        detail: "native LightGBM fitted predictions are invalid".into(),
+                        detail: "pure-Rust GBDT fitted predictions are invalid".into(),
                     });
                 }
                 raw_fp
@@ -302,23 +349,30 @@ pub fn fit_predict_research(
     } else {
         None
     };
+
     let model_text = if params.include_model_text {
-        booster
-            .save_string()
-            .map_err(|error| model_error("model serialization", error))?
+        let text = model
+            .to_lightgbm_text()
+            .map_err(|error| model_error("model serialization", error))?;
+        if text.as_bytes().contains(&0) {
+            return Err(StratError::Model {
+                detail: "pure-Rust GBDT serialized model contains embedded NUL".into(),
+            });
+        }
+        text
     } else {
         String::new()
     };
-    let feature_importance = booster
-        .feature_importance(ImportanceType::Gain)
-        .map_err(|error| model_error("feature importance", error))?;
+
+    let feature_importance = model.feature_importance_gain().to_vec();
     if feature_importance.len() != feature_count
         || feature_importance.iter().any(|value| !value.is_finite())
     {
         return Err(StratError::Model {
-            detail: "native LightGBM importance shape is invalid".into(),
+            detail: "pure-Rust GBDT importance shape is invalid".into(),
         });
     }
+
     Ok(ResearchLgbmFit {
         predictions,
         fitted_predictions,
@@ -327,8 +381,32 @@ pub fn fit_predict_research(
     })
 }
 
-/// Column-streamed native LightGBM training + restart-verified block prediction over
-/// `FeatureColumnSource`.
+fn read_checked_block(
+    columns: &dyn FeatureColumnSource,
+    chunk: &[usize],
+    features: usize,
+) -> Result<Vec<f64>, StratError> {
+    let expected = chunk
+        .len()
+        .checked_mul(features)
+        .ok_or_else(|| StratError::Model {
+            detail: "bounded pure-Rust GBDT: block size overflow".into(),
+        })?;
+    let block = columns.read_rows(chunk)?;
+    if block.len() != expected {
+        return Err(StratError::Model {
+            detail: format!(
+                "bounded pure-Rust GBDT: read_rows returned {} values, expected {expected}",
+                block.len()
+            ),
+        });
+    }
+    Ok(block)
+}
+
+/// Bounded 2-pass streaming GBDT training + restart-verified block prediction over
+/// `FeatureColumnSource` using pure-Rust `arborsum-core` (`StreamingRowBlockBuilder` /
+/// `StreamingQuantizer`) and `arborsum-gbdt` (`GbdtBooster`).
 pub fn fit_native_columns(
     declaration: &LgbmTrainingDecl,
     columns: &dyn FeatureColumnSource,
@@ -338,13 +416,110 @@ pub fn fit_native_columns(
 ) -> Result<NativeLgbmFit, StratError> {
     columns.validate()?;
     native_lightgbm_parameters(declaration)?;
-    if inference.is_empty() || inference.end > columns.rows() {
+    let cfg = declaration.to_boosting_config()?;
+    let features = columns.features();
+    if features == 0 {
         return Err(StratError::Model {
-            detail: "bounded native LightGBM: empty or out-of-bounds inference range".into(),
+            detail: "bounded pure-Rust GBDT: feature count must be > 0".into(),
         });
     }
-    let (model_bytes, feature_importance) = train_columns_raw(declaration, columns, rows, labels)?;
-    let features = feature_importance.len();
+    let total_rows = columns.rows();
+    if rows.is_empty()
+        || rows.len() > i32::MAX as usize
+        || labels.len() != rows.len()
+        || labels.iter().any(|v| !v.is_finite())
+        || rows.last().is_some_and(|row| *row >= total_rows)
+        || rows.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(StratError::Model {
+            detail: "bounded pure-Rust GBDT: training row/label shape, order or values are invalid"
+                .into(),
+        });
+    }
+    if inference.is_empty() || inference.end > total_rows {
+        return Err(StratError::Model {
+            detail: "bounded pure-Rust GBDT: empty or out-of-bounds inference range".into(),
+        });
+    }
+
+    let pool = ThreadPool::from_config(&cfg.parallelism)
+        .map_err(|error| model_error("thread pool", error))?;
+    let mut builder = StreamingRowBlockBuilder::try_new(
+        vec![FeatureKind::Numerical; features],
+        cfg.binning,
+        cfg.determinism,
+    )
+    .map_err(|error| model_error("streaming pass-1 init", error))?;
+
+    for chunk in rows.chunks(FEATURE_BLOCK_ROWS) {
+        let block = read_checked_block(columns, chunk, features)?;
+        let view = RowMajorView::try_new(&block, chunk.len(), features)
+            .map_err(|error| model_error("streaming pass-1 view", error))?;
+        builder
+            .push_pass1(RowBlockView::from(view), &pool)
+            .map_err(|error| model_error("streaming pass-1 push", error))?;
+    }
+
+    let mut quantizer = builder
+        .finish_pass1(&pool)
+        .map_err(|error| model_error("streaming pass-1 finish", error))?;
+
+    for chunk in rows.chunks(FEATURE_BLOCK_ROWS) {
+        let block = read_checked_block(columns, chunk, features)?;
+        let view = RowMajorView::try_new(&block, chunk.len(), features)
+            .map_err(|error| model_error("streaming pass-2 view", error))?;
+        quantizer
+            .push_pass2(RowBlockView::from(view), &pool)
+            .map_err(|error| model_error("streaming pass-2 push", error))?;
+    }
+
+    let (dataset, mappers) = quantizer
+        .finish()
+        .map_err(|error| model_error("streaming pass-2 finish", error))?;
+
+    let booster = GbdtBooster::new(cfg).map_err(|error| model_error("configuration", error))?;
+    let model = booster
+        .fit_quantized_with_pool(&dataset, &mappers, labels, FitOptions::default(), &pool)
+        .map_err(|error| model_error("training", error))?;
+    drop(dataset);
+    drop(mappers);
+
+    if model.n_features() != features {
+        return Err(StratError::Model {
+            detail: "bounded pure-Rust GBDT: trained model feature count mismatch".into(),
+        });
+    }
+    let model_text = model
+        .to_lightgbm_text()
+        .map_err(|error| model_error("model serialization", error))?;
+    if model_text.is_empty() {
+        return Err(StratError::Model {
+            detail: "bounded pure-Rust GBDT: empty serialized model".into(),
+        });
+    }
+    if model_text.len() > declaration.max_model_bytes_per_window {
+        return Err(StratError::ResourceLimit {
+            requested: model_text.len() as u64,
+            limit: declaration.max_model_bytes_per_window as u64,
+            stage: StratStage::ModelPersistence,
+        });
+    }
+    let model_bytes = model_text.into_bytes();
+    if model_bytes.contains(&0) {
+        return Err(StratError::Model {
+            detail: "bounded pure-Rust GBDT: embedded model terminator".into(),
+        });
+    }
+    let feature_importance = model.feature_importance_gain().to_vec();
+    if feature_importance.len() != features
+        || feature_importance.iter().any(|value| !value.is_finite())
+    {
+        return Err(StratError::Model {
+            detail: "bounded pure-Rust GBDT: trained model importance is nonfinite".into(),
+        });
+    }
+    drop(model);
+
     let predictor = FittedLgbmPredictor::new(&model_bytes, features)?;
     let serialized = predictor.model_text()?;
     let restored = FittedLgbmPredictor::new(serialized.as_bytes(), features)?;
@@ -352,11 +527,11 @@ pub fn fit_native_columns(
     predictions
         .try_reserve_exact(inference.len())
         .map_err(|error| StratError::Model {
-            detail: format!("bounded native LightGBM: {error}"),
+            detail: format!("bounded pure-Rust GBDT: {error}"),
         })?;
     for begin in (inference.start..inference.end).step_by(FEATURE_BLOCK_ROWS) {
         let block_rows: Vec<_> = (begin..(begin + FEATURE_BLOCK_ROWS).min(inference.end)).collect();
-        let block = columns.read_rows(&block_rows)?;
+        let block = read_checked_block(columns, &block_rows, features)?;
         let result = predictor.predict(&block)?;
         let again = restored.predict(&block)?;
         if result
@@ -365,7 +540,7 @@ pub fn fit_native_columns(
             .any(|(a, b)| a.to_bits() != b.to_bits())
         {
             return Err(StratError::Model {
-                detail: "bounded native LightGBM: model/prediction restart mismatch".into(),
+                detail: "bounded pure-Rust GBDT: model/prediction restart mismatch".into(),
             });
         }
         predictions.extend(result);
@@ -468,27 +643,23 @@ mod tests {
             .flat_map(|row| [row as f64 / 80.0, (row % 5) as f64])
             .collect::<Vec<_>>();
         let labels = (0..80).map(|row| row as f32 / 80.0).collect::<Vec<_>>();
-        let dataset = Dataset::from_slice(&features, &labels, 2, true).unwrap();
-        let booster = Booster::train(
-            dataset,
-            &native_lightgbm_parameters(&declaration()).unwrap(),
-        )
-        .unwrap();
-        let predictions = booster
-            .predict_with_params(
-                &[f64::NAN, f64::NAN, 0.5, f64::NAN],
-                2,
-                true,
-                "num_threads=1",
-            )
-            .unwrap();
-        assert_eq!(predictions.len(), 2);
-        assert!(predictions.iter().all(|value| value.is_finite()));
-        let eligible = [f64::NAN, f64::NAN, 0.5, f64::NAN]
+        let mut params = ResearchLgbmParams::defaults(4);
+        params.include_model_text = true;
+        let query = [f64::NAN, f64::NAN, 0.5, f64::NAN];
+        let fit = fit_predict_research(&params, &features, &labels, &query, None, 2).unwrap();
+        assert_eq!(fit.predictions.len(), 2);
+        assert!(fit.predictions.iter().all(|value| value.is_finite()));
+        let restored = FittedLgbmPredictor::new(fit.model_text.as_bytes(), 2).unwrap();
+        let restored_preds = restored.predict(&query).unwrap();
+        for (a, b) in fit.predictions.iter().zip(&restored_preds) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let eligible = query
             .chunks_exact(2)
             .map(|row| row.iter().any(|value| value.is_finite()))
             .collect::<Vec<_>>();
-        let stored = predictions
+        let stored = fit
+            .predictions
             .into_iter()
             .zip(eligible)
             .map(|(value, eligible)| eligible.then_some(value))
@@ -530,6 +701,70 @@ mod tests {
         assert_eq!(research.feature_importance, bounded.feature_importance);
         for (a, b) in research.predictions.iter().zip(&bounded.predictions) {
             assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn arborsum_deterministic_1t_equals_4t_and_supports_goss_huber_l1_binary() {
+        let n = 200usize;
+        let mut train_x = Vec::with_capacity(n * 3);
+        let mut y_reg = Vec::with_capacity(n);
+        let mut y_bin = Vec::with_capacity(n);
+        for i in 0..n {
+            let x0 = -2.0 + 4.0 * (i as f64) / ((n - 1) as f64);
+            let x1 = ((i * 11) % 23) as f64 / 23.0 - 0.5;
+            let x2 = if i % 13 == 0 {
+                f64::NAN
+            } else {
+                ((i * 7) % 17) as f64 / 17.0
+            };
+            train_x.extend_from_slice(&[x0, x1, x2]);
+            let signal = 1.8 * x0 - 0.9 * x1;
+            y_reg.push(signal as f32);
+            y_bin.push(if signal > 0.0 { 1.0 } else { 0.0 });
+        }
+
+        // Bit-exact 1T == 4T determinism
+        let mut p1 = ResearchLgbmParams::defaults(15);
+        p1.num_threads = 1;
+        p1.deterministic = true;
+        p1.include_model_text = true;
+        let mut p4 = p1.clone();
+        p4.num_threads = 4;
+        let fit1 = fit_predict_research(&p1, &train_x, &y_reg, &train_x, None, 3).unwrap();
+        let fit4 = fit_predict_research(&p4, &train_x, &y_reg, &train_x, None, 3).unwrap();
+        assert_eq!(fit1.model_text, fit4.model_text);
+        for (a, b) in fit1.predictions.iter().zip(&fit4.predictions) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // GOSS, Huber, L1, and Binary objectives round-trip cleanly via LightGBM .txt
+        for (bt, obj, labels) in [
+            ("goss", "regression", &y_reg),
+            ("gbdt", "huber", &y_reg),
+            ("gbdt", "l1", &y_reg),
+            ("gbdt", "binary", &y_bin),
+        ] {
+            let mut p = ResearchLgbmParams::defaults(12);
+            p.include_model_text = true;
+            p.apply_overrides(&BTreeMap::from([
+                ("boosting_type".into(), bt.into()),
+                ("objective".into(), obj.into()),
+                ("learning_rate".into(), "0.1".into()),
+                ("min_data_in_leaf".into(), "10".into()),
+            ]))
+            .unwrap();
+            let fit = fit_predict_research(&p, &train_x, labels, &train_x, None, 3).unwrap();
+            assert_eq!(fit.predictions.len(), n);
+            assert!(fit.predictions.iter().all(|v| v.is_finite()));
+            if obj == "binary" {
+                assert!(fit.predictions.iter().all(|v| (0.0..=1.0).contains(v)));
+            }
+            let restored = FittedLgbmPredictor::new(fit.model_text.as_bytes(), 3).unwrap();
+            let replayed = restored.predict(&train_x).unwrap();
+            for (a, b) in fit.predictions.iter().zip(&replayed) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
         }
     }
 
@@ -717,8 +952,55 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum FaultyMode {
+        ZeroFeatures,
+        ShortReadRows,
+    }
+
+    struct FaultyColumns {
+        mode: FaultyMode,
+        rows: usize,
+    }
+
+    impl FeatureColumnSource for FaultyColumns {
+        fn features(&self) -> usize {
+            match self.mode {
+                FaultyMode::ZeroFeatures => 0,
+                FaultyMode::ShortReadRows => 2,
+            }
+        }
+
+        fn rows(&self) -> usize {
+            self.rows
+        }
+
+        fn validate(&self) -> Result<(), StratError> {
+            Ok(())
+        }
+
+        fn gather_column(
+            &self,
+            _feature: usize,
+            rows: &[usize],
+            consume: &mut dyn FnMut(usize, f64),
+        ) -> Result<(), StratError> {
+            for (pos, &row) in rows.iter().enumerate() {
+                consume(pos, row as f64 / self.rows as f64);
+            }
+            Ok(())
+        }
+
+        fn read_rows(&self, rows: &[usize]) -> Result<Vec<f64>, StratError> {
+            match self.mode {
+                FaultyMode::ShortReadRows => Ok(vec![0.0; rows.len()]),
+                FaultyMode::ZeroFeatures => Ok(Vec::new()),
+            }
+        }
+    }
+
     #[test]
-    fn booster_rejects_embedded_nul_non_finite_labels_and_shape_overflow() {
+    fn booster_rejects_embedded_nul_non_finite_labels_shape_overflow_and_faulty_sources() {
         assert!(matches!(
             FittedLgbmPredictor::new(b"tree\0corrupt", 2),
             Err(StratError::InvalidRequest { .. })
@@ -741,7 +1023,45 @@ mod tests {
         assert!(validate_predict_shape(0, 1, "test").is_err());
         assert!(validate_predict_shape(i32::MAX as usize + 1, 1, "test").is_err());
         assert!(validate_predict_shape(10, 0, "test").is_err());
-        assert!(validate_predict_shape(10, -1, "test").is_err());
         assert_eq!(validate_predict_shape(10, 3, "test").unwrap(), 3);
+
+        assert!(training_allocation(128, 2, 32).is_some());
+        assert!(training_allocation(usize::MAX, 2, 32).is_none());
+        assert!(training_allocation(128, 0, 32).is_none());
+
+        let rows: Vec<usize> = (0..64).collect();
+        let labels: Vec<f32> = (0..64).map(|i| i as f32 / 64.0).collect();
+        let decl = declaration();
+        for (mode, expected_substr) in [
+            (FaultyMode::ZeroFeatures, "feature count must be > 0"),
+            (FaultyMode::ShortReadRows, "read_rows returned"),
+        ] {
+            let src = FaultyColumns { mode, rows: 64 };
+            let err = fit_native_columns(&decl, &src, &rows, &labels, 0..64)
+                .err()
+                .expect("malformed FeatureColumnSource must be rejected cleanly");
+            assert!(
+                err.to_string().contains(expected_substr),
+                "expected error containing {expected_substr:?}, got {err}"
+            );
+        }
+
+        // Model persistence limit enforcement
+        let cols = MemoryColumns {
+            cols: vec![
+                (0..64).map(|r| r as f64 / 64.0).collect(),
+                (0..64).map(|r| (r % 7) as f64).collect(),
+            ],
+            rows: 64,
+        };
+        let mut tiny_limit = decl;
+        tiny_limit.max_model_bytes_per_window = 16;
+        assert!(matches!(
+            fit_native_columns(&tiny_limit, &cols, &rows, &labels, 0..64),
+            Err(StratError::ResourceLimit {
+                stage: StratStage::ModelPersistence,
+                ..
+            })
+        ));
     }
 }

@@ -232,8 +232,7 @@ pub fn pearson_corr_opt(x: &[Option<f64>], y: &[Option<f64>]) -> Option<f64> {
 }
 
 /// Cross-sectional Spearman rank correlation (Rank IC) with pairwise-complete finite
-/// filtering and exact 1-based average-rank tie handling via [`average_ranks`] and
-/// [`pearson_corr`].
+/// filtering and exact 1-based average-rank tie handling via `so_stats::spearman_corr`.
 ///
 /// Returns `None` when fewer than `2` finite pairs remain or either ranked vector is
 /// constant.
@@ -253,9 +252,9 @@ pub fn rank_ic(factor: &[f64], fwd: &[f64]) -> Option<f64> {
     if fx.len() < 2 {
         return None;
     }
-    let rf = average_ranks(&fx);
-    let rr = average_ranks(&ry);
-    pearson_corr(&rf, &rr)
+    so_stats::spearman_corr(&fx, &ry)
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 /// Ordinary least squares slope of `values` regressed on index positions `0..values.len()`.
@@ -286,82 +285,48 @@ pub fn ols_slope(values: &[f64]) -> Option<f64> {
 }
 
 /// Population central-moment skewness and excess kurtosis `(skew, excess_kurtosis)`
-/// over finite entries of `values`.
+/// over finite entries of `values` via equilibrated `so-stats 0.6.0` kernels.
 ///
 /// Filters non-finite entries; returns `(f64::NAN, f64::NAN)` when fewer than `3`
-/// finite observations remain or population variance `m2 <= 1e-30`. Otherwise computes
-/// `skew = m3 / m2.powf(1.5)` and `excess_kurtosis = m4 / (m2 * m2) - 3.0`, returning
+/// finite observations remain or population variance `m2 <= 1e-30`. Otherwise delegates
+/// to `so_stats::skewness(..., true)` and `so_stats::kurtosis(..., true, true)`, returning
 /// `f64::NAN` for any component that overflows non-finite.
 #[must_use]
 pub fn return_moments(values: &[f64]) -> (f64, f64) {
-    let mut cnt = 0_usize;
-    let mut sum = 0.0_f64;
-    for &v in values {
-        if v.is_finite() {
-            cnt += 1;
-            sum += v;
-        }
-    }
-    if cnt < 3 {
+    let clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if clean.len() < 3 {
         return (f64::NAN, f64::NAN);
     }
-    let cnt_f = cnt as f64;
-    let mean = sum / cnt_f;
-    let mut s2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let mut s4 = 0.0_f64;
-    for &v in values {
-        if v.is_finite() {
-            let d = v - mean;
-            let d2 = d * d;
-            s2 += d2;
-            s3 += d2 * d;
-            s4 += d2 * d2;
-        }
-    }
-    let m2 = s2 / cnt_f;
+    let m2 = so_stats::variance(&clean, 0).unwrap_or(f64::NAN);
     if !m2.is_finite() || m2 <= 1e-30 {
         return (f64::NAN, f64::NAN);
     }
-    let skew = (s3 / cnt_f) / m2.powf(1.5);
-    let excess_kurtosis = (s4 / cnt_f) / (m2 * m2) - 3.0;
-    (
-        if skew.is_finite() { skew } else { f64::NAN },
-        if excess_kurtosis.is_finite() {
-            excess_kurtosis
-        } else {
-            f64::NAN
-        },
-    )
+    let skew = so_stats::skewness(&clean, true)
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(f64::NAN);
+    let excess_kurtosis = so_stats::kurtosis(&clean, true, true)
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(f64::NAN);
+    (skew, excess_kurtosis)
 }
 
 /// Linear-interpolation quantile on an ascending sorted slice of finite values
-/// (matching NumPy/Pandas `method="linear"`).
+/// (matching NumPy/Pandas `method="linear"`, Hyndman-Fan R7) via `O(1)` zero-allocation
+/// `so_stats::quantile_sorted`.
 ///
 /// Returns `f64::NAN` for empty slices, non-finite `q`, or non-finite interpolated
 /// endpoints. Clamps `q` to `[0.0, 1.0]`; for `n == 1` returns `sorted[0]` (if finite).
-/// Uses monotonic interpolation `v_lo + frac * (v_hi - v_lo)`. Performs zero heap allocations.
 #[must_use]
 pub fn linear_quantile_sorted(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 || !q.is_finite() {
+    if sorted.is_empty() || !q.is_finite() {
         return f64::NAN;
     }
-    if n == 1 {
-        let v = sorted[0];
-        return if v.is_finite() { v } else { f64::NAN };
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let v_lo = sorted[lo];
-    let v_hi = sorted[hi];
-    if !v_lo.is_finite() || !v_hi.is_finite() {
-        return f64::NAN;
-    }
-    let frac = pos - (lo as f64);
-    let out = v_lo + frac * (v_hi - v_lo);
-    if out.is_finite() { out } else { f64::NAN }
+    so_stats::quantile_sorted(sorted, q.clamp(0.0, 1.0), so_stats::QuantileMethod::R7)
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(f64::NAN)
 }
 
 #[cfg(test)]
@@ -390,11 +355,11 @@ mod tests {
         assert!((ic - 4.5 / (4.5_f64 * 5.0).sqrt()).abs() < 1e-14);
 
         let mono_f = [1.0, 2.0, 3.0, 4.0];
-        assert_eq!(rank_ic(&mono_f, &fwd), Some(1.0));
-        assert_eq!(rank_ic(&[4.0, 3.0, 2.0, 1.0], &fwd), Some(-1.0));
+        assert!((rank_ic(&mono_f, &fwd).expect("mono +1") - 1.0).abs() <= 1e-15);
+        assert!((rank_ic(&[4.0, 3.0, 2.0, 1.0], &fwd).expect("mono -1") + 1.0).abs() <= 1e-15);
 
         let with_nan = [1.0, f64::NAN, 2.0, 3.0];
-        assert_eq!(rank_ic(&with_nan, &fwd), Some(1.0));
+        assert!((rank_ic(&with_nan, &fwd).expect("nan-filtered +1") - 1.0).abs() <= 1e-15);
 
         // Extreme-scale invariance for Pearson across 1e-100 and 1e100.
         let x = [1.0, 2.0, 4.0, 8.0];

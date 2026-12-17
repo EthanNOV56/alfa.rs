@@ -47,8 +47,8 @@ notebook = [
 clickhouse = [
     "clickhouse-connect",
 ]
-# Optional external-provenance oracle for Strat correctness tests. Production
-# fitting and prediction use the Rust-owned lightgbm3 C-API path.
+# Optional external-provenance oracle for Strat correctness and LightGBM `.txt` interop tests.
+# Production fitting and prediction use the pure-Rust `arborsum-core` / `arborsum-gbdt` backend.
 oracle = [
     "clarabel==0.11.1",
     "lightgbm==4.6.0",

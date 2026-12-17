@@ -16,8 +16,8 @@ alfars-core.workspace = true
 alfars-risk.workspace = true
 amd.workspace = true
 clarabel.workspace = true
-nalgebra.workspace = true
 serde.workspace = true
+so-linalg.workspace = true
 
 [lints]
 workspace = true
