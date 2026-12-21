@@ -11,6 +11,61 @@ This directory holds **independent, pure-Python mathematical reference implement
    - Cash-equity T+1 execution simulator (lot rounding, price limits, suspension freeze, sided fees): exact share integer match and `abs_tol = 1e-10` on NAV.
 3. **Human-in-the-loop gate**: Tests in [`tests/test_human_oracles.py`](../test_human_oracles.py) run in CI on every push and PR.
 
+## Fixed-book T2 reference for review
+
+[`t2_backtest_oracle.py`](t2_backtest_oracle.py) is an AI-assisted NumPy reference
+derived from the original fixed-notional research model. Its financial assumptions
+are open for human review. All T2 examples and tests here use synthetic data.
+
+```python
+from tests.oracles.t2_backtest_oracle import oracle_t2_backtest
+
+out = oracle_t2_backtest(
+    weights=[[0.0], [1.0]], close=[[10.0], [13.0]],
+    open_prices=[[10.0], [11.0]], vwap=[[10.0], [12.0]],
+    booksize=110.0, sizing_price="open", execution="vwap",
+)
+# Buy 10 shares at 12. Cash is -10, inventory is 130, NAV is 120.
+```
+
+Pass **execution-date** weight fractions with a flat first row. Shift close-derived
+signals once upstream. Each target value equals weight times fixed booksize.
+The model allows fractional shares, shorts and negative cash without financing
+charges. It assumes all prices share one adjustment basis.
+
+| `sizing_price` | Allowed `execution` | Interpretation |
+|---|---|---|
+| `prev_close` | `open`, `vwap`, `close` | Size from the last closing mark before the session. |
+| `open` (default) | `vwap` (default), `close` | Observe the open first. Use a subsequent trading window for VWAP. |
+| `continuous` | `vwap` | Assume exact target amounts can be executed throughout the VWAP window. |
+
+The caller supplies trading states available at the simulated decision point.
+A suspended name keeps its shares and prior mark. A limit blocks one direction.
+Locked exposure consumes the corresponding long or short budget before the
+remaining targets are scaled proportionally. A skipped rebalance holds shares
+and still marks them to market. An active zero target requests an exit.
+
+The ledger debits trades and side-specific costs on actual fill notional.
+Daily PnL is the change in cash plus the change in closing inventory value.
+`ret` and two-sided `turnover` divide by the fixed book. NAV is in currency.
+For partial-investment long-only T2 reports, compare currency PnL and NAV because
+the reported daily return uses invested assets. Quantile series report normalized
+NAV over the active period.
+
+**Known budget edge case.** In `test_pinned_long_can_exhaust_budget_and_force_other_exit`,
+60 of a 100 book is locked and the long target falls to 50. The reference and
+signed kernel sell the other 40. At the time of review the long-only kernel with
+`allow_cash=True` keeps it when its scale is nonpositive. A subsequent 10% gain
+on that holding produces final NAVs of 100 and 104 respectively.
+
+Run `python -m pytest tests/test_t2_backtest_oracle.py` from `py-alfars/` and
+`cargo test -p alfars-executor --test t2_open_vwap` from the workspace root.
+Both check the same [hand calculation](../../../crates/alfars-executor/tests/t2_open_vwap.json).
+The optional [VectorBT test](../test_account_backtest_vectorbt.py) uses
+[`requirements-vectorbt.txt`](../requirements-vectorbt.txt) and independently
+converts target values into shares under ample cash. Absolute tolerances are
+`1e-12` for shares and returns and up to `1e-10` for currency.
+
 ## Human-Authored Oracle Roadmap (Phase 2)
 
 | Module | Subsystem Gated | Status |

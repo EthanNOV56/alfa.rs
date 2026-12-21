@@ -1,4 +1,4 @@
-"""External VectorBT parity for the real-source T3 flat-cost intersection."""
+"""External VectorBT parity for synthetic T2 targets and real-source T3 orders."""
 
 from __future__ import annotations
 
@@ -108,3 +108,59 @@ def test_account_matrix_vectorbt_flat_cost_real_data() -> None:
         rtol=0.0,
         atol=1e-10,
     )
+
+
+def test_t2_open_sizing_vwap_execution_vectorbt_synthetic() -> None:
+    """VectorBT derives its own shares from target values and observed opens."""
+    assert importlib.metadata.version("vectorbt") == _VECTORBT_VERSION
+    _verify_vectorbt_distribution()
+    import vectorbt as vbt
+
+    from tests.oracles.t2_backtest_oracle import oracle_t2_backtest
+
+    rng = np.random.default_rng(62)
+    shape = (30, 4)
+    book, fee = 1000.0, 0.0005
+    opens = 10 * np.exp(rng.normal(0, 0.02, size=shape).cumsum(axis=0))
+    vwap = opens * np.exp(rng.normal(0, 0.01, size=shape))
+    close = vwap * np.exp(rng.normal(0, 0.01, size=shape))
+    # Keep gross targets below 60% to avoid cash constraints in either direction.
+    weights = rng.uniform(-0.15, 0.15, size=shape)
+    weights[[0, -1]] = 0.0
+    skip = np.arange(shape[0]) % 4 == 2
+    oracle = oracle_t2_backtest(
+        weights,
+        close,
+        open_prices=opens,
+        vwap=vwap,
+        skip_rebalance=skip,
+        booksize=book,
+        buy_fee=fee,
+        sell_fee=fee,
+    )
+    targets = weights * book
+    targets[skip] = np.nan  # No order, even if yesterday's exposure has drifted.
+    portfolio = vbt.Portfolio.from_orders(
+        close=close,
+        size=targets,
+        size_type="targetvalue",
+        val_price=opens,
+        price=vwap,
+        direction="both",
+        fees=fee,
+        slippage=0.0,
+        init_cash=book,
+        cash_sharing=True,
+        group_by=True,
+        lock_cash=False,
+        allow_partial=False,
+        raise_reject=True,
+        ffill_val_price=False,
+        update_value=False,
+        freq="1D",
+        engine="numba",
+    )
+    np.testing.assert_allclose(portfolio.assets(), oracle["position"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(portfolio.asset_flow(), oracle["delta"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(portfolio.cash(), oracle["cash"], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(portfolio.value(), oracle["nav"], rtol=0, atol=1e-10)

@@ -110,6 +110,7 @@ test-py *args:
         tests/test_qp_cov_and_futures_contracts.py \
         tests/test_research_ergonomics.py \
         tests/test_strat_and_risk_contracts.py \
+        tests/test_t2_backtest_oracle.py \
         tests/test_warehouse_core.py -q ${1+"$@"}
 
 # Run all offline Rust and Python test suites
