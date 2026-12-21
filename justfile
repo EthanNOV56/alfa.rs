@@ -79,6 +79,7 @@ test-py *args:
         tests/test_akshare_source.py \
         tests/test_alpha_zoo_parity.py \
         tests/test_human_oracles.py \
+        tests/test_expr_parser_oracle.py \
         tests/test_expr_semantics.py \
         tests/test_audit_core.py \
         tests/test_backtest_edge_cases.py \
