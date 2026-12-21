@@ -77,6 +77,23 @@ fn expr_construction_proptest_precedence_associativity_1024() {
             let b = a + 1;
             let c = a + 2;
             let surface = format!("{a} {left_op} {b} {right_op} {c}");
+            if left_precedence == 3 && right_precedence == 3 {
+                // Chained comparisons (e.g. `7 > 8 > 9`, `7 == 8 != 9`) are rejected fail-closed;
+                // explicit parentheses on either grouping must still parse cleanly.
+                prop_assert!(
+                    matches!(
+                        parse_checked_expression(&surface, &registry),
+                        Err(super::FactorError::Parse { .. })
+                    ),
+                    "chained comparison {surface:?} must be rejected without explicit parentheses"
+                );
+                let left_grouped = format!("({a} {left_op} {b}) {right_op} {c}");
+                let right_grouped = format!("{a} {left_op} ({b} {right_op} {c})");
+                let l_canon = parse_canonical(&left_grouped, &registry);
+                let r_canon = parse_canonical(&right_grouped, &registry);
+                prop_assert_ne!(l_canon, r_canon);
+                return Ok(());
+            }
             let explicit = if left_precedence < right_precedence
                 || (left_precedence == right_precedence && left_right_associative)
             {
@@ -96,6 +113,42 @@ fn expr_construction_proptest_precedence_associativity_1024() {
         for right_index in 0..operators.len() {
             assert_pair(left_index, right_index, 7)
                 .expect("every registered infix precedence pair is coherent");
+        }
+    }
+    // Unparenthesized prefix logical negation (`not` / `~`) inside any comparison
+    // is rejected fail-closed, while explicit call or parenthesized forms succeed.
+    for cmp in [
+        ">", ">=", "<", "<=", "==", "!=", "gt", "ge", "lt", "le", "eq", "ne",
+    ] {
+        for bad in [
+            format!("not 1d:close {cmp} 1d:open"),
+            format!("~1d:close {cmp} 1d:open"),
+            format!("1d:close {cmp} not 1d:open"),
+            format!("1d:close {cmp} ~1d:open"),
+            format!("~~1d:close {cmp} 1d:open"),
+        ] {
+            assert!(
+                matches!(
+                    parse_checked_expression(&bad, &registry),
+                    Err(super::FactorError::Parse { .. })
+                ),
+                "ambiguous negation-in-comparison {bad:?} must be rejected"
+            );
+        }
+        for good in [
+            format!("not(1d:close {cmp} 1d:open)"),
+            format!("~(1d:close {cmp} 1d:open)"),
+            format!("(not 1d:close) {cmp} 1d:open"),
+            format!("(~1d:close) {cmp} 1d:open"),
+            format!("not(1d:close) {cmp} 1d:open"),
+            format!("1d:close {cmp} (not 1d:open)"),
+            format!("1d:close {cmp} not(1d:open)"),
+            format!("1d:close {cmp} 1d:open & ~1d:volume"),
+        ] {
+            assert!(
+                parse_checked_expression(&good, &registry).is_ok(),
+                "explicitly parenthesized/call form {good:?} must parse cleanly"
+            );
         }
     }
     let strategy = (

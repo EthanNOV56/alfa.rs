@@ -94,6 +94,7 @@ class AstNode:
     kind: str  # Literal | Column | VarRef | Unary | Binary | Call | Conditional | Let
     value: Any = None
     children: tuple[AstNode, ...] = ()
+    unparen_not: bool = False
 
     def depth(self) -> int:
         return 1 if not self.children else 1 + max(c.depth() for c in self.children)
@@ -288,6 +289,27 @@ class RecursiveDescentParser:
             return self._parse_unary()
         ops = _BIN_LEVELS[level]
         left = self._parse_level(level + 1)
+        if level == 2:
+            if self._peek() in ops:
+                if left.unparen_not:
+                    raise OracleParseError(
+                        "syntax_error",
+                        "ambiguous unparenthesized logical negation in comparison",
+                    )
+                op = _resolve_op(self._advance()[1], self._schemas)
+                right = self._parse_level(level + 1)
+                if right.unparen_not:
+                    raise OracleParseError(
+                        "syntax_error",
+                        "ambiguous unparenthesized logical negation in comparison",
+                    )
+                left = AstNode("Binary", op, (left, right))
+                if self._peek() in ops:
+                    raise OracleParseError(
+                        "syntax_error",
+                        "ambiguous chained comparison; add explicit parentheses",
+                    )
+            return left
         while self._peek() in ops:
             op = _resolve_op(self._advance()[1], self._schemas)
             left = AstNode("Binary", op, (left, self._parse_level(level + 1)))
@@ -305,7 +327,12 @@ class RecursiveDescentParser:
             and val not in self._scope
         ):
             self._advance()
-            return AstNode("Unary", _resolve_op(val, self._schemas), (self._parse_unary(),))
+            return AstNode(
+                "Unary",
+                _resolve_op(val, self._schemas),
+                (self._parse_unary(),),
+                unparen_not=True,
+            )
         return self._parse_pow()
 
     def _parse_pow(self) -> AstNode:
@@ -346,7 +373,7 @@ class RecursiveDescentParser:
         if kind == "LPAREN":
             inner = self._parse_level(0)
             self._expect("RPAREN", "')'")
-            return inner
+            return AstNode(inner.kind, inner.value, inner.children) if inner.unparen_not else inner
         if kind == "IDENT":
             if self._peek()[0] != "LPAREN":
                 if val in self._scope:

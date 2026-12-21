@@ -17,6 +17,52 @@ use super::lexer::{
     parse_error, resource,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceForm {
+    Atom,
+    UnparenComparison,
+    UnparenNot,
+    OtherInfix,
+}
+
+struct ParsedValue {
+    expr: Arc<Expr>,
+    surface: SurfaceForm,
+}
+
+struct ValueStack(Vec<ParsedValue>);
+
+impl ValueStack {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, expr: Arc<Expr>) {
+        self.0.push(ParsedValue {
+            expr,
+            surface: SurfaceForm::Atom,
+        });
+    }
+
+    fn push_with(&mut self, expr: Arc<Expr>, surface: SurfaceForm) {
+        self.0.push(ParsedValue { expr, surface });
+    }
+
+    fn pop_parsed(&mut self) -> Result<ParsedValue, FactorError> {
+        self.0
+            .pop()
+            .ok_or_else(|| parse_error("parser operand stack underflow"))
+    }
+
+    fn pop_expr(&mut self) -> Result<Arc<Expr>, FactorError> {
+        Ok(self.pop_parsed()?.expr)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 enum Task {
     ParseExpr(u8),
     ContinueExpr(u8),
@@ -24,11 +70,13 @@ enum Task {
     BuildBinary {
         left: Arc<Expr>,
         op: String,
+        is_comparison: bool,
     },
     BuildUnary {
         op: String,
         fold_zero: bool,
     },
+    CloseParen,
     Expect(Tok, &'static str),
     BuildConditional,
     FinishAlign,
@@ -201,7 +249,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_expr(&mut self, minimum_precedence: u8) -> Result<Arc<Expr>, FactorError> {
         let mut tasks = vec![Task::ParseExpr(minimum_precedence)];
-        let mut values = Vec::new();
+        let mut values = ValueStack::new();
         while let Some(task) = tasks.pop() {
             match task {
                 Task::ParseExpr(precedence) => {
@@ -209,16 +257,32 @@ impl<'a> Parser<'a> {
                     tasks.push(Task::ParsePrefix);
                 }
                 Task::ContinueExpr(precedence) => {
-                    let left = pop_value(&mut values)?;
+                    let left = values.pop_parsed()?;
                     let Some((operator_precedence, spelling, right_associative)) =
                         self.binary_operator()
                     else {
-                        values.push(left);
+                        values.push_with(left.expr, left.surface);
                         continue;
                     };
                     if operator_precedence < precedence {
-                        values.push(left);
+                        values.push_with(left.expr, left.surface);
                         continue;
+                    }
+                    let is_comparison = operator_precedence == 3;
+                    if is_comparison {
+                        match left.surface {
+                            SurfaceForm::UnparenComparison => {
+                                return Err(parse_error(
+                                    "ambiguous chained comparison; add explicit parentheses such as '(a > b) & (b > c)' or '(a > b) > c'",
+                                ));
+                            }
+                            SurfaceForm::UnparenNot => {
+                                return Err(parse_error(
+                                    "ambiguous unparenthesized logical negation in comparison; add explicit parentheses such as 'not(a > b)' or '(not a) > b'",
+                                ));
+                            }
+                            SurfaceForm::Atom | SurfaceForm::OtherInfix => {}
+                        }
                     }
                     self.next();
                     let op = self.resolve_operator(&spelling)?;
@@ -228,43 +292,97 @@ impl<'a> Parser<'a> {
                         operator_precedence + 1
                     };
                     tasks.push(Task::ContinueExpr(precedence));
-                    tasks.push(Task::BuildBinary { left, op });
+                    tasks.push(Task::BuildBinary {
+                        left: left.expr,
+                        op,
+                        is_comparison,
+                    });
                     tasks.push(Task::ParseExpr(right_precedence));
                 }
-                Task::BuildBinary { left, op } => {
-                    let right = pop_value(&mut values)?;
-                    values.push(self.allocate(Expr::Binary { left, op, right }, 2)?);
+                Task::BuildBinary {
+                    left,
+                    op,
+                    is_comparison,
+                } => {
+                    let right = values.pop_parsed()?;
+                    if is_comparison {
+                        match right.surface {
+                            SurfaceForm::UnparenComparison => {
+                                return Err(parse_error(
+                                    "ambiguous chained comparison; add explicit parentheses such as '(a > b) & (b > c)' or 'a > (b > c)'",
+                                ));
+                            }
+                            SurfaceForm::UnparenNot => {
+                                return Err(parse_error(
+                                    "ambiguous unparenthesized logical negation in comparison; add explicit parentheses such as 'a > (not b)' or 'a > not(b)'",
+                                ));
+                            }
+                            SurfaceForm::Atom | SurfaceForm::OtherInfix => {}
+                        }
+                    }
+                    let surface = if is_comparison {
+                        SurfaceForm::UnparenComparison
+                    } else {
+                        SurfaceForm::OtherInfix
+                    };
+                    values.push_with(
+                        self.allocate(
+                            Expr::Binary {
+                                left,
+                                op,
+                                right: right.expr,
+                            },
+                            2,
+                        )?,
+                        surface,
+                    );
                 }
                 Task::BuildUnary { op, fold_zero } => {
-                    let expression = pop_value(&mut values)?;
+                    let expression = values.pop_expr()?;
+                    let surface = if op == "not" {
+                        SurfaceForm::UnparenNot
+                    } else {
+                        SurfaceForm::OtherInfix
+                    };
                     if fold_zero
                         && let Expr::Literal(Literal::Float(value)) = expression.as_ref()
                         && *value == 0.0
                     {
                         if value.is_sign_negative() {
-                            values.push(self.allocate(Expr::Literal(Literal::Float(0.0)), 0)?);
+                            values.push_with(
+                                self.allocate(Expr::Literal(Literal::Float(0.0)), 0)?,
+                                surface,
+                            );
                         } else {
-                            values.push(expression);
+                            values.push_with(expression, surface);
                         }
                     } else if fold_zero
                         && matches!(expression.as_ref(), Expr::Literal(Literal::Integer(0)))
                     {
-                        values.push(expression);
+                        values.push_with(expression, surface);
                     } else {
-                        values.push(self.allocate(
-                            Expr::Unary {
-                                op,
-                                expr: expression,
-                            },
-                            1,
-                        )?);
+                        values.push_with(
+                            self.allocate(
+                                Expr::Unary {
+                                    op,
+                                    expr: expression,
+                                },
+                                1,
+                            )?,
+                            surface,
+                        );
                     }
+                }
+                Task::CloseParen => {
+                    self.expect_token(Tok::RParen, "')'")?;
+                    let inner = values.pop_expr()?;
+                    values.push(inner);
                 }
                 Task::Expect(token, description) => self.expect_token(token, description)?,
                 Task::BuildConditional => {
-                    let else_expr = pop_value(&mut values)?;
-                    let then_expr = pop_value(&mut values)?;
-                    let condition = pop_value(&mut values)?;
+                    let else_expr = values.pop_expr()?;
+                    let then_expr = values.pop_expr()?;
+                    let condition = values.pop_expr()?;
                     values.push(self.allocate(
                         Expr::Conditional {
                             condition,
@@ -275,7 +393,7 @@ impl<'a> Parser<'a> {
                     )?);
                 }
                 Task::FinishAlign => {
-                    let expression = pop_value(&mut values)?;
+                    let expression = values.pop_expr()?;
                     self.expect_token(Tok::Comma, "',' in align")?;
                     let rule = match self.next() {
                         Tok::Ident(rule) => parse_rule(&rule)
@@ -295,7 +413,7 @@ impl<'a> Parser<'a> {
                     )?);
                 }
                 Task::FinishGroupBy => {
-                    let expression = pop_value(&mut values)?;
+                    let expression = values.pop_expr()?;
                     let mut keys = Vec::new();
                     loop {
                         self.expect_token(Tok::Comma, "',' in group_by")?;
@@ -343,7 +461,7 @@ impl<'a> Parser<'a> {
                     )?);
                 }
                 Task::FinishVectorReduce(op) => {
-                    let expression = pop_value(&mut values)?;
+                    let expression = values.pop_expr()?;
                     self.expect_token(Tok::RParen, "')' after vec reduce")?;
                     values.push(self.allocate(
                         Expr::VectorReduce {
@@ -354,7 +472,7 @@ impl<'a> Parser<'a> {
                     )?);
                 }
                 Task::FinishVectorIndex => {
-                    let expression = pop_value(&mut values)?;
+                    let expression = values.pop_expr()?;
                     self.expect_token(Tok::Comma, "',' in vec_index")?;
                     let mut open_parens = 0usize;
                     while self.peek() == &Tok::LParen {
@@ -408,7 +526,7 @@ impl<'a> Parser<'a> {
                     tasks.push(Task::ParseExpr(0));
                 }
                 Task::FinishBracketListItem { name, mut args } => {
-                    let argument = pop_value(&mut values)?;
+                    let argument = values.pop_expr()?;
                     let next_pending = self
                         .pending_call_edges
                         .checked_add(1)
@@ -499,7 +617,7 @@ impl<'a> Parser<'a> {
                     regressors,
                     mut trailing,
                 } => {
-                    let argument = pop_value(&mut values)?;
+                    let argument = values.pop_expr()?;
                     let next_pending = self
                         .pending_call_edges
                         .checked_add(1)
@@ -552,7 +670,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Task::FinishCsRegresiMinObs { mut args } => {
-                    let min_obs = pop_value(&mut values)?;
+                    let min_obs = values.pop_expr()?;
                     let next_pending = self
                         .pending_call_edges
                         .checked_add(1)
@@ -594,7 +712,7 @@ impl<'a> Parser<'a> {
                     values.push(self.finish_call(op, args)?);
                 }
                 Task::FinishCallArg { name, mut args } => {
-                    let argument = pop_value(&mut values)?;
+                    let argument = values.pop_expr()?;
                     let next_pending = self
                         .pending_call_edges
                         .checked_add(1)
@@ -642,9 +760,9 @@ impl<'a> Parser<'a> {
                 Task::ParsePrefix => self.parse_prefix(&mut tasks, &mut values)?,
             }
         }
-        let Some(value) = values.pop() else {
-            return Err(parse_error("parser operand stack is unbalanced"));
-        };
+        let value = values
+            .pop_expr()
+            .map_err(|_| parse_error("parser operand stack is unbalanced"))?;
         if !values.is_empty() {
             return Err(parse_error("parser operand stack is unbalanced"));
         }
@@ -654,7 +772,7 @@ impl<'a> Parser<'a> {
     fn parse_prefix(
         &mut self,
         tasks: &mut Vec<Task>,
-        values: &mut Vec<Arc<Expr>>,
+        values: &mut ValueStack,
     ) -> Result<(), FactorError> {
         match self.next() {
             Tok::Num(number) => {
@@ -828,7 +946,7 @@ impl<'a> Parser<'a> {
                 tasks.push(Task::ParseExpr(6));
             }
             Tok::LParen => {
-                tasks.push(Task::Expect(Tok::RParen, "')'"));
+                tasks.push(Task::CloseParen);
                 tasks.push(Task::ParseExpr(0));
             }
             other => return Err(parse_error(&format!("unexpected token {other:?}"))),
@@ -840,7 +958,7 @@ impl<'a> Parser<'a> {
         &mut self,
         spelling: String,
         tasks: &mut Vec<Task>,
-        values: &mut Vec<Arc<Expr>>,
+        values: &mut ValueStack,
     ) -> Result<(), FactorError> {
         let name = if self.allow_label_ops && is_label_fwd_op(&spelling) {
             spelling
