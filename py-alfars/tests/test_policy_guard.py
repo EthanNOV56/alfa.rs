@@ -122,8 +122,8 @@ def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     heavy = arch["heavy_deps"]
     assert len(heavy) == 20
     assert heavy["libm"] == ["alfars-finmath"]
-    assert heavy["arborsum-core"] == ["alfars-learn", "alfars-strat"]
-    assert heavy["arborsum-gbdt"] == ["alfars-learn", "alfars-strat"]
+    assert heavy["arborsum-core"] == ["alfars-learn"]
+    assert heavy["arborsum-gbdt"] == ["alfars-learn"]
     assert heavy["burn"] == ["alfars-learn"]
     assert "lightgbm3" not in heavy
     assert "lightgbm3-sys" not in heavy

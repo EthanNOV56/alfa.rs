@@ -18,7 +18,15 @@ nn-cuda = ["nn", "burn/cuda"]
 
 [dependencies]
 alfars-core.workspace = true
+arborsum-core.workspace = true
+arborsum-gbdt.workspace = true
 burn = { workspace = true, optional = true }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+so-linalg.workspace = true
+so-optim.workspace = true
+so-reg.workspace = true
 
 [lints]
 workspace = true

@@ -526,7 +526,7 @@ impl PyStratNS {
         let factor_refs: Vec<&FactorValueRecord> = owned_records.iter().map(Arc::as_ref).collect();
         let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
         let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
-            .map_err(LabError::Strat)
+            .map_err(LabError::from)
             .map_err(lab_err)?;
         let parsed_transform = alfars_strat::FeatureTransformKind::parse(feature_transform)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
@@ -720,7 +720,7 @@ impl PyStratNS {
         let parsed_model = alfars_strat::LinearModelKind::parse(model)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
         let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
-            .map_err(LabError::Strat)
+            .map_err(LabError::from)
             .map_err(lab_err)?;
         let parsed_transform = alfars_strat::FeatureTransformKind::parse(feature_transform)
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;

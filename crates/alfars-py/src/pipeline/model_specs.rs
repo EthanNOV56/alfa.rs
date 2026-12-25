@@ -50,10 +50,10 @@ const LINEAR_SPEC_FIELDS: [&str; 21] = [
 
 fn validate_linear_spec_enums(spec: &LinearSpec) -> PyResult<()> {
     LinearModelKind::parse(&spec.model)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)?;
     FitMode::parse(&spec.fit_mode)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)?;
     FeatureTransformKind::parse(&spec.feature_transform)
         .map_err(alfars_lab::LabError::Strat)
@@ -66,7 +66,7 @@ fn validate_linear_spec_enums(spec: &LinearSpec) -> PyResult<()> {
 
 fn validate_lgbm_spec_enums(spec: &LgbmSpec) -> PyResult<()> {
     FitMode::parse(&spec.fit_mode)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)?;
     FeatureTransformKind::parse(&spec.feature_transform)
         .map_err(alfars_lab::LabError::Strat)
@@ -447,7 +447,7 @@ const LGBM_SPEC_FIELDS: [&str; 13] = [
 
 fn parse_monotone_py(val: &Value) -> PyResult<Option<ParsedMonotoneConstraints>> {
     parse_monotone_from_json_value(val)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)
 }
 

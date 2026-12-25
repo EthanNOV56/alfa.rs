@@ -397,7 +397,7 @@ pub fn research_lgbm_with_options(
     lgbm_params.include_model_text = options.include_model_text;
     lgbm_params
         .apply_overrides(&options.lgbm_params)
-        .map_err(LabError::Strat)?;
+        .map_err(LabError::from)?;
     let explicit_lgbm_threads = options.lgbm_params.contains_key("num_threads");
 
     let first = *factors
@@ -410,8 +410,8 @@ pub fn research_lgbm_with_options(
         lgbm_params.monotone_constraints.as_deref(),
         options.monotone_constraints.as_ref(),
     )
-    .map_err(LabError::Strat)?;
-    lgbm_params.validate().map_err(LabError::Strat)?;
+    .map_err(LabError::from)?;
+    lgbm_params.validate().map_err(LabError::from)?;
     let resolved_mask = resolve_strat_mask(
         lab,
         first,
@@ -452,7 +452,7 @@ pub fn research_lgbm_with_options(
         inf_end: inference_end,
         ..
     } = resolve_walkforward_windows(&dates, fit_window, inference_window)
-        .map_err(LabError::Strat)?;
+        .map_err(LabError::from)?;
     if let Some(cut) = cutoff_date
         && dates[inference_end] > TradingDate::from(cut)
     {
@@ -538,7 +538,7 @@ pub fn research_lgbm_with_options(
         options.rolling_window_days,
         effective_purge,
     )
-    .map_err(LabError::Strat)?;
+    .map_err(LabError::from)?;
 
     let panel_views = factor_panel_views(factors);
     let (x_all, cell_missing) = prepare_feature_matrix(
@@ -618,7 +618,7 @@ pub fn research_lgbm_with_options(
         };
         let fitted =
             fit_predict_research(&lgbm_params, &x_tr, &y_tr, inf_slice, fit_slice, features)
-                .map_err(LabError::Strat)?;
+                .map_err(LabError::from)?;
         Ok((tr_s, tr_e, inf_s, inf_e, y_tr.len(), fitted))
     };
 
@@ -789,7 +789,7 @@ pub fn research_lgbm_live_row(
     lgbm_params.include_model_text = false;
     lgbm_params
         .apply_overrides(&options.lgbm_params)
-        .map_err(LabError::Strat)?;
+        .map_err(LabError::from)?;
     let resolved_feature_names =
         resolve_lgbm_feature_names(factors, options.feature_names.as_deref());
     lgbm_params.monotone_constraints = resolve_lgbm_monotone_constraints(
@@ -797,8 +797,8 @@ pub fn research_lgbm_live_row(
         lgbm_params.monotone_constraints.as_deref(),
         options.monotone_constraints.as_ref(),
     )
-    .map_err(LabError::Strat)?;
-    lgbm_params.validate().map_err(LabError::Strat)?;
+    .map_err(LabError::from)?;
+    lgbm_params.validate().map_err(LabError::from)?;
     if !options.lgbm_params.contains_key("num_threads") {
         let requested_threads = options.max_threads.or_else(|| lab.budget_max_threads());
         let workers = Workers::resolve(requested_threads, true)?;
@@ -839,7 +839,7 @@ pub fn research_lgbm_live_row(
         effective_purge,
         refit_mode,
     )
-    .map_err(LabError::Strat)?;
+    .map_err(LabError::from)?;
 
     let panel_views = factor_panel_views(factors);
     let (x_all, cell_missing) = prepare_feature_matrix(
@@ -907,7 +907,7 @@ pub fn research_lgbm_live_row(
     }
 
     let fitted = fit_predict_research(&lgbm_params, &x_tr, &y_tr, &x_live, None, features)
-        .map_err(LabError::Strat)?;
+        .map_err(LabError::from)?;
 
     let mut out = vec![f64::NAN; n_live];
     for a in 0..n_live {

@@ -512,7 +512,7 @@ pub(crate) fn run_pseudo_prod_for_lab<'py>(
     };
 
     let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)?;
 
     let (spec, ext_factors, pipe_opt, signal_opt_fp): (
@@ -724,7 +724,7 @@ pub(crate) fn audit_parity_for_lab<'py>(
         .map(|lr| parse_lot_rounding(lr).map_err(lab_err))
         .transpose()?;
     let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)?;
     let exec_override = if let Some(e_obj) = execution
         && !e_obj.is_none()

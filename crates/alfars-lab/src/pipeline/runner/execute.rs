@@ -235,7 +235,7 @@ impl PipelineRunner {
                         let parsed_model = LinearModelKind::parse(&ls.model)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
                         let parsed_fit_mode =
-                            FitMode::parse(&ls.fit_mode).map_err(LabError::Strat)?;
+                            FitMode::parse(&ls.fit_mode).map_err(LabError::from)?;
                         let parsed_transform = FeatureTransformKind::parse(&ls.feature_transform)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
                         let parsed_impute = ImputePolicy::parse(&ls.impute)
@@ -293,7 +293,7 @@ impl PipelineRunner {
                     }
                     ModelSpec::Lgbm(lg) => {
                         let parsed_fit_mode =
-                            FitMode::parse(&lg.fit_mode).map_err(LabError::Strat)?;
+                            FitMode::parse(&lg.fit_mode).map_err(LabError::from)?;
                         let parsed_transform = FeatureTransformKind::parse(&lg.feature_transform)
                             .map_err(|e| invalid_arg(format!("{e}")))?;
                         let cadence = usize::try_from(lg.cadence_days).map_err(|_| {

@@ -300,6 +300,7 @@ dependencies = [
  "alfars-diag",
  "alfars-executor",
  "alfars-expr",
+ "alfars-learn",
  "alfars-persistence",
  "alfars-portfolio",
  "alfars-risk",
@@ -320,7 +321,15 @@ name = "alfars-learn"
 version = "0.6.0"
 dependencies = [
  "alfars-core",
+ "arborsum-core",
+ "arborsum-gbdt",
  "burn",
+ "rayon",
+ "serde",
+ "serde_json",
+ "so-linalg",
+ "so-optim",
+ "so-reg",
 ]
 
 [[package]]
@@ -433,14 +442,9 @@ dependencies = [
  "alfars-contracts",
  "alfars-core",
  "alfars-expr",
- "arborsum-core",
- "arborsum-gbdt",
+ "alfars-learn",
  "rayon",
  "serde",
- "serde_json",
- "so-linalg",
- "so-optim",
- "so-reg",
  "so-stats",
 ]
 

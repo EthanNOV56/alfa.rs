@@ -857,7 +857,7 @@ pub fn evaluate_live_step_from_hoisted(
                         .map_err(LabError::Strat)?
                     } else {
                         let parsed_fit_mode =
-                            FitMode::parse(&ls.fit_mode).map_err(LabError::Strat)?;
+                            FitMode::parse(&ls.fit_mode).map_err(LabError::from)?;
                         let factor_refs: Vec<&FactorValueRecord> = feat_names
                             .iter()
                             .map(|nm| {
@@ -926,7 +926,7 @@ pub fn evaluate_live_step_from_hoisted(
                     }
                 }
                 ModelSpec::Lgbm(lg) => {
-                    let parsed_fit_mode = FitMode::parse(&lg.fit_mode).map_err(LabError::Strat)?;
+                    let parsed_fit_mode = FitMode::parse(&lg.fit_mode).map_err(LabError::from)?;
                     let parsed_transform = FeatureTransformKind::parse(&lg.feature_transform)
                         .map_err(|e| invalid_arg(format!("{e}")))?;
                     let factor_refs: Vec<&FactorValueRecord> = feat_names

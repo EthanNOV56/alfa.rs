@@ -6,22 +6,22 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-description = "Purged walk-forward linear models, causal online experts, signal synthesis, and pure-Rust ArborSum GBDT modeling for alfa.rs."
-keywords = ["quantitative-finance", "machine-learning", "gbdt", "arborsum", "walk-forward"]
+description = "Financial alpha-modeling domain layer: signal synthesis, causal online experts, preprocessing, model output role guardrails, and thin adapters over L2a alfars-learn."
+keywords = ["quantitative-finance", "machine-learning", "alpha", "walk-forward"]
 categories = ["finance", "science", "algorithms"]
+
+[features]
+nn = ["alfars-learn/nn"]
+nn-wgpu = ["nn", "alfars-learn/nn-wgpu"]
+nn-cuda = ["nn", "alfars-learn/nn-cuda"]
 
 [dependencies]
 alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-expr.workspace = true
-arborsum-core.workspace = true
-arborsum-gbdt.workspace = true
+alfars-learn.workspace = true
 rayon.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-so-linalg.workspace = true
-so-optim.workspace = true
-so-reg.workspace = true
 so-stats.workspace = true
 
 [lints]

@@ -26,6 +26,12 @@ impl LearnError {
     pub const fn feature_disabled(feature: &'static str, hint: &'static str) -> Self {
         Self::FeatureDisabled { feature, hint }
     }
+
+    pub(crate) fn invalid(detail: impl Into<String>) -> Self {
+        Self::InvalidInput {
+            detail: detail.into(),
+        }
+    }
 }
 
 impl fmt::Display for LearnError {

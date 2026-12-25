@@ -270,8 +270,7 @@ pub fn research_online(
                 inf_start,
                 inf_end,
                 ..
-            } = resolve_walkforward_windows(&dates, fit_window, inf_win)
-                .map_err(LabError::Strat)?;
+            } = resolve_walkforward_windows(&dates, fit_window, inf_win).map_err(LabError::from)?;
             if let Some(cut) = cutoff_date
                 && dates[inf_end] > TradingDate::from(cut)
             {

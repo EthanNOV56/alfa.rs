@@ -231,7 +231,7 @@ pub fn research_linear(
         max_iter: 2000,
     };
     let p = factors.len();
-    wf_cfg.validate_for_features(p).map_err(LabError::Strat)?;
+    wf_cfg.validate_for_features(p).map_err(LabError::from)?;
 
     let first = *factors
         .first()
@@ -270,7 +270,7 @@ pub fn research_linear(
         inf_end,
         ..
     } = resolve_walkforward_windows(&dates, fit_window, inference_window)
-        .map_err(LabError::Strat)?;
+        .map_err(LabError::from)?;
     if let Some(cut) = cutoff_date
         && dates[inf_end] > TradingDate::from(cut)
     {
@@ -310,7 +310,7 @@ pub fn research_linear(
         options.rolling_window_days,
         effective_purge,
     )
-    .map_err(LabError::Strat)?;
+    .map_err(LabError::from)?;
 
     let feature_names: Vec<String> = match options.feature_names {
         Some(ref names) if names.len() == p => names.clone(),
@@ -381,7 +381,7 @@ pub fn research_linear(
                        inf_end: inf_e,
                    }: &WalkForwardWindow| {
         let fit = fit_linear_window(&prefix, tr_s, tr_e, effective_purge, &wf_cfg)
-            .map_err(LabError::Strat)?;
+            .map_err(LabError::from)?;
         Ok::<_, LabError>((tr_s, tr_e, inf_s, inf_e, fit))
     };
     let window_fits: Vec<_> = match &pool {
@@ -609,7 +609,7 @@ pub fn research_linear_live_row(
         tol: 1e-7,
         max_iter: 2000,
     };
-    wf_cfg.validate_for_features(p).map_err(LabError::Strat)?;
+    wf_cfg.validate_for_features(p).map_err(LabError::from)?;
 
     let first = *factors
         .first()
@@ -645,7 +645,7 @@ pub fn research_linear_live_row(
         effective_purge,
         refit_mode,
     )
-    .map_err(LabError::Strat)?;
+    .map_err(LabError::from)?;
 
     let panel_views = factor_panel_views(factors);
     let (x_all, cell_missing) = prepare_feature_matrix(
@@ -674,7 +674,7 @@ pub fn research_linear_live_row(
     .map_err(LabError::Strat)?;
     let prefix = PrefixGrams::build(per_date_grams, p);
     let fit = fit_linear_window(&prefix, 0, win_dates - 1, effective_purge, &wf_cfg)
-        .map_err(LabError::Strat)?;
+        .map_err(LabError::from)?;
 
     let raw_slices: Vec<&[f64]> = raw_as_of_features.iter().map(Vec::as_slice).collect();
     score_linear_live_row(

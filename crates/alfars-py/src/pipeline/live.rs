@@ -59,7 +59,7 @@ pub(crate) fn predict_live_for_lab(
     } = args;
 
     let parsed_refit_mode = LiveRefitMode::parse(refit_mode)
-        .map_err(alfars_lab::LabError::Strat)
+        .map_err(alfars_lab::LabError::from)
         .map_err(lab_err)?;
     let parsed_unknown_policy = UnknownInitialPolicy::parse(unknown_initial_policy)
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;

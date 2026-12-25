@@ -1,35 +1,21 @@
-//! Pure-Rust ArborSum GBDT isolation subtree (`params` <- `booster`, LightGBM `.txt`
-//! serialization interop) and zero-I/O `FeatureColumnSource` trait port.
+//! Thin explicit facade re-exporting pure-Rust ArborSum `0.2.1` GBDT primitives from
+//! L2a `alfars-learn::gbdt` (zero duplicate GBDT engine).
 
-use crate::error::StratError;
+pub use alfars_learn::gbdt::FeatureColumnSource;
 
-pub mod booster;
-pub mod params;
+pub mod booster {
+    pub use alfars_learn::gbdt::booster::{
+        FEATURE_BLOCK_ROWS, FittedLgbmPredictor, NativeLgbmFit, ResearchLgbmFit,
+        ResearchLgbmFitInput, fit_native_columns, fit_predict_research, fit_predict_research_ext,
+        training_allocation,
+    };
+}
 
-/// Zero-I/O, read-only columnar feature source consumed by bounded streaming GBDT training.
-///
-/// Object-safe so callers may supply either stack-backed in-memory matrices or L3 disk-spilled
-/// column stores without coupling `alfars-strat` to filesystem or scratch-directory primitives.
-pub trait FeatureColumnSource {
-    /// Number of feature columns.
-    fn features(&self) -> usize;
-
-    /// Total number of rows addressable in `0..self.rows()`.
-    fn rows(&self) -> usize;
-
-    /// Verify internal invariants (integrity hashes, sealed state, or buffer bounds) prior to
-    /// and immediately following streaming GBDT training.
-    fn validate(&self) -> Result<(), StratError>;
-
-    /// Stream `(sample_position, value)` pairs for `feature` at each row index in `rows`.
-    fn gather_column(
-        &self,
-        feature: usize,
-        rows: &[usize],
-        consume: &mut dyn FnMut(usize, f64),
-    ) -> Result<(), StratError>;
-
-    /// Materialize a contiguous row-major `(rows.len() x self.features())` block for streaming
-    /// quantization and inference.
-    fn read_rows(&self, rows: &[usize]) -> Result<Vec<f64>, StratError>;
+pub mod params {
+    pub use alfars_learn::gbdt::params::{
+        LgbmTrainingDecl, NATIVE_LGBM_PACKAGE_VERSION, ParsedMonotoneConstraints,
+        ResearchLgbmParams, is_ranking_objective, json_lgbm_params_to_string_map,
+        monotone_to_json_value, native_lightgbm_parameters, parse_monotone_from_json_value,
+        resolve_lgbm_monotone_constraints,
+    };
 }

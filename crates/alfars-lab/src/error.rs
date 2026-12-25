@@ -123,6 +123,12 @@ impl From<DistributedIdError> for LabError {
     }
 }
 
+impl From<alfars_learn::LearnError> for LabError {
+    fn from(error: alfars_learn::LearnError) -> Self {
+        Self::Strat(error.into())
+    }
+}
+
 impl From<alfars_warehouse::declarative::DeclarativeWarehouseError> for LabError {
     fn from(error: alfars_warehouse::declarative::DeclarativeWarehouseError) -> Self {
         match error {

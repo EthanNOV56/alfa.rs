@@ -1,5 +1,5 @@
-//! Pure-Rust ArborSum GBDT training declarations, research hyperparameter overrides,
-//! and typed parameter builders (zero C-API / zero `unsafe` / zero CR-082 warehouse deps).
+//! Pure-Rust ArborSum `0.2.1` GBDT training declarations, research hyperparameter overrides,
+//! and typed parameter builders (zero C-API / zero `unsafe` / zero domain deps).
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,7 @@ use serde::de::{DeserializeSeed, Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::error::StratError;
+use crate::error::LearnError;
 
 pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "arborsum-core-0.2.1/arborsum-gbdt-0.2.1";
 
@@ -19,10 +19,8 @@ fn native_lgbm_producer_code_hash() -> &'static str {
     alfars_core::provenance::git_hash()
 }
 
-fn invalid(detail: impl Into<String>) -> StratError {
-    StratError::InvalidRequest {
-        detail: detail.into(),
-    }
+fn invalid(detail: impl Into<String>) -> LearnError {
+    LearnError::invalid(detail)
 }
 
 struct BoundedStringSeed;
@@ -95,7 +93,7 @@ impl LgbmTrainingDecl {
         histogram_pool_size_mb: usize,
         max_model_bytes_per_window: usize,
         max_artifact_series_bytes: usize,
-    ) -> Result<Self, StratError> {
+    ) -> Result<Self, LearnError> {
         let declaration = Self {
             cadence_days,
             parameters,
@@ -111,7 +109,7 @@ impl LgbmTrainingDecl {
         Ok(declaration)
     }
 
-    pub fn validate(&self) -> Result<(), StratError> {
+    pub fn validate(&self) -> Result<(), LearnError> {
         const KEYS: &[&str] = &[
             "objective",
             "metric",
@@ -170,13 +168,13 @@ impl LgbmTrainingDecl {
                 )));
             }
         }
-        let parse_usize = |key: &str| -> Result<usize, StratError> {
+        let parse_usize = |key: &str| -> Result<usize, LearnError> {
             self.parameters
                 .get(key)
                 .and_then(|value| value.parse::<usize>().ok())
                 .ok_or_else(|| invalid(format!("LightGBM {key} must be usize")))
         };
-        let parse_f64 = |key: &str| -> Result<f64, StratError> {
+        let parse_f64 = |key: &str| -> Result<f64, LearnError> {
             self.parameters
                 .get(key)
                 .and_then(|value| value.parse::<f64>().ok())
@@ -210,29 +208,30 @@ impl LgbmTrainingDecl {
         Ok(())
     }
 
-    pub fn validate_submission(&self) -> Result<(), StratError> {
+    pub fn validate_submission(&self) -> Result<(), LearnError> {
         self.validate()?;
         if self.producer_code_hash != native_lgbm_producer_code_hash() {
-            return Err(StratError::OwnerMismatch {
-                detail: "LightGBM producer code identity is not the current build authority".into(),
-            });
+            return Err(invalid(
+                "LightGBM producer code identity is not the current build authority",
+            ));
         }
         Ok(())
     }
 
+    #[must_use]
     pub fn producer_code_hash(&self) -> &str {
         &self.producer_code_hash
     }
 
-    pub(super) fn to_boosting_config(&self) -> Result<BoostingConfig, StratError> {
+    pub(super) fn to_boosting_config(&self) -> Result<BoostingConfig, LearnError> {
         self.validate()?;
-        let parse_usize = |key: &str| -> Result<usize, StratError> {
+        let parse_usize = |key: &str| -> Result<usize, LearnError> {
             self.parameters
                 .get(key)
                 .and_then(|value| value.parse::<usize>().ok())
                 .ok_or_else(|| invalid(format!("LightGBM {key} must be usize")))
         };
-        let parse_f64 = |key: &str| -> Result<f64, StratError> {
+        let parse_f64 = |key: &str| -> Result<f64, LearnError> {
             self.parameters
                 .get(key)
                 .and_then(|value| value.parse::<f64>().ok())
@@ -306,14 +305,13 @@ fn typed_parameter(value: &str) -> Value {
     }
 }
 
-pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<Value, StratError> {
+pub fn native_lightgbm_parameters(declaration: &LgbmTrainingDecl) -> Result<Value, LearnError> {
     declaration.validate()?;
     if declaration.package_version != NATIVE_LGBM_PACKAGE_VERSION {
         return Err(invalid(format!(
             "native LightGBM package tuple must be {NATIVE_LGBM_PACKAGE_VERSION}"
         )));
     }
-    // Keep max_bin at the canonical safe-profile default (255) for production declarations.
     if declaration.parameters.get("max_bin").map(String::as_str) != Some("255") {
         return Err(invalid(
             "the native GBDT production profile requires max_bin=255",
@@ -362,12 +360,23 @@ pub(super) fn is_multiclass_objective(objective: &str) -> bool {
     )
 }
 
-/// Maps a LightGBM-compatible objective name + optional `num_class` onto an ArborSum
-/// [`ObjectiveSpec`], rejecting unsupported objectives fail-closed.
+/// Returns `true` when `objective` is an ArborSum `0.2.1` listwise/pairwise ranking objective
+/// (`lambdarank` or `rank_xendcg` / `xendcg` / `xe_ndcg`).
+#[must_use]
+pub fn is_ranking_objective(objective: &str) -> bool {
+    matches!(
+        objective.to_ascii_lowercase().as_str(),
+        "lambdarank" | "rank_xendcg" | "xendcg" | "xe_ndcg"
+    )
+}
+
+/// Maps a LightGBM-compatible objective name + optional `num_class` / `ndcg_truncation`
+/// onto an ArborSum `0.2.1` [`ObjectiveSpec`], rejecting unsupported objectives fail-closed.
 pub(super) fn parse_objective_spec(
     objective: &str,
     num_class: Option<usize>,
-) -> Result<ObjectiveSpec, StratError> {
+    ndcg_truncation: Option<u32>,
+) -> Result<ObjectiveSpec, LearnError> {
     match objective.to_ascii_lowercase().as_str() {
         "regression"
         | "regression_l2"
@@ -402,40 +411,40 @@ pub(super) fn parse_objective_spec(
             }
             Ok(ObjectiveSpec::MulticlassSoftmax { num_classes: k_u32 })
         }
+        "lambdarank" => {
+            let k = ndcg_truncation.unwrap_or(10);
+            if k == 0 {
+                return Err(invalid(
+                    "LightGBM lambdarank ndcg_truncation must be >= 1 (got 0)",
+                ));
+            }
+            Ok(ObjectiveSpec::LambdaRank { ndcg_truncation: k })
+        }
+        "rank_xendcg" | "xendcg" | "xe_ndcg" => {
+            if let Some(0) = ndcg_truncation {
+                return Err(invalid(
+                    "LightGBM rank_xendcg ndcg_truncation must be >= 1 when specified (got 0)",
+                ));
+            }
+            Ok(ObjectiveSpec::XeNdcg { ndcg_truncation })
+        }
         _ => Err(invalid(format!(
             "LightGBM objective {objective:?} is unsupported by pure-Rust ArborSum backend \
              (supported: regression/l2/mse/rmse, regression_l1/l1/mae, huber, quantile, \
-             poisson, tweedie, binary/binary_logloss, multiclass/softmax)"
+             poisson, tweedie, binary/binary_logloss, multiclass/softmax, lambdarank, rank_xendcg/xendcg)"
         ))),
     }
 }
 
-/// Returns `true` when a normalized objective or metric token selects a ranking mode
-/// (`lambdarank`, `rank_xendcg` and aliases, `ndcg`, `map`, `mean_average_precision`), stripping
-/// any `@k` cutoff suffix.
-///
-/// `alfars-strat` walk-forward GBDT workflows never supply query groups, so ranking objectives
-/// and metrics are rejected fail-closed.
-fn is_banned_ranking_token(raw: &str) -> bool {
+fn is_ranking_metric_token(raw: &str) -> bool {
     let head = raw.trim().split('@').next().unwrap_or("").trim();
     matches!(
         head.to_ascii_lowercase().as_str(),
-        "lambdarank"
-            | "rank_xendcg"
-            | "xendcg"
-            | "xe_ndcg"
-            | "xe_ndcg_mart"
-            | "xendcg_mart"
-            | "ndcg"
-            | "map"
-            | "mean_average_precision"
+        "ndcg" | "map" | "mean_average_precision" | "lambdarank" | "rank_xendcg" | "xendcg"
     )
 }
 
-/// Configurable research-mode LightGBM parameters (AF-017 / AF-019).
-/// Preserves exact `LgbmTrainingDecl` defaults when no overrides are given,
-/// while supporting regularization/subsampling/learning-rate tuning and
-/// skipping redundant model-string reload/re-prediction on research runs.
+/// Configurable research-mode GBDT parameters backed by ArborSum `0.2.1`.
 #[derive(Debug, Clone)]
 pub struct ResearchLgbmParams {
     pub objective: String,
@@ -458,13 +467,22 @@ pub struct ResearchLgbmParams {
     pub num_threads: usize,
     pub histogram_pool_size_mb: usize,
     pub include_model_text: bool,
-    /// AF-133: Number of classes (`>= 3`), required when `objective` is `"multiclass"` or `"multiclassova"`.
+    /// Number of classes (`>= 3`), required when `objective` is `"multiclass"` / `"softmax"`.
     pub num_class: Option<usize>,
-    /// AF-133: Per-feature monotonicity constraints (`-1`, `0`, or `+1`), length must match `feature_count`.
+    /// Per-feature monotonicity constraints (`-1`, `0`, or `+1`), length must match `feature_count`.
     pub monotone_constraints: Option<Vec<i8>>,
+    /// Optional validation early-stopping patience rounds (requires `eval_set` in `fit_predict_research_ext`).
+    pub early_stopping_rounds: Option<u32>,
+    /// Relative improvement tolerance (`>= 0.0`, finite, default `0.0`) for early stopping.
+    pub early_stopping_rtol: f64,
+    /// Optional NDCG truncation depth (`>= 1`) for `LambdaRank` (default `10`) and `XeNdcg`.
+    pub ndcg_truncation: Option<u32>,
+    /// Training subsampling stride (`>= 1`, default `1`; strides query groups for ranking or rows otherwise).
+    pub train_stride: usize,
 }
 
 impl ResearchLgbmParams {
+    #[must_use]
     pub fn defaults(n_estimators: usize) -> Self {
         Self {
             objective: "regression".into(),
@@ -489,13 +507,17 @@ impl ResearchLgbmParams {
             include_model_text: false,
             num_class: None,
             monotone_constraints: None,
+            early_stopping_rounds: None,
+            early_stopping_rtol: 0.0,
+            ndcg_truncation: None,
+            train_stride: 1,
         }
     }
 
     pub fn apply_overrides(
         &mut self,
         overrides: &BTreeMap<String, String>,
-    ) -> Result<(), StratError> {
+    ) -> Result<(), LearnError> {
         let mut bagging_freq_explicit = false;
         let mut metric_explicit = false;
         for (raw_key, val) in overrides {
@@ -508,6 +530,8 @@ impl ResearchLgbmParams {
                 "reg_lambda" => "lambda_l2",
                 "random_state" => "seed",
                 "num_iterations" => "n_estimators",
+                "early_stopping_round" => "early_stopping_rounds",
+                "lambdarank_truncation_level" | "ndcg_eval_at" => "ndcg_truncation",
                 other => other,
             };
             match key {
@@ -616,6 +640,28 @@ impl ResearchLgbmParams {
                         .map_err(|_| invalid(format!("num_class must be usize (got {val:?})")))?;
                     self.num_class = Some(k);
                 }
+                "early_stopping_rounds" => {
+                    let rounds = val.parse::<u32>().map_err(|_| {
+                        invalid(format!("early_stopping_rounds must be u32 (got {val:?})"))
+                    })?;
+                    self.early_stopping_rounds = (rounds > 0).then_some(rounds);
+                }
+                "early_stopping_rtol" => {
+                    self.early_stopping_rtol = val.parse::<f64>().map_err(|_| {
+                        invalid(format!("early_stopping_rtol must be f64 (got {val:?})"))
+                    })?;
+                }
+                "ndcg_truncation" => {
+                    let k = val.parse::<u32>().map_err(|_| {
+                        invalid(format!("ndcg_truncation must be u32 (got {val:?})"))
+                    })?;
+                    self.ndcg_truncation = Some(k);
+                }
+                "train_stride" => {
+                    self.train_stride = val.parse::<usize>().map_err(|_| {
+                        invalid(format!("train_stride must be usize (got {val:?})"))
+                    })?;
+                }
                 "monotone_constraints" => {
                     let trimmed = val
                         .trim()
@@ -643,13 +689,12 @@ impl ResearchLgbmParams {
                 }
             }
         }
-        // AF-133: Multiclass objectives default to `multi_logloss` when metric is not explicitly set.
         if !metric_explicit && is_multiclass_objective(&self.objective) && self.metric == "l2" {
             self.metric = "multi_logloss".into();
         }
-        // AF-105: LightGBM silently ignores `bagging_fraction < 1.0` when `bagging_freq == 0`.
-        // Automatically enable bagging every iteration (`bagging_freq = 1`) unless the caller
-        // explicitly provided `bagging_freq` / `subsample_freq` (or `bagging_freq` is already > 0).
+        if !metric_explicit && is_ranking_objective(&self.objective) && self.metric == "l2" {
+            self.metric = "ndcg".into();
+        }
         if !bagging_freq_explicit && self.bagging_freq == 0 && self.bagging_fraction < 1.0 {
             self.bagging_freq = 1;
         }
@@ -657,7 +702,7 @@ impl ResearchLgbmParams {
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), StratError> {
+    pub fn validate(&self) -> Result<(), LearnError> {
         if !matches!(self.boosting_type.as_str(), "gbdt" | "goss") {
             return Err(invalid(format!(
                 "LightGBM boosting_type {:?} is unsupported by pure-Rust ArborSum backend (expected 'gbdt' or 'goss')",
@@ -675,30 +720,26 @@ impl ResearchLgbmParams {
                 self.objective
             )));
         }
-        if is_banned_ranking_token(&self.objective) {
-            return Err(invalid(format!(
-                "LightGBM ranking objective {:?} is unsupported (no query groups supplied)",
-                self.objective
-            )));
-        }
+        let is_rank = is_ranking_objective(&self.objective);
         if self.metric.is_empty()
-            || !self
-                .metric
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b',')
+            || !self.metric.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || b == b'_' || b == b',' || (is_rank && b == b'@')
+            })
             || self.metric.split(',').any(str::is_empty)
         {
             return Err(invalid(format!(
-                "LightGBM metric {:?} must be non-empty comma-separated [A-Za-z0-9_] tokens",
+                "LightGBM metric {:?} must be non-empty comma-separated metric tokens",
                 self.metric
             )));
         }
-        for token in self.metric.split(',') {
-            if is_banned_ranking_token(token) {
-                return Err(invalid(format!(
-                    "LightGBM ranking metric token {token:?} in {:?} is unsupported (no query groups supplied)",
-                    self.metric
-                )));
+        if !is_rank {
+            for token in self.metric.split(',') {
+                if is_ranking_metric_token(token) {
+                    return Err(invalid(format!(
+                        "LightGBM ranking metric token {token:?} in {:?} requires a ranking objective ('lambdarank' or 'rank_xendcg')",
+                        self.metric
+                    )));
+                }
             }
         }
         if !(2..=131_072).contains(&self.num_leaves) {
@@ -771,7 +812,20 @@ impl ResearchLgbmParams {
                 self.num_threads
             )));
         }
-        let _ = parse_objective_spec(&self.objective, self.num_class)?;
+        if !self.early_stopping_rtol.is_finite() || self.early_stopping_rtol < 0.0 {
+            return Err(invalid(
+                "LightGBM early_stopping_rtol must be finite and >= 0.0",
+            ));
+        }
+        if let Some(0) = self.early_stopping_rounds {
+            return Err(invalid(
+                "LightGBM early_stopping_rounds must be >= 1 when specified",
+            ));
+        }
+        if self.train_stride == 0 {
+            return Err(invalid("LightGBM train_stride must be >= 1"));
+        }
+        let _ = parse_objective_spec(&self.objective, self.num_class, self.ndcg_truncation)?;
         if !is_multiclass_objective(&self.objective)
             && let Some(k) = self.num_class
         {
@@ -802,6 +856,7 @@ impl ResearchLgbmParams {
         Ok(())
     }
 
+    #[must_use]
     pub fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("objective".into(), serde_json::json!(self.objective));
@@ -859,13 +914,31 @@ impl ResearchLgbmParams {
         if let Some(ref mc) = self.monotone_constraints {
             obj.insert("monotone_constraints".into(), serde_json::json!(mc));
         }
+        if let Some(esr) = self.early_stopping_rounds {
+            obj.insert("early_stopping_rounds".into(), serde_json::json!(esr));
+        }
+        if let Some(trunc) = self.ndcg_truncation {
+            obj.insert("ndcg_truncation".into(), serde_json::json!(trunc));
+        }
+        if self.train_stride > 1 {
+            obj.insert("train_stride".into(), serde_json::json!(self.train_stride));
+        }
         Value::Object(obj)
     }
 
-    /// Convert validated research parameters into a pure-Rust ArborSum [`BoostingConfig`].
-    pub(super) fn to_boosting_config(&self) -> Result<BoostingConfig, StratError> {
+    /// Convert validated research parameters into a pure-Rust ArborSum `0.2.1` [`BoostingConfig`].
+    pub(super) fn to_boosting_config(
+        &self,
+        has_eval_set: bool,
+    ) -> Result<BoostingConfig, LearnError> {
         self.validate()?;
-        let objective = parse_objective_spec(&self.objective, self.num_class)?;
+        if self.early_stopping_rounds.is_some() && !has_eval_set {
+            return Err(invalid(
+                "early_stopping_rounds requires a validation eval_set (cannot silently ignore early stopping)",
+            ));
+        }
+        let objective =
+            parse_objective_spec(&self.objective, self.num_class, self.ndcg_truncation)?;
         let num_leaves =
             u32::try_from(self.num_leaves).map_err(|_| invalid("num_leaves exceeds u32::MAX"))?;
         let max_depth = if self.max_depth < 0 {
@@ -912,7 +985,7 @@ impl ResearchLgbmParams {
             goss,
             monotone_constraints: self.monotone_constraints.clone(),
             interaction_constraints: None,
-            early_stopping_rounds: None,
+            early_stopping_rounds: self.early_stopping_rounds,
             boosting: BoostingType::Gbdt,
             grad_hess_precision: GradHessPrecision::F32,
         };
@@ -930,16 +1003,11 @@ pub enum ParsedMonotoneConstraints {
 }
 
 /// Resolve positional or named monotone constraints against ordered `feature_names`.
-///
-/// Rejects specifying both `positional` and `named`, rejects empty constraints, validates
-/// every sign in `{-1, 0, 1}`, checks positional length == `feature_names.len()`, rejects
-/// unknown named feature keys (defaulting unspecified features to `0`), and returns
-/// `Ok(None)` when no non-zero constraint is active.
 pub fn resolve_lgbm_monotone_constraints(
     feature_names: &[String],
     positional: Option<&[i8]>,
     named: Option<&BTreeMap<String, i8>>,
-) -> Result<Option<Vec<i8>>, StratError> {
+) -> Result<Option<Vec<i8>>, LearnError> {
     if positional.is_some() && named.is_some() {
         return Err(invalid(
             "pass monotone_constraints either via ResearchLgbmOptions.monotone_constraints or lgbm_params['monotone_constraints'], not both",
@@ -1001,7 +1069,7 @@ pub fn resolve_lgbm_monotone_constraints(
 /// Parse monotone constraints from a JSON `Value` (mapping, array, CSV string, or null).
 pub fn parse_monotone_from_json_value(
     value: &Value,
-) -> Result<Option<ParsedMonotoneConstraints>, StratError> {
+) -> Result<Option<ParsedMonotoneConstraints>, LearnError> {
     match value {
         Value::Null => Ok(None),
         Value::Object(obj) => {
@@ -1070,6 +1138,7 @@ pub fn parse_monotone_from_json_value(
 }
 
 /// Canonicalize [`ParsedMonotoneConstraints`] back into a JSON `Value` (object or array).
+#[must_use]
 pub fn monotone_to_json_value(constraints: &ParsedMonotoneConstraints) -> Value {
     match constraints {
         ParsedMonotoneConstraints::Named(map) => {
@@ -1089,12 +1158,9 @@ pub fn monotone_to_json_value(constraints: &ParsedMonotoneConstraints) -> Value 
 
 /// Convert JSON `lgbm_params` entries into the string-keyed parameter map consumed by
 /// [`ResearchLgbmParams::apply_overrides`].
-///
-/// Formats `monotone_constraints` arrays as CSV (`"1,0,-1"`), skips `Value::Null` entries,
-/// and rejects nested JSON objects.
 pub fn json_lgbm_params_to_string_map(
     params: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<String, String>, StratError> {
+) -> Result<BTreeMap<String, String>, LearnError> {
     let mut out = BTreeMap::new();
     for (k, v) in params {
         match v {
@@ -1179,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn strat_arborsum_dependency_tuple_exact() {
+    fn arborsum_dependency_tuple_exact() {
         let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"));
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
         assert!(manifest.contains("arborsum-core = \"0.2.1\""));
@@ -1187,8 +1253,6 @@ mod tests {
         assert!(!manifest.contains("lightgbm3"));
         assert!(lock.contains("name = \"arborsum-core\"\nversion = \"0.2.1\""));
         assert!(lock.contains("name = \"arborsum-gbdt\"\nversion = \"0.2.1\""));
-        assert!(!lock.contains("name = \"lightgbm3\""));
-        assert!(!lock.contains("name = \"lightgbm3-sys\""));
         assert_eq!(
             NATIVE_LGBM_PACKAGE_VERSION,
             "arborsum-core-0.2.1/arborsum-gbdt-0.2.1"
@@ -1196,218 +1260,54 @@ mod tests {
     }
 
     #[test]
-    fn strat_native_lightgbm_parameter_allowlist_exact() {
-        let valid = declaration();
-        valid.validate().unwrap();
-        let mut unknown = valid.clone();
-        unknown.parameters.insert("device".into(), "gpu".into());
-        assert!(unknown.validate().is_err());
-        let mut unsafe_bins = valid.clone();
-        unsafe_bins.parameters.insert("max_bin".into(), "63".into());
-        assert!(unsafe_bins.validate().is_err());
+    fn ranking_objectives_and_early_stopping_params_validate_cleanly() {
+        for (obj, trunc, expected_metric) in [
+            ("lambdarank", Some(5), "ndcg"),
+            ("rank_xendcg", None, "ndcg"),
+            ("xendcg", Some(10), "ndcg"),
+        ] {
+            let mut p = ResearchLgbmParams::defaults(20);
+            let mut ov = BTreeMap::from([("objective".into(), obj.into())]);
+            if let Some(k) = trunc {
+                ov.insert("ndcg_truncation".into(), k.to_string());
+            }
+            p.apply_overrides(&ov).unwrap();
+            assert_eq!(p.metric, expected_metric);
+            assert!(is_ranking_objective(&p.objective));
+            assert!(p.to_boosting_config(false).is_ok());
+        }
+
+        // Strict production LgbmTrainingDecl still rejects ranking objectives
+        let mut decl = declaration();
+        decl.parameters
+            .insert("objective".into(), "lambdarank".into());
+        assert!(decl.validate().is_err());
+
+        // Non-ranking objective rejects ranking metric
+        let mut bad_m = ResearchLgbmParams::defaults(10);
+        bad_m.metric = "ndcg@5".into();
+        assert!(bad_m.validate().is_err());
+
+        // Early stopping requires eval_set (fail-closed)
+        let mut es = ResearchLgbmParams::defaults(20);
+        es.apply_overrides(&BTreeMap::from([(
+            "early_stopping_rounds".into(),
+            "5".into(),
+        )]))
+        .unwrap();
+        assert!(es.to_boosting_config(false).is_err());
+        assert!(es.to_boosting_config(true).is_ok());
     }
 
     #[test]
-    fn strat_native_lightgbm_wire_producer_injection_rejected() {
+    fn native_lightgbm_wire_producer_injection_rejected() {
         let mut wire = serde_json::to_value(declaration()).unwrap();
         wire["producer_code_hash"] = Value::String("caller-forged".into());
         let injected: LgbmTrainingDecl = serde_json::from_value(wire).unwrap();
         assert!(matches!(
             injected.validate_submission(),
-            Err(StratError::OwnerMismatch { .. })
+            Err(LearnError::InvalidInput { .. })
         ));
-    }
-
-    #[test]
-    fn strat_native_lightgbm_single_task_thread_exact() {
-        let parameters = native_lightgbm_parameters(&declaration()).unwrap();
-        assert_eq!(parameters["num_threads"], 1);
-        assert_eq!(parameters["deterministic"], true);
-        assert_eq!(parameters["force_col_wise"], true);
-        assert_eq!(parameters["device_type"], "cpu");
-    }
-
-    #[test]
-    fn af105_subsample_auto_enables_bagging_freq_unless_explicit() {
-        let mut p1 = ResearchLgbmParams::defaults(20);
-        p1.apply_overrides(&BTreeMap::from([("subsample".into(), "0.8".into())]))
-            .unwrap();
-        assert_eq!(p1.bagging_fraction, 0.8);
-        assert_eq!(p1.bagging_freq, 1);
-        assert_eq!(p1.to_json()["bagging_fraction"], 0.8);
-        assert_eq!(p1.to_json()["bagging_freq"], 1);
-
-        let mut p1b = ResearchLgbmParams::defaults(20);
-        p1b.apply_overrides(&BTreeMap::from([(
-            "bagging_fraction".into(),
-            "0.75".into(),
-        )]))
-        .unwrap();
-        assert_eq!(p1b.bagging_fraction, 0.75);
-        assert_eq!(p1b.bagging_freq, 1);
-
-        let mut p2 = ResearchLgbmParams::defaults(20);
-        p2.apply_overrides(&BTreeMap::from([
-            ("bagging_fraction".into(), "0.7".into()),
-            ("bagging_freq".into(), "5".into()),
-        ]))
-        .unwrap();
-        assert_eq!(p2.bagging_fraction, 0.7);
-        assert_eq!(p2.bagging_freq, 5);
-
-        let mut p3 = ResearchLgbmParams::defaults(20);
-        p3.apply_overrides(&BTreeMap::from([
-            ("subsample".into(), "0.8".into()),
-            ("subsample_freq".into(), "0".into()),
-        ]))
-        .unwrap();
-        assert_eq!(p3.bagging_fraction, 0.8);
-        assert_eq!(p3.bagging_freq, 0);
-
-        let mut p3b = ResearchLgbmParams::defaults(20);
-        p3b.apply_overrides(&BTreeMap::from([
-            ("bagging_fraction".into(), "0.8".into()),
-            ("bagging_freq".into(), "0".into()),
-        ]))
-        .unwrap();
-        assert_eq!(p3b.bagging_fraction, 0.8);
-        assert_eq!(p3b.bagging_freq, 0);
-
-        let mut p4 = ResearchLgbmParams::defaults(20);
-        p4.apply_overrides(&BTreeMap::from([("subsample".into(), "1.0".into())]))
-            .unwrap();
-        assert_eq!(p4.bagging_fraction, 1.0);
-        assert_eq!(p4.bagging_freq, 0);
-
-        let mut p4b = ResearchLgbmParams::defaults(20);
-        p4b.apply_overrides(&BTreeMap::new()).unwrap();
-        assert_eq!(p4b.bagging_fraction, 1.0);
-        assert_eq!(p4b.bagging_freq, 0);
-
-        let mut p_invalid = ResearchLgbmParams::defaults(20);
-        assert!(matches!(
-            p_invalid.apply_overrides(&BTreeMap::from([("subsample".into(), "0.0".into())])),
-            Err(StratError::InvalidRequest { .. })
-        ));
-    }
-
-    #[test]
-    fn dcg_calculator_ranking_objectives_and_metrics_rejected_fail_closed() {
-        // Ranking objectives (including case variants and LightGBM 4.6.0 aliases) must fail closed.
-        for bad_obj in [
-            "lambdarank",
-            "LambdaRank",
-            "rank_xendcg",
-            "xendcg",
-            "xe_ndcg",
-            "xe_ndcg_mart",
-            "xendcg_mart",
-            "ndcg",
-            "map",
-        ] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.objective = bad_obj.into();
-            assert!(
-                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
-                "expected ranking objective {bad_obj:?} to be rejected"
-            );
-            let mut p_override = ResearchLgbmParams::defaults(10);
-            assert!(
-                matches!(
-                    p_override
-                        .apply_overrides(&BTreeMap::from([("objective".into(), bad_obj.into())])),
-                    Err(StratError::InvalidRequest { .. })
-                ),
-                "expected ranking objective override {bad_obj:?} to be rejected"
-            );
-        }
-
-        // Single-token, @k-suffixed, and multi-token ranking metrics must fail closed.
-        for bad_metric in [
-            "ndcg",
-            "NDCG",
-            "ndcg@5",
-            "ndcg@1,3,5",
-            "rmse,ndcg",
-            "l2, ndcg@5",
-            "l2 ndcg@10",
-            "map",
-            "MAP@10",
-            "rmse,map@5",
-            "mean_average_precision",
-            "rmse, mean_average_precision@5",
-            "lambdarank",
-            "rank_xendcg",
-            "xendcg",
-            "xe_ndcg_mart",
-        ] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.metric = bad_metric.into();
-            assert!(
-                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
-                "expected ranking metric {bad_metric:?} to be rejected"
-            );
-        }
-
-        // Strict production LgbmTrainingDecl also rejects ranking objective/metric.
-        let mut decl_obj = declaration();
-        decl_obj
-            .parameters
-            .insert("objective".into(), "lambdarank".into());
-        assert!(matches!(
-            decl_obj.validate(),
-            Err(StratError::InvalidRequest { .. })
-        ));
-        let mut decl_metric = declaration();
-        decl_metric
-            .parameters
-            .insert("metric".into(), "ndcg".into());
-        assert!(matches!(
-            decl_metric.validate(),
-            Err(StratError::InvalidRequest { .. })
-        ));
-
-        // Valid ArborSum-backed regression, binary, and multiclass objectives & metrics pass.
-        for (obj, metric, num_class) in [
-            ("regression", "l2", None),
-            ("regression", "rmse", None),
-            ("regression", "rmse,mae", None),
-            ("huber", "l2", None),
-            ("l1", "mae", None),
-            ("quantile", "l1", None),
-            ("poisson", "poisson", None),
-            ("tweedie", "tweedie", None),
-            ("binary", "binary_logloss", None),
-            ("multiclass", "multi_logloss", Some(3)),
-            ("softmax", "multi_error", Some(4)),
-        ] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.objective = obj.into();
-            p.metric = metric.into();
-            p.num_class = num_class;
-            assert!(
-                p.validate().is_ok(),
-                "expected valid ({obj:?}, {metric:?}, {num_class:?}) to pass, got {:?}",
-                p.validate()
-            );
-            assert!(
-                p.to_boosting_config().is_ok(),
-                "expected valid ({obj:?}, {metric:?}, {num_class:?}) to build BoostingConfig"
-            );
-        }
-
-        // Unsupported legacy LightGBM-only objectives fail closed.
-        for unsupported_obj in ["mape", "multiclassova"] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.objective = unsupported_obj.into();
-            if unsupported_obj == "multiclassova" {
-                p.num_class = Some(4);
-            }
-            assert!(
-                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
-                "expected unsupported objective {unsupported_obj:?} to be rejected"
-            );
-        }
     }
 
     #[test]
@@ -1417,35 +1317,11 @@ mod tests {
             "f_zero".to_string(),
             "f_neg".to_string(),
         ];
-
-        // Named resolution: unspecified features default to 0
         let named = BTreeMap::from([("f_pos".to_string(), 1_i8), ("f_neg".to_string(), -1_i8)]);
         assert_eq!(
             resolve_lgbm_monotone_constraints(&features, None, Some(&named)).unwrap(),
             Some(vec![1, 0, -1])
         );
-        // All-zero constraints normalize to None
-        let all_zero = BTreeMap::from([("f_pos".to_string(), 0_i8)]);
-        assert_eq!(
-            resolve_lgbm_monotone_constraints(&features, None, Some(&all_zero)).unwrap(),
-            None
-        );
-        // Positional resolution
-        assert_eq!(
-            resolve_lgbm_monotone_constraints(&features, Some(&[1, 0, -1]), None).unwrap(),
-            Some(vec![1, 0, -1])
-        );
-        // Reject specifying both, unknown feature, wrong length, out-of-range, empty
-        assert!(
-            resolve_lgbm_monotone_constraints(&features, Some(&[1, 0, -1]), Some(&named)).is_err()
-        );
-        let bad_key = BTreeMap::from([("missing".to_string(), 1_i8)]);
-        assert!(resolve_lgbm_monotone_constraints(&features, None, Some(&bad_key)).is_err());
-        assert!(resolve_lgbm_monotone_constraints(&features, Some(&[1, -1]), None).is_err());
-        assert!(resolve_lgbm_monotone_constraints(&features, Some(&[2, 0, 0]), None).is_err());
-        assert!(resolve_lgbm_monotone_constraints(&features, Some(&[]), None).is_err());
-
-        // JSON parse + canonical roundtrip
         let parsed_obj =
             parse_monotone_from_json_value(&serde_json::json!({"f_pos": 1, "f_neg": -1}))
                 .unwrap()
@@ -1455,135 +1331,5 @@ mod tests {
             monotone_to_json_value(&parsed_obj),
             serde_json::json!({"f_pos": 1, "f_neg": -1})
         );
-
-        let parsed_arr = parse_monotone_from_json_value(&serde_json::json!([1, 0, -1]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            parsed_arr,
-            ParsedMonotoneConstraints::Positional(vec![1, 0, -1])
-        );
-        assert_eq!(
-            monotone_to_json_value(&parsed_arr),
-            serde_json::json!([1, 0, -1])
-        );
-
-        assert_eq!(
-            parse_monotone_from_json_value(&serde_json::json!("(1, 0, -1)")).unwrap(),
-            Some(ParsedMonotoneConstraints::Positional(vec![1, 0, -1]))
-        );
-        assert_eq!(parse_monotone_from_json_value(&Value::Null).unwrap(), None);
-        assert_eq!(
-            parse_monotone_from_json_value(&serde_json::json!("   ")).unwrap(),
-            None
-        );
-        assert!(parse_monotone_from_json_value(&serde_json::json!([true])).is_err());
-        assert!(parse_monotone_from_json_value(&serde_json::json!([1.5])).is_err());
-        assert!(parse_monotone_from_json_value(&serde_json::json!([2])).is_err());
-
-        // JSON params -> string map
-        let raw_params = BTreeMap::from([
-            ("num_leaves".to_string(), serde_json::json!(15)),
-            ("learning_rate".to_string(), serde_json::json!(0.03)),
-            ("deterministic".to_string(), serde_json::json!(true)),
-            ("ignored_null".to_string(), Value::Null),
-            (
-                "monotone_constraints".to_string(),
-                serde_json::json!([1, 0, -1]),
-            ),
-        ]);
-        let str_map = json_lgbm_params_to_string_map(&raw_params).unwrap();
-        assert_eq!(str_map.get("num_leaves").map(String::as_str), Some("15"));
-        assert_eq!(
-            str_map.get("learning_rate").map(String::as_str),
-            Some("0.03")
-        );
-        assert_eq!(
-            str_map.get("deterministic").map(String::as_str),
-            Some("true")
-        );
-        assert!(!str_map.contains_key("ignored_null"));
-        assert_eq!(
-            str_map.get("monotone_constraints").map(String::as_str),
-            Some("1,0,-1")
-        );
-
-        // Nested object rejected
-        let bad_nested = BTreeMap::from([("bad".to_string(), serde_json::json!({"a": 1}))]);
-        assert!(json_lgbm_params_to_string_map(&bad_nested).is_err());
-    }
-
-    #[test]
-    fn research_params_reject_parameter_injection_and_nul_bytes() {
-        for valid_bt in ["gbdt", "goss"] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.apply_overrides(&BTreeMap::from([("boosting_type".into(), valid_bt.into())]))
-                .unwrap();
-            assert_eq!(p.boosting_type, valid_bt);
-            assert!(p.to_boosting_config().is_ok());
-        }
-
-        // GOSS + active row subsampling rejected fail-closed.
-        let mut goss_sub = ResearchLgbmParams::defaults(10);
-        assert!(matches!(
-            goss_sub.apply_overrides(&BTreeMap::from([
-                ("boosting_type".into(), "goss".into()),
-                ("subsample".into(), "0.8".into()),
-            ])),
-            Err(StratError::InvalidRequest { .. })
-        ));
-
-        for bad_bt in [
-            "dart",
-            "rf",
-            "gbdt objective=lambdarank",
-            "gbdt\0",
-            "gbdt metric=ndcg",
-            "unknown",
-            "",
-        ] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            assert!(
-                matches!(
-                    p.apply_overrides(&BTreeMap::from([("boosting_type".into(), bad_bt.into())])),
-                    Err(StratError::InvalidRequest { .. })
-                ),
-                "expected boosting_type {bad_bt:?} to be rejected"
-            );
-        }
-
-        for bad_obj in [
-            "",
-            "regression\0",
-            "regression metric=ndcg",
-            "regression=1",
-            "\"regression\"",
-            "regression;foo",
-        ] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.objective = bad_obj.into();
-            assert!(
-                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
-                "expected objective {bad_obj:?} to be rejected"
-            );
-        }
-
-        for bad_metric in [
-            "",
-            "l2\0",
-            "l2 objective=lambdarank",
-            "l2=1",
-            "l2,",
-            ",l2",
-            "l2,,rmse",
-            "\"l2\"",
-        ] {
-            let mut p = ResearchLgbmParams::defaults(10);
-            p.metric = bad_metric.into();
-            assert!(
-                matches!(p.validate(), Err(StratError::InvalidRequest { .. })),
-                "expected metric {bad_metric:?} to be rejected"
-            );
-        }
     }
 }

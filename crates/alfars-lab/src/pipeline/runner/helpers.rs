@@ -302,7 +302,7 @@ pub fn extract_lgbm_spec_monotone(
         .and_then(|m| m.get(LGBM_MONOTONE_KEY))
     {
         None => Ok(None),
-        Some(v) => parse_monotone_from_json_value(v).map_err(LabError::Strat),
+        Some(v) => parse_monotone_from_json_value(v).map_err(LabError::from),
     }
 }
 
@@ -340,7 +340,7 @@ pub fn lgbm_spec_to_options_params(
                 .collect()
         })
         .unwrap_or_default();
-    let mut params = json_lgbm_params_to_string_map(&filtered).map_err(LabError::Strat)?;
+    let mut params = json_lgbm_params_to_string_map(&filtered).map_err(LabError::from)?;
     match parsed_mc {
         Some(ParsedMonotoneConstraints::Named(map)) => Ok((params, Some(map))),
         Some(ParsedMonotoneConstraints::Positional(vec)) => {
