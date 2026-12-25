@@ -31,6 +31,7 @@ Append-only timeline of durable records explaining **why** non-trivial trade-off
 | [ADR-023](ADR-023-l4-alfars-py-abi3-and-legacy-exit.md) | First-Principles L4 Part 2 (`alfars-py` & `py-alfars/`) — `abi3-py311` Single-Wheel Release, 100% Legacy Exit, Push-Down Thinning, Balanced Rust 2024 Decomposition & 20th Strict Lint Ratchet | Accepted / Implemented (Stages 1–3 Complete) |
 | [ADR-024](ADR-024-workspace-zero-legacy-data-strict-lint-and-granularity.md) | Workspace-Wide Zero-Legacy Elimination, L1 `alfars-data` Hardening & 21st Strict Lint Ratchet, and Workspace File Granularity Polish | Accepted / Implemented (Stages 1–5 Complete + Zero-CVE & Safety Hardening) |
 | [ADR-025](ADR-025-akshare-first-class-source-alpha-zoo-and-engine-perf.md) | First-Class Pure-Rust AkShare Source, Open-Source Alpha Zoo (450 Factors) & Wave 6A/6B Engine Performance | Accepted / Implemented (D1–D3 Complete) |
+| [ADR-026](ADR-026-alfars-learn-and-quant-infra.md) | L2a `alfars-learn` Separation, 3-Slot Causal `Pipeline`, Dual-Solver `alfars-book` & Quant Infrastructure Expansion | Accepted / Implemented (22-Crate Workspace Complete) |
 
 ## Format
 

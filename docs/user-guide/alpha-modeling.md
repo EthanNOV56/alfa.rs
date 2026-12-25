@@ -1,8 +1,8 @@
-# Alpha Modeling & Walk-Forward Learning (`alfars-strat`)
+# Alpha Modeling & Walk-Forward Learning (`alfars-learn`, `alfars-strat`)
 
-`alfars-strat` is a pure-compute, zero-L1-dependency, I/O-free alpha modeling engine that combines factor signals into point-in-time (PIT) cross-sectional return forecasts via purged walk-forward penalized linear models, strictly causal online expert stacking, native LightGBM gradient-boosted trees, and stateless signal blending.
+Alpha modeling separates pure numerical/tensor causal learning (**L2a `alfars-learn`**) from financial domain workflows (**L2b `alfars-strat`**): `alfars-learn` owns domain-neutral purged walk-forward scheduling, penalized linear solvers (`StatOxide 0.7.0`), causal cross-impact walk-forward CV, pure-Rust `ArborSum 0.2.1` GBDT, and optional `burn 0.22.1` neural training; `alfars-strat` binds financial factor panels, missing-value semantics, online expert stacking, signal blending, and ecological role guardrails (`Feature` / `AlphaScore` / `DirectWeights`).
 
-All four workflows share a single authoritative date-index scheduler, identical cross-sectional preprocessing kernels (delegated to `alfars-expr`), and bit-exact batch-to-live inference parity.
+All modeling workflows share a single authoritative date-index scheduler (`RefitCadence::TradingDays` or `RefitCadence::CalendarYear`), identical cross-sectional preprocessing kernels (delegated to `alfars-expr`), and bit-exact batch-to-live inference parity.
 
 ## Modeling Workflows
 
@@ -58,14 +58,33 @@ bt = lab.backtest(online, top_k=10)
 
 ### 3. Pure-Rust Walk-Forward GBDT (`LgbmSpec` / `lab.strat.research_lgbm`)
 
-Runs deterministic walk-forward GBDT training and inference through pure-Rust, `#![forbid(unsafe_code)]` [`arborsum-core` / `arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) isolated strictly inside `alfars-strat::lgbm` (zero C++/CMake build dependency and zero Python LightGBM runtime in the production path, with exact LightGBM v4 `.txt` model export/import interop):
+Runs deterministic walk-forward GBDT training and inference through pure-Rust, `#![forbid(unsafe_code)]` [`arborsum-core` / `arborsum-gbdt 0.2.1`](https://crates.io/crates/arborsum-gbdt) isolated strictly inside L2a `alfars-learn::gbdt` (zero C++/CMake build dependency and zero Python LightGBM runtime in the production path, with exact LightGBM v4 `.txt` model export/import interop):
 
-- Supports `regression`/`l2`, `l1`/`mae`, `huber`, `quantile`, `poisson`, `tweedie`, `binary`, `multiclass`/`softmax` (with `num_class >= 3`), `boosting_type` (`"gbdt"` or `"goss"`), and named or positional `monotone_constraints` validated against active feature ordering.
+- Supports `regression`/`l2`, `l1`/`mae`, `huber`, `quantile`, `poisson`, `tweedie`, `binary`, `multiclass`/`softmax` (with `num_class >= 3`), **listwise/pairwise cross-sectional ranking** (`lambdarank`, `rank_xendcg`, with per-date query groups constructed automatically and configurable `ndcg_truncation`), `boosting_type` (`"gbdt"` or `"goss"`), and named or positional `monotone_constraints` validated against active feature ordering.
+- Supports `refit_cadence` (`"calendar_year"` or trading-day cadence), per-row `sample_weight_expr`, chronological validation splits (`eval_frac`) with `early_stopping_rounds`, and whole-date `train_stride` subsampling.
 - Guarantees bit-exact (`0`-ULP) `1T == NT` thread-count determinism under `deterministic=True`.
 - Preserves native feature `NaN`s for split routing while propagating `MissingReason::NotInUniverse` and `MissingReason::NotTradable` masks unchanged.
-- **Ranking-mode guard**: cross-sectional ranking objectives (`lambdarank`, `rank_xendcg`, `xe_ndcg_mart`, etc.) require explicit per-date query-group boundaries (`group` counts) rather than flat pooled matrices; passing an unsupported ranking objective without group construction fails closed with `StratError::InvalidRequest` / `ValueError`.
 
-### 4. Stateless Signal Blending (`BlendSpec` / `lab.strat.preview`)
+### 4. Optional Pure-Rust Walk-Forward Neural Models (`NeuralSpec` / `lab.strat.research_neural`)
+
+`NeuralSpec` and `lab.strat.research_neural` are **unconditionally exposed** on the Python and Rust surfaces regardless of build flags so research configs stay portable across wheels. Check `al.compiled_features()["nn"]` at runtime; builds without `--features nn` fail closed cleanly with `RuntimeError` (`optional feature 'nn' is disabled`).
+
+When built with `--features nn` (`just build-nn`, backed by pure-Rust `burn 0.22.1` `burn-flex`+`simd`+`rayon`, or `--features nn-cuda` / `nn-wgpu`):
+
+- **Architectures**: `ConditionedMlp` (with optional causal macro-series LSTM encoder) and `CausalConvTransformer` (causal depthwise temporal convolution + attention over rolling sequences with contiguous `train → eval` history warmup across purge gaps).
+- **Differentiable Subspace Projection**: `SubspaceProjectionKind` (`"none"`, `"intercept_only"`, `"basis_matrix"`) projects predictions orthogonally against precomputed per-date rank-revealing SVD bases $Q_t$ ($P_t = I - Q_t Q_t^\top$) inside the autodiff graph and in full `f64` precision at OOS evaluation.
+- **Financial & General Losses**: `mse`, `huber`, `projected_sharpe` (smooth overlap-pair turnover + L2), `net_sharpe` (mask-outside-sqrt smooth L1 turnover & shorting cost), and `moment_minimax` (adversarial pricing-error minimization with detached saddle updates).
+- **Deterministic Multi-Seed Averaging**: Per-seed parameter initialization is serialized under a process-global RNG lock and averaged across configured `seeds` after exact `f64` projection and loss-matched scaling.
+
+### 5. Three-Ecological-Slot `Pipeline` (`Feature` · `AlphaScore` · `DirectWeights`)
+
+Every supervised model spec (`LinearSpec`, `LgbmSpec`, `OnlineExpertSpec`, `NeuralSpec`) accepts `role="feature" | "alpha_score" | "direct_weights"` (default `"alpha_score"` for full backward compatibility):
+
+1. **Slot 1 — `role="feature"` (`Pipeline(learned_features=...)`)**: Runs purged walk-forward models **before** downstream factors and models, registering each strictly causal OOS prediction as a lagged `FactorValueRecord` addressable by downstream factor expressions and models.
+2. **Slot 2 — `role="alpha_score"` (`Pipeline(models=...)`)**: Standard alpha signal workflow feeding `BlendSpec` → `BookSpec` (`kkt`/`qp`/`admm`/`erc`) → `ExecutionSpec`.
+3. **Slot 3 — `role="direct_weights"` (`Pipeline(..., direct_weights_guardrail=al.DirectWeightsGuardrail(...))`)**: End-to-end weight-predicting models bypass `BookSpec` optimization (setting both `DirectWeights` and `optimizer=` fails closed) and pass through exact 2-multiplier KKT Euclidean projection (`|w_i| <= max_abs_weight`, `sum |w_i| <= max_gross_exposure`, `lo <= sum w_i <= hi`, optional `long_only`, and PIT `zero_non_tradable`) directly into explicit-weight execution. All three slots are certified under `lab.audit_truncation(..., tol=0.0)`.
+
+### 6. Stateless Signal Blending (`BlendSpec` / `lab.strat.preview`)
 
 Combines multiple factors or model outputs cross-sectionally without training labels:
 

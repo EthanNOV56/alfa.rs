@@ -15,10 +15,11 @@
 2. **Tier-2 (`tier="t2"`) — Compounding NAV Account Engine (Default)**:
    - Tracks realized cash, share holdings, NAV, PnL, turnover, and transaction costs sequentially day by day with strict equity conservation and bankruptcy floor (`equity <= 0` freezes NAV at `0.0`).
    - Supports continuous-share and integer board-lot settlement (`lot_size`, `lot_rounding`), `sell_before_buy` ordering (sells-first or buys-first with wash-trade protection), flat and square-root market-impact slippage (`slippage_model="flat" | "sqrt_impact"`), brokerage-only minimum commission floors (`min_commission`), futures `contract_multiplier`, point-in-time CN A-share / convertible-bond statutory fee schedules (`fee_schedule="cn_ashare_pit" | "cn_cb_pit"`), and board price-limit / suspension tradability locks (`tradable=True`, `limit_rule`).
-3. **Intraday Snapshot Sweep & FIFO MBO Limit Order Book (`matching="snapshot" | "lob"`)**:
+3. **Intraday Snapshot Sweep, FIFO MBO Limit Order Book & Intraday Microstructure Research (`matching="snapshot" | "lob"`, `IntradayResearchLab`)**:
    - Zero-I/O intraday replay invoked via `lab.run_pseudo_prod(..., matching="snapshot" | "lob", matching_source=...)`:
      - **`"snapshot"`**: L1/L2 multi-slice order-book sweeps (`"open"`, `"close"`, `"vwap"` across up to 8 slices with limit-price gates).
      - **`"lob"`**: Deterministic price-time FIFO Market-By-Order (`Add` / `Cancel` / `Modify` / `Trade`) queue-ahead matching, passive/aggressive order injection, worst-segment lot & min-commission trimming, two-leg futures rolls, and post-sell greedy lot top-up.
+   - **Session-Segmented Intraday Microstructure Research (`IntradayResearchLab`)**: Loads standard Apache Parquet v2 RowGroup-per-key L2 bar files (`SessionSegment`, `IntradayBarAxis`), streams bounded-memory symbol chunks, computes multi-level LOB OFI / MLOFI / trade imbalance, runs causal cross-impact walk-forward evaluation (`r2_oos`), and simulates session-isolated intraday execution via `simulate_intraday_taker_bars` (non-overlapping `step = horizon_bars`, half-spread + fee net returns) and `simulate_passive_exec_skew` (signal-driven TWAP child-order deferral skew with explicit causal `+latency_bars`, zero cross-session bleed).
 
 ---
 
@@ -146,6 +147,15 @@ bt = al.simulate_nav_backtest(
 )
 # Returns {"nav", "ret", "pnl", "turnover", "cost", "cash_ratio", "realized_weights", "active_holdings"}
 ```
+
+### Weighted Benchmark (`lab.benchmark(..., weights=...)`)
+
+In addition to `method="equal_weight"`, `lab.benchmark(mask=..., weights=...)` accepts a panel field name, `Factor`, or `(T, N)` weight matrix (cross-sectionally simplex-normalized per date into frictionless explicit-weight execution, failing closed on negative or non-finite weights while preserving `equal_weight` behavior verbatim when `weights=None`).
+
+### Session-Segmented Intraday Execution Simulators (`alfars-executor::intraday::exec_skew`)
+
+- **`alfars.simulate_intraday_taker_bars(...)`**: Evaluates causal taker bar strategies strictly within each `SessionSegment` (`step = horizon_bars`), accounting for half-spread and fee drag with zero cross-session jumps.
+- **`alfars.simulate_passive_exec_skew(...)`**: Evaluates signal-driven passive TWAP child-order deferral skew with explicit causal `+latency_bars` lag against real top-of-book `ask1`/`bid1` quotes, reporting bps savings vs. baseline TWAP and strictly isolating each trading session.
 
 ### Multi-Sleeve Blending & Order Planning (`alfars-portfolio`)
 

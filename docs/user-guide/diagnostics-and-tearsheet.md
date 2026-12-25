@@ -41,6 +41,24 @@ Key statistical invariants:
 - **Fail-closed asymptotic Newey-West/Bartlett HAC**: uses `1 / n` autocovariance normalization with Bartlett weights `w_k = 1 - k / (lag + 1)` and returns `hac_failure` (`"InsufficientObservations"`, `"ZeroStandardError"`, `"MaterialNegativeLongRunVariance"`, or `"InvalidInput"`) with `NaN` inference fields rather than silently reporting bogus significance.
 - **Lag-1 rank autocorrelation**: `rank_autocorr_lag1` measures day-over-day cross-sectional signal persistence (a direct proxy for signal turnover).
 
+### Batch Orthogonalized Rank IC (`lab.factor.orth_ic_batch` / `BatchOrthIcReport`)
+
+To measure incremental factor IC strictly orthogonal to existing style or benchmark exposures across multiple horizons in one parallel pass:
+
+- Builds a shared per-date Frisch-Waugh-Lovell (FWL) orthonormal basis $Q_t$ via two-pass Modified Gram-Schmidt (re-orthonormalizing on exact observed subsets $S_{t,k,h}$ when partial missingness occurs and discarding collinear noise at $\|v_{\text{orth}}\|_2 \le 10^{-11}\|v\|_2$).
+- Enforces `lag_sessions == 1` fail-closed on every candidate and basis factor and aligns forward returns causally by execution timing (`close[t - 1 + h] / close[t - 1] - 1` for `"close"`; `P[t + h] / P[t] - 1` for post-decision fields such as `"open"` or `"vwap"`).
+- Evaluates Rayon-parallel (`1T == NT` deterministic) multi-horizon Rank IC, Newey-West/Bartlett HAC inference, and Benjamini-Hochberg FDR $q$-values under `effective_cutoff <= lab.cutoff`.
+
+### Econometric Attribution & Ex-Post Regression (`alfars-diag::regression`)
+
+Five stateless, pure-Rust diagnostic primitives backed by `StatOxide 0.7.0` (`so-reg`, `so-panel`) run directly on NumPy arrays:
+
+- **`alfars.evaluate_factor_attribution(returns, factor_returns, factor_names, hac_lags, annualization_factor)`**: Multivariate OLS regression (`returns = alpha + sum_j beta_j * factor_j + u`) with homoskedastic OLS and small-sample-corrected Bartlett Newey-West HAC standard errors (`sqrt(n / df_resid)` matching `statsmodels`), full-rank enforcement, and interior-NaN contiguity guard when `hac_lags > 0`.
+- **`alfars.evaluate_r2_oos(y_true, y_pred, zero_benchmark=True)`**: Campbell-Thompson out-of-sample $R^2$ against either a zero benchmark or sample-mean benchmark.
+- **`alfars.evaluate_within_fe_ols(x, y, group_ids, min_obs=2)`**: Absorbed one-way within-group fixed-effects OLS (`so_panel::FeOlsModel`) with exact $\text{df}_{\text{within}} = N_{\text{eff}} - G - 1$ Student-$t$ inference and per-group anchor-shifting for exact shift/scale invariance up to $10^{13}$ / $10^{-13}$.
+- **`alfars.fit_binned_power_law(x, y, n_bins=10)`**: Quantile-binned log-log OLS slope, standard error, and $R^2$ (e.g., market-impact or volatility scaling laws).
+- **`alfars.decompose_long_short_legs(long_returns, short_returns, hedge_returns=None, hedge_ratio=1.0)`**: Exact long-leg, short-leg, and hedge-basis return attribution.
+
 ---
 
 ## 2. Multiple-Testing Governance (`alfars.evaluate_multiple_testing` & `TrialLedgerConfig`)

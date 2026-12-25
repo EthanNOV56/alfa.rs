@@ -31,14 +31,15 @@ where $\gamma_{\text{risk}} = \text{risk\_aversion}$, $\rho_2 = \text{regulariza
 - If `alpha` is in **expected daily return** units ($\sim 10^{-3}$), `turnover_l1=0.0005` acts like a 5 bps one-way (10 bps round-trip) transaction cost hurdle.
 - If `alpha` is **cross-sectionally z-scored** ($\sigma_\alpha \approx 1.0$), `turnover_l1=0.002` is almost negligible; use a proportionally larger value (e.g., `0.05`–`0.50`) or add a hard one-way turnover budget `max_turnover_1way=0.20` (where `0.20` means at most 20% of NAV bought and 20% sold on a rebalance day).
 
-### 1.3 Covariance Models (`ledoit_wolf`, `ewma`, `sample`, `diagonal`) & Automatic Low-Rank Speedup
+### 1.3 Covariance Models (`ledoit_wolf`, `ewma`, `factor_model`, `sample`, `diagonal`) & Automatic Low-Rank Speedup
 
 Set `covariance=` in `BookSpec`:
 
 - **`"ledoit_wolf"`** (shrinkage toward scaled identity $\mu I$, `cov_lookback=60`, `cov_min_obs=20`): Robust default for single-asset-class equity books where asset volatilities are broadly comparable.
 - **`"ewma"`** (`cov_halflife=60.0`, `cov_diag_shrink=0.10`): Exponentially weighted moving covariance with **variance-preserving off-diagonal shrinkage** (`cov_diag_shrink` in `[0.0, 1.0]` shrinks off-diagonal correlations toward zero while keeping each asset's own variance untouched). Prefer `"ewma"` over `"ledoit_wolf"` for **multi-asset or risk-parity books** (e.g., bonds + equities + gold), where shrinking toward scaled identity $\mu I$ would artificially inflate low-volatility bond variance and under-allocate rates.
+- **`"factor_model"`** (`factor_ridge_lambda=1e-2`, `factor_shrinkage=0.15`): Strictly causal structural factor risk model $\Sigma = B F B^\top + \operatorname{diag}(D)$ built daily from trailing `< t` returns and lagged style/group exposures using `StatOxide 0.7.0` `so_reg::RidgeModel` for active-set WLS cross-sectional factor returns, PSD-shrunk EWMA factor covariance, Winsorized idiosyncratic variance floors, and direct `LowRankCovariance` factorization ($U = B L_F$).
 - **`"diagonal"` / `"sample"` / `"none"`**: Per-asset variance only, complete-case sample covariance (`ddof=1`), or no risk matrix (alpha + L2 regularization only).
-- **Automatic Exact Low-Rank QP (`LowRank`)**: Whenever `covariance` is `"ledoit_wolf"` or `"sample"` on complete-case trailing windows with $T_{\text{cov}} \ll N$, `alfa.rs` automatically factorizes $\Sigma = \operatorname{diag}(d) + B^\top B$ and solves the **mathematically identical** QP via auxiliary variables $y = B w \in \mathbb{R}^K$ ($\max |w_{\text{lr}} - w_{\text{dense}}| \le 10^{-7}$), cutting Clarabel KKT cost from $O(N^3)$ to $O(NK^2)$ for large universes.
+- **Automatic Exact Low-Rank QP (`LowRank`)**: Whenever `covariance` is `"factor_model"`, `"ledoit_wolf"`, or `"sample"` on complete-case trailing windows with $K \ll N$, `alfa.rs` automatically factorizes $\Sigma = \operatorname{diag}(d) + B^\top B$ and solves the **mathematically identical** QP/SOCP via auxiliary variables $y = B w \in \mathbb{R}^K$ ($\max |w_{\text{lr}} - w_{\text{dense}}| \le 10^{-7}$), cutting Clarabel KKT cost from $O(N^3)$ to $O(NK^2)$ and enabling $O(N(K+M))$ Woodbury-ADMM iterations.
 
 ### 1.4 Drift-Band Rebalancing Hysteresis (`drift_band`, `max_hold_days`)
 
@@ -73,15 +74,22 @@ Registered `UniverseSpec` names resolve directly as causal `1.0 / 0.0` predicate
 
 ---
 
-## 2. Solver Modes (`kkt`, `qp`, `erc`, `risk_budget`, and Heuristic Top-K)
+## 2. Solver Modes (`kkt`, `qp`, `admm`, `erc`, `risk_budget`, and Heuristic Top-K)
 
 | Solver / Mode | Best For | Key Options |
 |---|---|---|
 | **`solver="kkt"`** (default) | Fast box-constrained simplex QP with L1 turnover & optional group caps (zero Clarabel overhead) | `gamma`, `turnover_l1`, `max_weight`, `max_group_weight`, `max_turnover_1way`, `min_pos_weight`, `target_sum` |
-| **`solver="qp"`** | Full Clarabel convex QP: covariance risk, style/group neutrality, active risk vs. benchmark, signed / market-neutral books | `mode="long_only" \| "market_neutral" \| "signed"`, `covariance`, `risk_aversion`, `regularization_l2`, `turnover_l1`, `turnover_l2`, `max_turnover_1way`, `group_neutral`, `styles`, `style_neutral`, `style_bounds`, `benchmark_weights`, `active_risk`, `max_active_weight`, `net_bounds`, `gross_limit` |
+| **`solver="qp"`** | Full Clarabel convex QP & gated **SOCP tracking-error** (`SecondOrderConeT`): covariance risk, style/group neutrality & active bands, off-benchmark caps, signed / market-neutral books | `mode="long_only" \| "market_neutral" \| "signed"`, `covariance`, `risk_aversion`, `regularization_l2`, `turnover_l1`, `turnover_l2`, `max_turnover_1way`, `group_neutral`, **`group_active_bound`**, **`max_off_benchmark_weight`**, **`max_ex_ante_te`**, `styles`, `style_neutral`, `style_bounds`, `benchmark_weights`, `active_risk`, `max_active_weight`, `net_bounds`, `gross_limit` |
+| **`solver="admm"`** | Fast large-universe **Over-Relaxed Woodbury-ADMM** for low-rank/factor-model/diagonal QPs with warm-starting across rebalances and automatic Clarabel fallback | `covariance="factor_model" \| "ledoit_wolf" \| "diagonal" \| "none"`, **`admm_rho`**, **`admm_omega`** (`1.6`), **`admm_fallback_clarabel`** (`True`), `group_active_bound`, `max_off_benchmark_weight`, `turnover_l1`, `turnover_l2` |
 | **`solver="erc"`** | Equal Risk Contribution (Spinu log-barrier Newton with Roncalli CCD fallback); works with `factors=None` | `covariance="ewma" \| "ledoit_wolf" \| "sample"`, `cov_lookback`, `cov_halflife`, `cov_diag_shrink`, `target_sum` |
 | **`solver="risk_budget"`** | Custom per-asset or hierarchical group risk budgets; works with `factors=None` | `risk_budgets` (`"equal_group"`, field name, dict, or sequence), `group`, `group_risk_budgets={"rates": 0.5, "equity": 0.3, "gold": 0.2}` |
 | **Heuristic Top-K** (`lab.backtest(sig, top_k=20)`) | Zero-solver equal-weight Top-$K$ screening with `top_hold` hysteresis & `min_score` floor | `top_k`, `top_hold`, `min_score`, `fallback`, `rebalance_every` |
+
+> **Ex-ante Tracking Error & Active-Benchmark Controls**:
+> - `max_ex_ante_te` (daily standard deviation units, e.g. `0.004` $\approx 6.3\%$ annualized) activates a Clarabel `SecondOrderConeT` constraint $\| \Sigma^{1/2}(w - w_{\text{ref}}) \|_2 \le \text{TE}_{\max}$ (`te_max == 0.0` routes to exact `ZeroConeT` equalities; when `None`, the linear-cone path is `0`-ULP unchanged).
+> - `group_active_bound` bounds active group tilts $|\sum_{i \in g} (w_i - w_{b,i})| \le \delta$ in both `long_only` and `market_neutral` modes.
+> - `max_off_benchmark_weight` caps total weight in non-benchmark constituents ($w_{b,i} \le 10^{-12}$); setting `0.0` tightens their box bounds directly to `0.0`.
+> - `solver="admm"` equilibrates the objective internally for scale invariance across $10^{-4}..10^4$, solves a single $(K+M)\times(K+M)$ capacitance Cholesky per $\rho$-epoch, resets warm-start state automatically whenever the active-asset index set changes, and delegates unsupported cones (dense covariance, hard SOCP TE, hard 1-way turnover, signed gross epigraphs) cleanly to Clarabel when `admm_fallback_clarabel=True`.
 
 ### Runnable Example: QP + EWMA Drift Band & Hierarchical Group Risk Budgeting
 
@@ -160,12 +168,15 @@ with al.AlfarsLab.from_dataframe(df, cutoff=dates[-1], data_range=(dates[0], dat
 
 ---
 
-## 3. Stateless Risk & KKT Helpers
+## 3. Stateless Risk, PCA, Structural Factor Model & Solver Helpers
 
-You can also invoke covariance estimation and the exact KKT simplex solver directly on NumPy arrays without instantiating `AlfarsLab`:
+You can also invoke covariance, PCA, structural factor risk, KKT, and Woodbury-ADMM directly on NumPy arrays without instantiating `AlfarsLab`:
 
 - **`alfars.estimate_covariance(returns, method="ledoit_wolf" | "ewma" | "sample" | "diagonal", min_obs=2, halflife=20.0, diag_shrink=0.0)`**: NaN-safe ex-ante covariance estimation over a 2D `(T, N)` daily return matrix with symmetric PSD flooring.
-- **`alfars.solve_kkt(alpha, h_prev, lb, ub, *, gamma=10.0, turnover_l1=0.45, group_ids=None, max_group_weight=None, max_turnover_1way=None, min_pos_weight=0.0, target_sum=1.0)`**: Exact box-constrained L1-turnover simplex QP without Clarabel, supporting optional group caps, hard 1-way turnover ceilings, and iterative active-set minimum-position dust elimination.
+- **`alfars.estimate_structural_factor_risk(...)`**: Causal structural factor risk model returning `LowRankCovariance` ($\Sigma = B F B^\top + \operatorname{diag}(D)$) with active-set WLS Ridge factor returns, PSD-shrunk EWMA factor covariance, and Winsorized idiosyncratic variance floors.
+- **`alfars.fit_pca_top_k(...)` & `alfars.rolling_pca_residuals(...)`**: Deterministic top-$K$ thin-SVD PCA (with sign anchoring, constant-column zeroing, optional L1 normalization) and strictly causal trailing `[t - W .. t)` PCA residualization returning zero-padded `(T, N, K)` orthonormal bases $Q_t$.
+- **`alfars.solve_kkt(...)`**: Exact box-constrained L1-turnover simplex QP without Clarabel, supporting optional group caps, hard 1-way turnover ceilings, and iterative active-set minimum-position dust elimination.
+- **`alfars.solve_admm_qp(...)`**: Direct Over-Relaxed Woodbury-ADMM solver with optional causal day-$t$ $\lambda_{\text{TE}}$ geometric bisection (`target_ex_ante_te`), warm-start state, and Clarabel fallback.
 - **Cross-Sectional Style Factors (`lab.opt.daily_styles`, `lab.opt.pure_style_portfolios`)**: Configurable style descriptors (`Size`, `NonlinearSize`, `Beta`, `Momentum`, `ResidualVolatility`, `Liquidity`, `BookToPrice`, defaulting to the 7-factor `AsiaBarra7` slate) with order-statistic quantile winsorization, z-score standardization, and WLS-SVD industry-neutral unit-exposure pure-style diagnostic portfolios.
 
 ## 4. Independent Numerical Verification
