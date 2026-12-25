@@ -13,6 +13,7 @@ use alfars_lab::pipeline::runner::{
 };
 use alfars_lab::pipeline::{
     ModelSpec, PipelineSpec, UniverseSpecDto, canonical_json_string, canonical_sha256_prefix16,
+    validate_pipeline_ecological_roles,
 };
 
 use super::ensemble_specs::{PyBlendSpec, PyOnlineExpertSpec};
@@ -22,6 +23,7 @@ use super::helpers::{
 };
 use super::live_prediction::PyLivePrediction;
 use super::model_specs::{PyLgbmSpec, PyLinearSpec, validate_lgbm_monotone_py};
+use super::neural_specs::{PyDirectWeightsGuardrail, PyNeuralSpec};
 use crate::LookaheadError;
 use crate::conversions::lab_err;
 use crate::factor::PyFactor;
@@ -146,9 +148,11 @@ impl PyPipeline {
         mask=None,
         universe=None,
         universes=None,
+        learned_features=None,
         models=None,
         blend=None,
         optimizer=None,
+        direct_weights_guardrail=None,
         execution=None,
         name=None,
     ))]
@@ -162,9 +166,11 @@ impl PyPipeline {
         mask: Option<String>,
         universe: Option<&Bound<'_, PyAny>>,
         universes: Option<&Bound<'_, PyAny>>,
+        learned_features: Option<&Bound<'_, PyAny>>,
         models: Option<&Bound<'_, PyAny>>,
         blend: Option<&Bound<'_, PyAny>>,
         optimizer: Option<&Bound<'_, PyAny>>,
+        direct_weights_guardrail: Option<&Bound<'_, PyAny>>,
         execution: Option<&Bound<'_, PyAny>>,
         name: Option<String>,
     ) -> PyResult<Self> {
@@ -222,27 +228,48 @@ impl PyPipeline {
             }
         }
 
-        let models_vec = if let Some(m_obj) = models
-            && !m_obj.is_none()
-        {
-            let entries = mapping_entries(m_obj, "models")?;
+        let extract_model_map = |obj_opt: Option<&Bound<'_, PyAny>>,
+                                 label: &str|
+         -> PyResult<Option<Vec<(String, ModelSpec)>>> {
+            let Some(m_obj) = obj_opt.filter(|o| !o.is_none()) else {
+                return Ok(None);
+            };
+            let entries = mapping_entries(m_obj, label)?;
             let mut m_vec = Vec::with_capacity(entries.len());
             for (k, v) in entries {
                 if let Ok(lin) = v.extract::<PyRef<'_, PyLinearSpec>>() {
                     m_vec.push((k, ModelSpec::Linear(lin.inner.clone())));
                 } else if let Ok(lgb) = v.extract::<PyRef<'_, PyLgbmSpec>>() {
-                    validate_lgbm_monotone_py(&lgb.inner, &format!("Pipeline models[{k:?}]"))?;
+                    validate_lgbm_monotone_py(&lgb.inner, &format!("Pipeline {label}[{k:?}]"))?;
                     m_vec.push((k, ModelSpec::Lgbm(lgb.inner.clone())));
                 } else if let Ok(oe) = v.extract::<PyRef<'_, PyOnlineExpertSpec>>() {
                     m_vec.push((k, ModelSpec::OnlineExpert(oe.inner.clone())));
+                } else if let Ok(nn) = v.extract::<PyRef<'_, PyNeuralSpec>>() {
+                    m_vec.push((k, ModelSpec::Neural(nn.inner.clone())));
                 } else {
                     return Err(PyTypeError::new_err(format!(
-                        "Pipeline models[{k:?}] must be LinearSpec, LgbmSpec, or OnlineExpertSpec (got {})",
+                        "Pipeline {label}[{k:?}] must be LinearSpec, LgbmSpec, OnlineExpertSpec, or NeuralSpec (got {})",
                         py_type_name(&v)
                     )));
                 }
             }
-            Some(m_vec)
+            Ok(Some(m_vec))
+        };
+        let learned_features_vec = extract_model_map(learned_features, "learned_features")?;
+        let models_vec = extract_model_map(models, "models")?;
+
+        let guardrail_spec = if let Some(g_obj) = direct_weights_guardrail
+            && !g_obj.is_none()
+        {
+            let g = g_obj
+                .extract::<PyRef<'_, PyDirectWeightsGuardrail>>()
+                .map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "direct_weights_guardrail must be a DirectWeightsGuardrail or None (got {})",
+                        py_type_name(g_obj)
+                    ))
+                })?;
+            Some(g.inner.clone())
         } else {
             None
         };
@@ -335,20 +362,22 @@ impl PyPipeline {
             }
         }
 
+        let spec = PipelineSpec {
+            name,
+            mask: eff_mask,
+            universes: u_list,
+            factors: factor_vec,
+            external_factor_hashes,
+            learned_features: learned_features_vec,
+            models: models_vec,
+            blend: blend_spec,
+            direct_weights_guardrail: guardrail_spec,
+            optimizer_json: None,
+            execution: exec_spec,
+        };
+        let _ = validate_pipeline_ecological_roles(&spec, opt_spec.is_some()).map_err(lab_err)?;
         Ok(Self {
-            spec: PipelineSpec {
-                name,
-                mask: eff_mask,
-                universes: u_list,
-                factors: factor_vec,
-                external_factor_hashes,
-                learned_features: None,
-                models: models_vec,
-                blend: blend_spec,
-                direct_weights_guardrail: None,
-                optimizer_json: None,
-                execution: exec_spec,
-            },
+            spec,
             optimizer: opt_spec,
             external_factors,
         })
@@ -382,6 +411,31 @@ impl PyPipeline {
     }
 
     #[getter]
+    fn learned_features<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(ref lf) = self.spec.learned_features else {
+            return Ok(None);
+        };
+        let d = PyDict::new(py);
+        for (k, v) in lf {
+            match v {
+                ModelSpec::Linear(lin) => {
+                    d.set_item(k, Bound::new(py, PyLinearSpec { inner: lin.clone() })?)?;
+                }
+                ModelSpec::Lgbm(lgb) => {
+                    d.set_item(k, Bound::new(py, PyLgbmSpec { inner: lgb.clone() })?)?;
+                }
+                ModelSpec::OnlineExpert(oe) => {
+                    d.set_item(k, Bound::new(py, PyOnlineExpertSpec { inner: oe.clone() })?)?;
+                }
+                ModelSpec::Neural(nn) => {
+                    d.set_item(k, Bound::new(py, PyNeuralSpec { inner: nn.clone() })?)?;
+                }
+            }
+        }
+        Ok(Some(d))
+    }
+
+    #[getter]
     fn models<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let Some(ref ms) = self.spec.models else {
             return Ok(None);
@@ -398,14 +452,20 @@ impl PyPipeline {
                 ModelSpec::OnlineExpert(oe) => {
                     d.set_item(k, Bound::new(py, PyOnlineExpertSpec { inner: oe.clone() })?)?;
                 }
-                ModelSpec::Neural(_) => {
-                    return Err(PyValueError::new_err(
-                        "ModelSpec::Neural Python wrapper is not yet wired",
-                    ));
+                ModelSpec::Neural(nn) => {
+                    d.set_item(k, Bound::new(py, PyNeuralSpec { inner: nn.clone() })?)?;
                 }
             }
         }
         Ok(Some(d))
+    }
+
+    #[getter]
+    fn direct_weights_guardrail(&self) -> Option<PyDirectWeightsGuardrail> {
+        self.spec
+            .direct_weights_guardrail
+            .as_ref()
+            .map(|g| PyDirectWeightsGuardrail { inner: g.clone() })
     }
 
     #[getter]
@@ -469,6 +529,31 @@ impl PyPipeline {
         }
         d.set_item("factors", f_dict)?;
 
+        if let Some(ref lf) = self.spec.learned_features {
+            let lf_dict = PyDict::new(py);
+            for (k, v) in lf {
+                match v {
+                    ModelSpec::Linear(lin) => {
+                        let plin = PyLinearSpec { inner: lin.clone() };
+                        lf_dict.set_item(k, plin.to_dict(py)?)?;
+                    }
+                    ModelSpec::Lgbm(lgb) => {
+                        let plgb = PyLgbmSpec { inner: lgb.clone() };
+                        lf_dict.set_item(k, plgb.to_dict(py)?)?;
+                    }
+                    ModelSpec::OnlineExpert(oe) => {
+                        let poe = PyOnlineExpertSpec { inner: oe.clone() };
+                        lf_dict.set_item(k, poe.to_dict(py)?)?;
+                    }
+                    ModelSpec::Neural(nn) => {
+                        let pnn = PyNeuralSpec { inner: nn.clone() };
+                        lf_dict.set_item(k, pnn.to_dict(py)?)?;
+                    }
+                }
+            }
+            d.set_item("learned_features", lf_dict)?;
+        }
+
         match &self.spec.models {
             None => d.set_item("models", py.None())?,
             Some(ms) => {
@@ -487,15 +572,21 @@ impl PyPipeline {
                             let poe = PyOnlineExpertSpec { inner: oe.clone() };
                             m_dict.set_item(k, poe.to_dict(py)?)?;
                         }
-                        ModelSpec::Neural(_) => {
-                            return Err(PyValueError::new_err(
-                                "ModelSpec::Neural Python wrapper is not yet wired",
-                            ));
+                        ModelSpec::Neural(nn) => {
+                            let pnn = PyNeuralSpec { inner: nn.clone() };
+                            m_dict.set_item(k, pnn.to_dict(py)?)?;
                         }
                     }
                 }
                 d.set_item("models", m_dict)?;
             }
+        }
+
+        if let Some(ref guard) = self.spec.direct_weights_guardrail {
+            let pg = PyDirectWeightsGuardrail {
+                inner: guard.clone(),
+            };
+            d.set_item("direct_weights_guardrail", pg.to_dict(py)?)?;
         }
 
         match &self.spec.blend {
@@ -548,50 +639,70 @@ impl PyPipeline {
 
         let factors = raw.get("factors");
 
-        let models_py: Option<Bound<'_, PyAny>> = if let Some(rm) = raw.get("models")
-            && !rm.is_none()
-        {
-            if is_mapping(rm) {
-                let m_entries = mapping_entries(rm, "models")?;
-                let md = PyDict::new(py);
-                let lin_cls = py.get_type::<PyLinearSpec>();
-                let lgb_cls = py.get_type::<PyLgbmSpec>();
-                let oe_cls = py.get_type::<PyOnlineExpertSpec>();
-                for (k, v) in m_entries {
-                    if !is_mapping(&v) {
-                        return Err(PyTypeError::new_err(format!(
-                            "model entry {k:?} must be a mapping"
+        let parse_model_dict = |raw_entry: Option<&Bound<'_, PyAny>>,
+                                label: &str|
+         -> PyResult<Option<Bound<'_, PyAny>>> {
+            let Some(rm) = raw_entry.filter(|v| !v.is_none()) else {
+                return Ok(None);
+            };
+            if !is_mapping(rm) {
+                return Ok(None);
+            }
+            let m_entries = mapping_entries(rm, label)?;
+            let md = PyDict::new(py);
+            let lin_cls = py.get_type::<PyLinearSpec>();
+            let lgb_cls = py.get_type::<PyLgbmSpec>();
+            let oe_cls = py.get_type::<PyOnlineExpertSpec>();
+            let nn_cls = py.get_type::<PyNeuralSpec>();
+            for (k, v) in m_entries {
+                if !is_mapping(&v) {
+                    return Err(PyTypeError::new_err(format!(
+                        "model entry {k:?} must be a mapping"
+                    )));
+                }
+                let v_entries = mapping_entries(&v, "model entry")?;
+                let kind = v_entries
+                    .iter()
+                    .find(|(ek, _)| ek == "kind")
+                    .and_then(|(_, ev)| ev.extract::<String>().ok());
+                match kind.as_deref() {
+                    Some("linear") => {
+                        let spec = PyLinearSpec::from_dict(&lin_cls, &v)?;
+                        md.set_item(k, Bound::new(py, spec)?)?;
+                    }
+                    Some("lgbm") => {
+                        let spec = PyLgbmSpec::from_dict(&lgb_cls, &v)?;
+                        md.set_item(k, Bound::new(py, spec)?)?;
+                    }
+                    Some("online_expert") => {
+                        let spec = PyOnlineExpertSpec::from_dict(&oe_cls, &v)?;
+                        md.set_item(k, Bound::new(py, spec)?)?;
+                    }
+                    Some("neural") => {
+                        let spec = PyNeuralSpec::from_dict(&nn_cls, &v)?;
+                        md.set_item(k, Bound::new(py, spec)?)?;
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unknown model kind {other:?} for model {k:?}"
                         )));
                     }
-                    let v_entries = mapping_entries(&v, "model entry")?;
-                    let kind = v_entries
-                        .iter()
-                        .find(|(ek, _)| ek == "kind")
-                        .and_then(|(_, ev)| ev.extract::<String>().ok());
-                    match kind.as_deref() {
-                        Some("linear") => {
-                            let spec = PyLinearSpec::from_dict(&lin_cls, &v)?;
-                            md.set_item(k, Bound::new(py, spec)?)?;
-                        }
-                        Some("lgbm") => {
-                            let spec = PyLgbmSpec::from_dict(&lgb_cls, &v)?;
-                            md.set_item(k, Bound::new(py, spec)?)?;
-                        }
-                        Some("online_expert") => {
-                            let spec = PyOnlineExpertSpec::from_dict(&oe_cls, &v)?;
-                            md.set_item(k, Bound::new(py, spec)?)?;
-                        }
-                        other => {
-                            return Err(PyValueError::new_err(format!(
-                                "unknown model kind {other:?} for model {k:?}"
-                            )));
-                        }
-                    }
                 }
-                Some(md.into_any())
-            } else {
-                None
             }
+            Ok(Some(md.into_any()))
+        };
+
+        let learned_features_py =
+            parse_model_dict(raw.get("learned_features"), "learned_features")?;
+        let models_py = parse_model_dict(raw.get("models"), "models")?;
+
+        let guardrail_py: Option<Bound<'_, PyAny>> = if let Some(rg) =
+            raw.get("direct_weights_guardrail")
+            && !rg.is_none()
+            && is_mapping(rg)
+        {
+            let g_cls = py.get_type::<PyDirectWeightsGuardrail>();
+            Some(Bound::new(py, PyDirectWeightsGuardrail::from_dict(&g_cls, rg)?)?.into_any())
         } else {
             None
         };
@@ -663,9 +774,11 @@ impl PyPipeline {
             mask,
             None,
             univs_py.as_ref(),
+            learned_features_py.as_ref(),
             models_py.as_ref(),
             blend_py.as_ref(),
             opt_py.as_ref(),
+            guardrail_py.as_ref(),
             exec_py.as_ref(),
             name,
         )

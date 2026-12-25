@@ -26,7 +26,9 @@ use crate::ns::PyOnlineExpertResult;
 use crate::ns::factor_ops::{EvalFactorArgs, eval_factor_inner};
 use crate::opt_spec::{PyBookSpec, PyOptResult};
 use crate::reports::{PyBacktestResult, new_backtest_result_from_mapping};
-use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use crate::strat::{
+    PyStratLgbmResearch, PyStratLinearResearch, PyStratNeuralResearch, PyStratPreview,
+};
 
 struct ClosedLoopOptArgs<'a, 'py> {
     lab_ref: &'a PyLab,
@@ -878,6 +880,7 @@ pub(crate) fn backtest_impl<'py>(
         || target.extract::<PyRef<'_, PyFactor>>().is_ok()
         || target.extract::<PyRef<'_, PyStratLgbmResearch>>().is_ok()
         || target.extract::<PyRef<'_, PyStratLinearResearch>>().is_ok()
+        || target.extract::<PyRef<'_, PyStratNeuralResearch>>().is_ok()
         || target.extract::<PyRef<'_, PyOnlineExpertResult>>().is_ok();
     if is_signal {
         if outside_participation.is_some_and(|o| !o.is_none()) || universe.is_some() {

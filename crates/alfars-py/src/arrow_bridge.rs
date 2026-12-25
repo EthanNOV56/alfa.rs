@@ -31,13 +31,28 @@ const MAX_ARROW_IMPORT_ROWS: usize = 200_000_000;
 /// `__arrow_c_schema__`), consumed zero-copy by Polars, PyArrow, DuckDB, and Pandas.
 #[pyclass(name = "_ArrowStreamExport")]
 struct ArrowStreamExport {
-    batch: RecordBatch,
+    schema: std::sync::Arc<Schema>,
+    batches: Vec<RecordBatch>,
+}
+
+impl ArrowStreamExport {
+    fn from_single(batch: RecordBatch) -> Self {
+        let schema = batch.schema();
+        Self {
+            schema,
+            batches: vec![batch],
+        }
+    }
+
+    fn from_batches(schema: std::sync::Arc<Schema>, batches: Vec<RecordBatch>) -> Self {
+        Self { schema, batches }
+    }
 }
 
 #[pymethods]
 impl ArrowStreamExport {
     fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        let ffi_schema = FFI_ArrowSchema::try_from(self.batch.schema().as_ref())
+        let ffi_schema = FFI_ArrowSchema::try_from(self.schema.as_ref())
             .map_err(|e| PyRuntimeError::new_err(format!("Arrow FFI schema export failed: {e}")))?;
         PyCapsule::new_with_value(py, ffi_schema, c"arrow_schema")
     }
@@ -53,17 +68,20 @@ impl ArrowStreamExport {
                 "ArrowStreamExport does not support requested_schema casting",
             ));
         }
-        let schema = self.batch.schema();
-        let reader = RecordBatchIterator::new(vec![Ok(self.batch.clone())].into_iter(), schema);
+        let schema = std::sync::Arc::clone(&self.schema);
+        let iter = self.batches.clone().into_iter().map(Ok);
+        let reader = RecordBatchIterator::new(iter, schema);
         let stream = FFI_ArrowArrayStream::new(Box::new(reader));
         PyCapsule::new_with_value(py, stream, c"arrow_array_stream")
     }
 
     fn __repr__(&self) -> String {
+        let rows: usize = self.batches.iter().map(RecordBatch::num_rows).sum();
         format!(
-            "_ArrowStreamExport(rows={}, cols={})",
-            self.batch.num_rows(),
-            self.batch.num_columns()
+            "_ArrowStreamExport(batches={}, rows={}, cols={})",
+            self.batches.len(),
+            rows,
+            self.schema.fields().len()
         )
     }
 }
@@ -315,8 +333,41 @@ pub(crate) fn record_batch_to_polars<'py>(
     batch: RecordBatch,
 ) -> PyResult<Bound<'py, PyAny>> {
     let polars = PyModule::import(py, "polars")?;
-    let exporter = Bound::new(py, ArrowStreamExport { batch })?;
+    let exporter = Bound::new(py, ArrowStreamExport::from_single(batch))?;
     polars.getattr("DataFrame")?.call1((exporter,))
+}
+
+/// Export zero-copy multi-batch Arrow `RecordBatch` stream into a `pyarrow.Table`,
+/// `polars.DataFrame`, or `pandas.DataFrame` via the Arrow C Stream PyCapsule Interface.
+pub(crate) fn record_batches_to_format<'py>(
+    py: Python<'py>,
+    schema: std::sync::Arc<Schema>,
+    batches: Vec<RecordBatch>,
+    as_format: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let exporter = Bound::new(py, ArrowStreamExport::from_batches(schema, batches))?;
+    match as_format {
+        "pyarrow" | "arrow" => {
+            let pa = PyModule::import(py, "pyarrow")?;
+            pa.call_method1("table", (&exporter,))
+        }
+        "polars" => {
+            let pl = PyModule::import(py, "polars")?;
+            pl.getattr("DataFrame")?.call1((&exporter,))
+        }
+        "pandas" => {
+            if let Ok(pa) = PyModule::import(py, "pyarrow") {
+                let table = pa.call_method1("table", (&exporter,))?;
+                return table.call_method0("to_pandas");
+            }
+            let pl = PyModule::import(py, "polars")?;
+            let df = pl.getattr("DataFrame")?.call1((&exporter,))?;
+            df.call_method0("to_pandas")
+        }
+        other => Err(PyValueError::new_err(format!(
+            "unknown as_format {other:?} (expected 'pyarrow', 'polars', or 'pandas')"
+        ))),
+    }
 }
 
 /// Convert a Rust `RecordBatch` into a `pandas.DataFrame` via PyArrow (zero-copy C Stream)
@@ -325,12 +376,7 @@ pub(crate) fn record_batch_to_pandas<'py>(
     py: Python<'py>,
     batch: RecordBatch,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let exporter = Bound::new(
-        py,
-        ArrowStreamExport {
-            batch: batch.clone(),
-        },
-    )?;
+    let exporter = Bound::new(py, ArrowStreamExport::from_single(batch.clone()))?;
     if let Ok(pa) = PyModule::import(py, "pyarrow") {
         let table = pa.call_method1("table", (&exporter,))?;
         return table.call_method0("to_pandas");

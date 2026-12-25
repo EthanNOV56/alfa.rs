@@ -603,6 +603,7 @@ impl PyEventAggJoin {
         order_by=None,
         target_date=None,
         target_window_days=None,
+        window_offset_days=None,
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -623,6 +624,7 @@ impl PyEventAggJoin {
         order_by: Option<&Bound<'_, PyAny>>,
         target_date: Option<String>,
         target_window_days: Option<(i64, i64)>,
+        window_offset_days: Option<(i64, i64)>,
     ) -> PyResult<Self> {
         let (ts, source_py) = extract_table_source(py, source)?;
         let (eff_by, eff_left, eff_right) = match by {
@@ -640,6 +642,32 @@ impl PyEventAggJoin {
                 PyValueError::new_err(format!("EventAggJoin.window_days out of range: {w}"))
             })?),
         };
+        let win_offset_u32 = match window_offset_days {
+            None => None,
+            Some((lo, hi)) => {
+                if lo < 0 || hi < 0 || lo > hi {
+                    return Err(PyValueError::new_err(format!(
+                        "EventAggJoin.window_offset_days requires 0 <= lo <= hi (got ({lo}, {hi}))"
+                    )));
+                }
+                let lo_u = u32::try_from(lo).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "EventAggJoin.window_offset_days[0] out of range: {lo}"
+                    ))
+                })?;
+                let hi_u = u32::try_from(hi).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "EventAggJoin.window_offset_days[1] out of range: {hi}"
+                    ))
+                })?;
+                Some((lo_u, hi_u))
+            }
+        };
+        if win_u32.is_some() && win_offset_u32.is_some() {
+            return Err(PyValueError::new_err(
+                "EventAggJoin.window_days and window_offset_days are mutually exclusive",
+            ));
+        }
         let fresh_u32 = match freshness_days {
             None => None,
             Some(f) if f < 0 => {
@@ -727,7 +755,7 @@ impl PyEventAggJoin {
             right_on: eff_right,
             event_date: event_date.to_string(),
             window_days: win_u32,
-            window_offset_days: None,
+            window_offset_days: win_offset_u32,
             aggs: aggs_map,
             filter,
             freshness_days: fresh_u32,
@@ -762,6 +790,10 @@ impl PyEventAggJoin {
     #[getter]
     fn window_days(&self) -> Option<u32> {
         self.inner.window_days
+    }
+    #[getter]
+    fn window_offset_days(&self) -> Option<(u32, u32)> {
+        self.inner.window_offset_days
     }
     #[getter]
     fn aggs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

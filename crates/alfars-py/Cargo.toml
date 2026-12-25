@@ -22,6 +22,7 @@ alfars-distributed.workspace = true
 alfars-executor.workspace = true
 alfars-expr.workspace = true
 alfars-lab.workspace = true
+alfars-learn.workspace = true
 alfars-mine.workspace = true
 alfars-book.workspace = true
 alfars-persistence.workspace = true
@@ -38,6 +39,9 @@ serde_json.workspace = true
 
 [features]
 gpu = ["alfars-lab/gpu", "alfars-distributed/gpu"]
+nn = ["alfars-lab/nn", "alfars-learn/nn"]
+nn-wgpu = ["nn", "alfars-lab/nn-wgpu", "alfars-learn/nn-wgpu"]
+nn-cuda = ["nn", "alfars-lab/nn-cuda", "alfars-learn/nn-cuda"]
 
 [lints]
 workspace = true

@@ -392,6 +392,7 @@ dependencies = [
  "alfars-executor",
  "alfars-expr",
  "alfars-lab",
+ "alfars-learn",
  "alfars-mine",
  "alfars-persistence",
  "alfars-portfolio",

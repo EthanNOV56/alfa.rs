@@ -286,6 +286,23 @@ class FactorNS:
         cutoff: date | int | str | None = None,
         max_threads: int | None = None,
     ) -> FactorCorrMatrix: ...
+    def orth_ic_batch(
+        self,
+        factors: Mapping[str, Factor] | Sequence[tuple[str, Factor]],
+        basis: Mapping[str, Factor] | Sequence[tuple[str, Factor]],
+        *,
+        mask: str | Factor | None = ...,
+        horizons: Sequence[int] | None = None,
+        window: tuple[date | int | str, date | int | str] | None = None,
+        cutoff: date | int | str | None = None,
+        min_obs: int = 10,
+        min_days: int = 5,
+        hac_lags: int | None = None,
+        include_intercept: bool = True,
+        orthogonalize_returns: bool = False,
+        price_field: str = "close",
+        max_threads: int | None = None,
+    ) -> BatchOrthIcReport: ...
     def profile(self) -> FactorWarehouseConfig: ...
     def reserve(self, candidate: FactorCandidate | Mapping[str, object]) -> FactorReservation: ...
     def test_batch(
@@ -558,7 +575,8 @@ class AlfarsLab:
         self,
         mask: str | Factor | None = ...,
         *,
-        method: Literal["equal_weight"] = "equal_weight",
+        method: Literal["equal_weight", "weighted"] = "equal_weight",
+        weights: str | Factor | NDArray[np.float64] | Sequence[Sequence[float]] | None = None,
         window: tuple[date | int | str, date | int | str] | None = None,
         execution: Literal["vwap", "open", "close"] = "vwap",
         tradable: bool = False,
@@ -1243,6 +1261,7 @@ class StratNS:
         fit_window: tuple[date | int | str, date | int | str],
         inference_window: tuple[date | int | str, date | int | str],
         cadence_days: int = 20,
+        refit_cadence: str | None = None,
         n_estimators: int = 64,
         label: str | None = None,
         mask: str | Factor | None = None,
@@ -1254,9 +1273,69 @@ class StratNS:
         feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "none",
         post_zscore: bool = False,
         include_model_text: bool = False,
+        sample_weight_expr: str | None = None,
+        eval_frac: float | None = None,
+        early_stopping_rounds: int | None = None,
+        train_stride: int = 1,
+        ndcg_truncation: int | None = None,
         max_threads: int | None = None,
         max_task_allocation_bytes: int | None = None,
     ) -> StratLgbmResearch: ...
+    def research_neural(
+        self,
+        factors: (
+            Sequence[
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | StratNeuralResearch
+                | OnlineExpertResult
+                | str
+            ]
+            | Mapping[
+                str,
+                Factor
+                | StratPreview
+                | StratLgbmResearch
+                | StratLinearResearch
+                | StratNeuralResearch
+                | OnlineExpertResult
+                | str,
+            ]
+        ),
+        *,
+        fit_window: tuple[date | int | str, date | int | str],
+        inference_window: tuple[date | int | str, date | int | str],
+        cadence_days: int = 20,
+        refit_cadence: str | None = None,
+        model_kind: Literal["conditioned_mlp", "causal_conv_transformer"] = "conditioned_mlp",
+        projection: Literal["none", "intercept_only", "basis_matrix"] = "none",
+        basis_exprs: Sequence[str] | None = None,
+        macro_exprs: Sequence[str] | None = None,
+        loss: str | Mapping[str, object] | None = None,
+        hidden_dims: Sequence[int] | None = None,
+        macro_lstm_hidden: int = 0,
+        d_model: int = 16,
+        n_heads: int = 2,
+        conv_kernel: int = 3,
+        seq_len: int = 8,
+        dropout: float = 0.0,
+        epochs: int = 20,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-4,
+        seeds: Sequence[int] | None = None,
+        grad_clip_norm: float | None = 1.0,
+        label: str | None = None,
+        mask: str | Factor | None = ...,
+        fit_mode: Literal["expanding", "rolling"] = "expanding",
+        rolling_window_days: int | None = None,
+        purge_gap: int | None = None,
+        feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "cs_rank",
+        post_zscore: bool = False,
+        max_threads: int | None = None,
+        max_task_allocation_bytes: int | None = None,
+    ) -> StratNeuralResearch: ...
     def research_online(
         self,
         factors: (
@@ -1475,12 +1554,12 @@ class OptNS:
         at: date | int | str | None = None,
         initial_weights: object | None = None,
         unknown_initial_policy: Literal["error", "ignore"] = "error",
-        solver: Literal["kkt", "qp", "erc", "risk_budget"] = "kkt",
+        solver: Literal["kkt", "qp", "admm", "erc", "risk_budget"] = "kkt",
         mode: Literal["long_only", "market_neutral", "signed"] = "long_only",
         mask: str | Factor | None = None,
         alpha_transform: Literal["none", "zscore", "zscore_clip", "rank"] = "none",
         gamma: float = 10.0,
-        covariance: Literal["none", "diagonal", "ledoit_wolf", "sample", "ewma"] = "none",
+        covariance: Literal["none", "diagonal", "ledoit_wolf", "sample", "ewma", "factor_model"] = "none",
         cov_lookback: int = 60,
         cov_min_obs: int = 20,
         cov_halflife: float = 60.0,
@@ -1504,6 +1583,14 @@ class OptNS:
         benchmark_weights: str | Factor | Sequence[float] | None = None,
         active_risk: bool | None = None,
         max_active_weight: float | None = None,
+        group_active_bound: float | None = None,
+        max_off_benchmark_weight: float | None = None,
+        max_ex_ante_te: float | None = None,
+        factor_ridge_lambda: float | None = None,
+        factor_shrinkage: float | None = None,
+        admm_rho: float | None = None,
+        admm_omega: float | None = None,
+        admm_fallback_clarabel: bool | None = None,
         net_bounds: tuple[float, float] | Sequence[float] | None = None,
         risk_budgets: str | Factor | Mapping[str, float] | Sequence[float] | None = None,
         group_risk_budgets: Mapping[str | int, float] | None = None,
@@ -1818,12 +1905,12 @@ class BookSpec:
     def __init__(
         self,
         *,
-        solver: Literal["kkt", "qp", "erc", "risk_budget"] = "kkt",
+        solver: Literal["kkt", "qp", "admm", "erc", "risk_budget"] = "kkt",
         mode: Literal["long_only", "market_neutral", "signed"] = "long_only",
         mask: str | Factor | None = None,
         alpha_transform: Literal["none", "zscore", "zscore_clip", "rank"] = "none",
         gamma: float = 10.0,
-        covariance: Literal["none", "diagonal", "ledoit_wolf", "sample", "ewma"] = "none",
+        covariance: Literal["none", "diagonal", "ledoit_wolf", "sample", "ewma", "factor_model"] = "none",
         cov_lookback: int = 60,
         cov_min_obs: int = 20,
         cov_halflife: float = 60.0,
@@ -1847,6 +1934,14 @@ class BookSpec:
         benchmark_weights: str | Factor | Sequence[float] | None = None,
         active_risk: bool | None = None,
         max_active_weight: float | None = None,
+        group_active_bound: float | None = None,
+        max_off_benchmark_weight: float | None = None,
+        max_ex_ante_te: float | None = None,
+        factor_ridge_lambda: float | None = None,
+        factor_shrinkage: float | None = None,
+        admm_rho: float | None = None,
+        admm_omega: float | None = None,
+        admm_fallback_clarabel: bool | None = None,
         net_bounds: tuple[float, float] | Sequence[float] | None = None,
         risk_budgets: str | Factor | Mapping[str, float] | Sequence[float] | None = None,
         group_risk_budgets: Mapping[str | int, float] | None = None,
@@ -1934,6 +2029,22 @@ class BookSpec:
     def active_risk(self) -> bool | None: ...
     @property
     def max_active_weight(self) -> float | None: ...
+    @property
+    def group_active_bound(self) -> float | None: ...
+    @property
+    def max_off_benchmark_weight(self) -> float | None: ...
+    @property
+    def max_ex_ante_te(self) -> float | None: ...
+    @property
+    def factor_ridge_lambda(self) -> float | None: ...
+    @property
+    def factor_shrinkage(self) -> float | None: ...
+    @property
+    def admm_rho(self) -> float | None: ...
+    @property
+    def admm_omega(self) -> float | None: ...
+    @property
+    def admm_fallback_clarabel(self) -> bool | None: ...
     @property
     def net_bounds(self) -> tuple[float, float] | None: ...
     @property
@@ -2652,6 +2763,7 @@ class LinearSpec:
         weights: Mapping[str, float] | Sequence[float] | None = None,
         min_feature_weight: float | None = None,
         max_feature_weight: float | None = None,
+        role: Literal["feature", "alpha_score", "direct_weights"] = "alpha_score",
     ) -> None: ...
     @property
     def model(self) -> str: ...
@@ -2696,6 +2808,8 @@ class LinearSpec:
     @property
     def max_feature_weight(self) -> float | None: ...
     @property
+    def role(self) -> str: ...
+    @property
     def fingerprint(self) -> str: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
@@ -2717,6 +2831,13 @@ class LgbmSpec:
         include_model_text: bool = False,
         features: tuple[str, ...] | None = None,
         monotone_constraints: Mapping[str, int] | Sequence[int] | None = None,
+        refit_cadence: str | None = None,
+        sample_weight_expr: str | None = None,
+        eval_frac: float | None = None,
+        early_stopping_rounds: int | None = None,
+        train_stride: int = 1,
+        ndcg_truncation: int | None = None,
+        role: Literal["feature", "alpha_score", "direct_weights"] = "alpha_score",
     ) -> None: ...
     @property
     def label(self) -> str | None: ...
@@ -2745,6 +2866,20 @@ class LgbmSpec:
     @property
     def monotone_constraints(self) -> dict[str, int] | list[int] | None: ...
     @property
+    def refit_cadence(self) -> str | None: ...
+    @property
+    def sample_weight_expr(self) -> str | None: ...
+    @property
+    def eval_frac(self) -> float | None: ...
+    @property
+    def early_stopping_rounds(self) -> int | None: ...
+    @property
+    def train_stride(self) -> int: ...
+    @property
+    def ndcg_truncation(self) -> int | None: ...
+    @property
+    def role(self) -> str: ...
+    @property
     def fingerprint(self) -> str: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
@@ -2765,6 +2900,7 @@ class OnlineExpertSpec:
         feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "none",
         post_zscore: bool = False,
         features: Sequence[str] | None = None,
+        role: Literal["feature", "alpha_score", "direct_weights"] = "alpha_score",
     ) -> None: ...
     @property
     def method(self) -> str: ...
@@ -2791,10 +2927,180 @@ class OnlineExpertSpec:
     @property
     def features(self) -> tuple[str, ...] | None: ...
     @property
+    def role(self) -> str: ...
+    @property
     def fingerprint(self) -> str: ...
     def to_dict(self) -> dict[str, object]: ...
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> OnlineExpertSpec: ...
+
+class NeuralSpec:
+    def __init__(
+        self,
+        *,
+        model_kind: Literal["conditioned_mlp", "causal_conv_transformer"] = "conditioned_mlp",
+        projection: Literal["none", "intercept_only", "basis_matrix"] = "none",
+        basis_exprs: Sequence[str] | None = None,
+        macro_exprs: Sequence[str] | None = None,
+        loss: str | Mapping[str, object] | None = None,
+        hidden_dims: Sequence[int] | None = None,
+        macro_lstm_hidden: int = 0,
+        d_model: int = 16,
+        n_heads: int = 2,
+        conv_kernel: int = 3,
+        seq_len: int = 8,
+        dropout: float = 0.0,
+        epochs: int = 20,
+        lr: float = 1e-3,
+        weight_decay: float = 1e-4,
+        seeds: Sequence[int] | None = None,
+        grad_clip_norm: float | None = 1.0,
+        label: str | None = None,
+        mask: str | None = None,
+        cadence_days: int = 20,
+        refit_cadence: str | None = None,
+        fit_mode: Literal["expanding", "rolling"] = "expanding",
+        rolling_window_days: int | None = None,
+        purge_gap: int | None = None,
+        feature_transform: Literal["none", "cs_rank", "cs_zscore", "cs_rank_gauss"] = "cs_rank",
+        post_zscore: bool = False,
+        features: Sequence[str] | None = None,
+        role: Literal["feature", "alpha_score", "direct_weights"] = "alpha_score",
+    ) -> None: ...
+    @property
+    def model_kind(self) -> str: ...
+    @property
+    def projection(self) -> str: ...
+    @property
+    def basis_exprs(self) -> tuple[str, ...]: ...
+    @property
+    def macro_exprs(self) -> tuple[str, ...]: ...
+    @property
+    def loss(self) -> dict[str, Any]: ...
+    @property
+    def hidden_dims(self) -> tuple[int, ...]: ...
+    @property
+    def macro_lstm_hidden(self) -> int: ...
+    @property
+    def d_model(self) -> int: ...
+    @property
+    def n_heads(self) -> int: ...
+    @property
+    def conv_kernel(self) -> int: ...
+    @property
+    def seq_len(self) -> int: ...
+    @property
+    def dropout(self) -> float: ...
+    @property
+    def epochs(self) -> int: ...
+    @property
+    def lr(self) -> float: ...
+    @property
+    def weight_decay(self) -> float: ...
+    @property
+    def seeds(self) -> tuple[int, ...]: ...
+    @property
+    def grad_clip_norm(self) -> float | None: ...
+    @property
+    def label(self) -> str | None: ...
+    @property
+    def mask(self) -> str | None: ...
+    @property
+    def cadence_days(self) -> int: ...
+    @property
+    def refit_cadence(self) -> str | None: ...
+    @property
+    def fit_mode(self) -> str: ...
+    @property
+    def rolling_window_days(self) -> int | None: ...
+    @property
+    def purge_gap(self) -> int | None: ...
+    @property
+    def feature_transform(self) -> str: ...
+    @property
+    def post_zscore(self) -> bool: ...
+    @property
+    def features(self) -> tuple[str, ...] | None: ...
+    @property
+    def role(self) -> str: ...
+    @property
+    def fingerprint(self) -> str: ...
+    def to_dict(self) -> dict[str, object]: ...
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> NeuralSpec: ...
+
+class DirectWeightsGuardrail:
+    def __init__(
+        self,
+        *,
+        max_abs_weight: float = 0.10,
+        max_gross_exposure: float = 1.0,
+        net_exposure_bounds: tuple[float, float] = (-1.0, 1.0),
+        long_only: bool = False,
+        zero_non_tradable: bool = True,
+        renormalize_after_mask: bool = False,
+    ) -> None: ...
+    @property
+    def max_abs_weight(self) -> float: ...
+    @property
+    def max_gross_exposure(self) -> float: ...
+    @property
+    def net_exposure_bounds(self) -> tuple[float, float]: ...
+    @property
+    def long_only(self) -> bool: ...
+    @property
+    def zero_non_tradable(self) -> bool: ...
+    @property
+    def renormalize_after_mask(self) -> bool: ...
+    def project(
+        self,
+        raw_weights: NDArray[np.float64] | Sequence[Sequence[float]],
+        tradable_mask: NDArray[np.bool_] | Sequence[Sequence[bool]],
+    ) -> NDArray[np.float64]: ...
+    def to_dict(self) -> dict[str, object]: ...
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> DirectWeightsGuardrail: ...
+
+class StratNeuralResearch:
+    @property
+    def dates(self) -> list[int]: ...
+    @property
+    def date_strs(self) -> list[str]: ...
+    @property
+    def instruments(self) -> list[int]: ...
+    @property
+    def symbols(self) -> list[str]: ...
+    @property
+    def feature_names(self) -> list[str]: ...
+    @property
+    def factor_fingerprints(self) -> list[str]: ...
+    @property
+    def input_version_fingerprints(self) -> list[str]: ...
+    @property
+    def values(self) -> NDArray[np.float64]: ...
+    @property
+    def baseline(self) -> NDArray[np.float64]: ...
+    @property
+    def labels(self) -> NDArray[np.float64]: ...
+    @property
+    def missing(self) -> list[list[str | None]]: ...
+    @property
+    def label_missing(self) -> list[list[str | None]]: ...
+    @property
+    def label_input_version(self) -> dict[str, Any]: ...
+    @property
+    def parameters(self) -> dict[str, Any]: ...
+    @property
+    def windows(self) -> list[dict[str, Any]]: ...
+    @property
+    def estimated_allocation_bytes(self) -> int: ...
+    def to_factor(self, name: str | None = None, *, include_fitted: bool = False) -> Factor: ...
+    def to_polars(
+        self, *, symbols: Sequence[str] | None = None, include_fitted: bool = False
+    ) -> Any: ...
+    def to_pandas(
+        self, *, symbols: Sequence[str] | None = None, include_fitted: bool = False
+    ) -> Any: ...
 
 class OnlineExpertResult:
     @property
@@ -2863,9 +3169,12 @@ class Pipeline:
         mask: str | None = None,
         universe: UniverseSpec | str | None = None,
         universes: Sequence[UniverseSpec] | None = None,
-        models: Mapping[str, LinearSpec | LgbmSpec | OnlineExpertSpec] | None = None,
+        learned_features: Mapping[str, LinearSpec | LgbmSpec | OnlineExpertSpec | NeuralSpec]
+        | None = None,
+        models: Mapping[str, LinearSpec | LgbmSpec | OnlineExpertSpec | NeuralSpec] | None = None,
         blend: BlendSpec | None = None,
         optimizer: BookSpec | None = None,
+        direct_weights_guardrail: DirectWeightsGuardrail | None = None,
         execution: ExecutionSpec | None = None,
         name: str | None = None,
     ) -> None: ...
@@ -2876,11 +3185,19 @@ class Pipeline:
     @property
     def universes(self) -> tuple[UniverseSpec, ...]: ...
     @property
-    def models(self) -> dict[str, LinearSpec | LgbmSpec | OnlineExpertSpec] | None: ...
+    def learned_features(
+        self,
+    ) -> dict[str, LinearSpec | LgbmSpec | OnlineExpertSpec | NeuralSpec] | None: ...
+    @property
+    def models(
+        self,
+    ) -> dict[str, LinearSpec | LgbmSpec | OnlineExpertSpec | NeuralSpec] | None: ...
     @property
     def blend(self) -> BlendSpec | None: ...
     @property
     def optimizer(self) -> BookSpec | None: ...
+    @property
+    def direct_weights_guardrail(self) -> DirectWeightsGuardrail | None: ...
     @property
     def execution(self) -> ExecutionSpec | None: ...
     @property
@@ -3371,6 +3688,7 @@ class EventAggJoin:
         order_by: str | Sequence[str] | None = None,
         target_date: str | None = None,
         target_window_days: tuple[int, int] | None = None,
+        window_offset_days: tuple[int, int] | None = None,
     ) -> None: ...
     @property
     def source(self) -> object: ...
@@ -3384,6 +3702,8 @@ class EventAggJoin:
     def event_date(self) -> str: ...
     @property
     def window_days(self) -> int | None: ...
+    @property
+    def window_offset_days(self) -> tuple[int, int] | None: ...
     @property
     def aggs(self) -> dict[str, object]: ...
     @property
@@ -4561,6 +4881,332 @@ def run_gp_mine(
     Returns ``{declaration, candidates, recommendations, resolved_recommendations, confidence, valid, request_fingerprint, derived_seed, train_evaluations, validation_evaluations, validation_cache_stats}``.
     """
 
+class BatchOrthIcReport:
+    @property
+    def rows(self) -> list[dict[str, Any]]: ...
+    @property
+    def basis_names(self) -> list[str]: ...
+    @property
+    def horizons(self) -> list[int]: ...
+    @property
+    def n_factors(self) -> int: ...
+    @property
+    def elapsed_ms(self) -> float: ...
+    def to_polars(self) -> Any: ...
+    def to_pandas(self) -> Any: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class SessionSegment:
+    def __init__(self, session_id: int, start_ms: int, end_ms: int) -> None: ...
+    @property
+    def session_id(self) -> int: ...
+    @property
+    def start_ms(self) -> int: ...
+    @property
+    def end_ms(self) -> int: ...
+    @property
+    def duration_ms(self) -> int: ...
+    def contains_ms(self, ts_ms: int) -> bool: ...
+
+class IntradayBarAxis:
+    def __init__(
+        self,
+        bar_interval_ms: int,
+        segments: Sequence[SessionSegment],
+        bar_ts_ms: Sequence[int],
+        session_ids: Sequence[int],
+    ) -> None: ...
+    @classmethod
+    def from_segments(
+        cls, bar_interval_ms: int, segments: Sequence[SessionSegment]
+    ) -> IntradayBarAxis: ...
+    @property
+    def bar_interval_ms(self) -> int: ...
+    @property
+    def segments(self) -> list[SessionSegment]: ...
+    @property
+    def bar_ts_ms(self) -> NDArray[np.uint32]: ...
+    @property
+    def session_ids(self) -> NDArray[np.uint16]: ...
+    @property
+    def n_bars(self) -> int: ...
+    def session_ranges(self) -> list[tuple[int, int, int]]: ...
+
+class IntradayResearchLab:
+    def __init__(self, key_column: str = "symbol", *, default_depth_eps: float = 1e-6) -> None: ...
+    @property
+    def key_column(self) -> str: ...
+    @property
+    def default_depth_eps(self) -> float: ...
+    def load_day(
+        self,
+        path: str | PathLike[str],
+        *,
+        symbols: Sequence[str] | None = None,
+        axis_override: IntradayBarAxis | None = None,
+    ) -> Any: ...
+    def symbol_index(self, panel: Any, symbol: str) -> int | None: ...
+    def compute_ofi_day(
+        self,
+        panel: Any,
+        *,
+        n_levels_use: int = 5,
+        depth_eps: float | None = None,
+        causal_mean_depth: Sequence[float] | NDArray[np.float64] | None = None,
+    ) -> dict[str, Any]: ...
+    def compute_ofi_symbol(
+        self,
+        panel: Any,
+        symbol: str,
+        *,
+        n_levels_use: int = 5,
+        depth_eps: float | None = None,
+        causal_mean_depth: Sequence[float] | NDArray[np.float64] | None = None,
+    ) -> dict[str, Any]: ...
+    def stream_day_ofi_chunks(
+        self,
+        path: str | PathLike[str],
+        *,
+        symbols: Sequence[str] | None = None,
+        chunk_size: int = 32,
+        n_levels_use: int = 5,
+        depth_eps: float | None = None,
+        axis_override: IntradayBarAxis | None = None,
+    ) -> list[dict[str, Any]]: ...
+    def compute_ofi_raw_ticks(
+        self,
+        ts_ms: Sequence[int] | NDArray[np.uint32],
+        bid_prices: NDArray[np.float64] | Sequence[Sequence[float]],
+        bid_vols: NDArray[np.float64] | Sequence[Sequence[float]],
+        ask_prices: NDArray[np.float64] | Sequence[Sequence[float]],
+        ask_vols: NDArray[np.float64] | Sequence[Sequence[float]],
+        *,
+        bar_interval_ms: int,
+        segments: Sequence[SessionSegment],
+        n_levels: int,
+        depth_eps: float = 1e-6,
+    ) -> dict[str, Any]: ...
+    def compute_trade_imbalance(
+        self,
+        ts_ms: Sequence[int] | NDArray[np.uint32],
+        prices: Sequence[float] | NDArray[np.float64],
+        qtys: Sequence[float] | NDArray[np.float64],
+        sides: Sequence[int | str] | NDArray[np.int8],
+        *,
+        bar_interval_ms: int,
+        segments: Sequence[SessionSegment],
+    ) -> dict[str, Any]: ...
+    def run_cross_impact(
+        self,
+        days: Sequence[tuple[IntradayBarAxis, Any, Any]],
+        *,
+        penalty: Literal["ridge", "lasso"] = "ridge",
+        alphas: Sequence[float] | None = None,
+        n_alphas: int = 20,
+        tol: float = 1e-6,
+        max_iter: int = 1000,
+        horizon_bars: int = 1,
+        latency_bars: int = 0,
+        val_frac: float = 0.25,
+        train_days: int = 5,
+        stability_lag_days: int | None = None,
+        self_feature_count: int = 0,
+        zero_benchmark_r2: bool = True,
+    ) -> dict[str, Any]: ...
+    def simulate_taker(
+        self,
+        axis: IntradayBarAxis,
+        signals: NDArray[np.float64] | Sequence[Sequence[float]],
+        bar_returns_bps: NDArray[np.float64] | Sequence[Sequence[float]],
+        spread_bps: NDArray[np.float64] | Sequence[Sequence[float]],
+        *,
+        horizon_bars: int = 1,
+        latency_bars: int = 0,
+        skip_session_open_bars: int = 1,
+        dollar_neutral: bool = True,
+        fee_bps: float = 0.0,
+        charge_session_close_cost: bool = False,
+    ) -> dict[str, Any]: ...
+    def simulate_passive_skew(
+        self,
+        axis: IntradayBarAxis,
+        signals: NDArray[np.float64] | Sequence[Sequence[float]],
+        bid1_prices: NDArray[np.float64] | Sequence[Sequence[float]],
+        ask1_prices: NDArray[np.float64] | Sequence[Sequence[float]],
+        *,
+        defer_bars: int = 1,
+        latency_bars: int = 0,
+        step_bars: int = 1,
+        skip_session_open_bars: int = 1,
+        signal_threshold: float = 0.0,
+    ) -> dict[str, Any]: ...
+
+def compiled_features() -> dict[str, bool]: ...
+
+def fit_pca_top_k(
+    x: NDArray[np.float64] | Sequence[Sequence[float]],
+    *,
+    n_components: int = 1,
+    center: bool = True,
+    l1_normalize: bool = False,
+    anchor_col0_positive: bool = False,
+    x_new: NDArray[np.float64] | Sequence[Sequence[float]] | None = None,
+) -> dict[str, Any]: ...
+
+def rolling_pca_residuals(
+    returns: NDArray[np.float64] | Sequence[Sequence[float]],
+    *,
+    window: int = 20,
+    k: int = 3,
+    min_obs: int = 10,
+    active_mask: NDArray[np.bool_] | Sequence[Sequence[bool]] | None = None,
+) -> dict[str, Any]: ...
+
+def estimate_structural_factor_risk(
+    returns: NDArray[np.float64] | Sequence[Sequence[float]],
+    *,
+    styles: NDArray[np.float64] | Sequence[Sequence[float]] | None = None,
+    group_ids: NDArray[np.int64] | Sequence[int] | None = None,
+    regression_weights: NDArray[np.float64] | Sequence[float] | None = None,
+    min_obs: int = 20,
+    min_cs_obs: int = 5,
+    min_group_members: int = 3,
+    include_intercept: bool = True,
+    ridge_lambda: float = 1e-2,
+    annualization: float = 252.0,
+    factor_cov_shrinkage: float = 0.15,
+    factor_cov_ridge: float = 1e-5,
+    idio_winsor_quantiles: tuple[float, float] | None = None,
+    idio_var_floor: float = 0.01,
+    idio_var_ceil: float = 0.81,
+) -> dict[str, Any]: ...
+
+def solve_admm_qp(
+    alpha: NDArray[np.float64] | Sequence[float],
+    *,
+    lb: NDArray[np.float64] | Sequence[float],
+    ub: NDArray[np.float64] | Sequence[float],
+    h_prev: NDArray[np.float64] | Sequence[float] | None = None,
+    mode: Literal["long_only", "market_neutral", "signed"] = "long_only",
+    diag: NDArray[np.float64] | Sequence[float] | None = None,
+    factors: NDArray[np.float64] | Sequence[Sequence[float]] | None = None,
+    cov_dense: NDArray[np.float64] | Sequence[Sequence[float]] | None = None,
+    risk_aversion: float = 1.0,
+    regularization_l2: float = 1e-4,
+    turnover_l1: float = 0.0,
+    turnover_l2: float = 0.0,
+    max_turnover_1way: float | None = None,
+    min_pos_weight: float = 0.0,
+    target_sum: float = 1.0,
+    gross_limit: float | None = None,
+    group_ids: NDArray[np.int64] | Sequence[int] | None = None,
+    group_neutral: bool = False,
+    max_group_weight: float | None = None,
+    group_active_bound: float | None = None,
+    styles: NDArray[np.float64] | Sequence[Sequence[float]] | None = None,
+    style_neutral: bool = False,
+    style_bounds: float | NDArray[np.float64] | Sequence[float] | None = None,
+    benchmark_weights: NDArray[np.float64] | Sequence[float] | None = None,
+    active_risk: bool = False,
+    max_active_weight: float | None = None,
+    max_off_benchmark_weight: float | None = None,
+    max_ex_ante_te: float | None = None,
+    enforce_target_sum: bool = True,
+    net_bounds: tuple[float, float] | None = None,
+    max_iter: int = 1200,
+    tol: float = 1e-7,
+    over_relaxation: float = 1.6,
+    adapt_interval: int = 25,
+    target_ex_ante_te: float | None = None,
+    te_tol: float = 1e-3,
+    max_te_bisection_steps: int = 10,
+    fallback_to_clarabel: bool = True,
+    initial_rho: float | None = None,
+) -> dict[str, Any]: ...
+
+def evaluate_factor_attribution(
+    returns: NDArray[np.float64] | Sequence[float],
+    factor_returns: NDArray[np.float64] | Sequence[Sequence[float]],
+    factor_names: Sequence[str],
+    *,
+    hac_lags: int = 0,
+    annualization_factor: float = 252.0,
+) -> dict[str, Any]: ...
+
+def evaluate_r2_oos(
+    y_true: NDArray[np.float64] | Sequence[float],
+    y_pred: NDArray[np.float64] | Sequence[float],
+    *,
+    zero_benchmark: bool = True,
+) -> float: ...
+
+def evaluate_within_fe_ols(
+    x: NDArray[np.float64] | Sequence[float],
+    y: NDArray[np.float64] | Sequence[float],
+    group_ids: NDArray[np.uint64] | Sequence[int],
+    *,
+    min_obs: int = 2,
+) -> dict[str, Any]: ...
+
+def fit_binned_power_law(
+    x: NDArray[np.float64] | Sequence[float],
+    y: NDArray[np.float64] | Sequence[float],
+    *,
+    n_bins: int = 10,
+) -> dict[str, Any]: ...
+
+def decompose_long_short_legs(
+    long_returns: NDArray[np.float64] | Sequence[float],
+    short_returns: NDArray[np.float64] | Sequence[float],
+    *,
+    long_weight: float = 1.0,
+    short_weight: float = 1.0,
+    hedge_returns: NDArray[np.float64] | Sequence[float] | None = None,
+    hedge_ratio: float = 1.0,
+    annualization_factor: float = 252.0,
+) -> dict[str, Any]: ...
+
+def simulate_intraday_taker_bars(
+    axis: IntradayBarAxis,
+    signals: NDArray[np.float64] | Sequence[Sequence[float]],
+    bar_returns_bps: NDArray[np.float64] | Sequence[Sequence[float]],
+    spread_bps: NDArray[np.float64] | Sequence[Sequence[float]],
+    *,
+    horizon_bars: int = 1,
+    latency_bars: int = 0,
+    skip_session_open_bars: int = 1,
+    dollar_neutral: bool = True,
+    fee_bps: float = 0.0,
+    charge_session_close_cost: bool = False,
+) -> dict[str, Any]: ...
+
+def simulate_passive_exec_skew(
+    axis: IntradayBarAxis,
+    signals: NDArray[np.float64] | Sequence[Sequence[float]],
+    bid1_prices: NDArray[np.float64] | Sequence[Sequence[float]],
+    ask1_prices: NDArray[np.float64] | Sequence[Sequence[float]],
+    *,
+    defer_bars: int = 1,
+    latency_bars: int = 0,
+    step_bars: int = 1,
+    skip_session_open_bars: int = 1,
+    signal_threshold: float = 0.0,
+) -> dict[str, Any]: ...
+
+def inspect_parquet_row_group_keys(
+    path: str | PathLike[str],
+    key_column: str = "symbol",
+) -> list[dict[str, Any]]: ...
+
+def read_parquet_row_groups_by_keys(
+    path: str | PathLike[str],
+    key_column: str,
+    keys: Sequence[str],
+    *,
+    columns: Sequence[str] | None = None,
+    as_format: Literal["pyarrow", "polars", "pandas"] = "pyarrow",
+) -> Any: ...
+
 __all__ = [
     "AlfarsError",
     "AlfarsLab",
@@ -4568,6 +5214,7 @@ __all__ = [
     "BacktestComparison",
     "BacktestResult",
     "BacktestSpec",
+    "BatchOrthIcReport",
     "BlendSpec",
     "BookSpec",
     "ClarabelSolverDeclaration",
@@ -4582,6 +5229,7 @@ __all__ = [
     "DeclarativeFactorPage",
     "DeclarativeFactorRecord",
     "DeploymentRecord",
+    "DirectWeightsGuardrail",
     "DistributedTaskLimits",
     "EpochView",
     "EventAggJoin",
@@ -4608,6 +5256,8 @@ __all__ = [
     "GateRequest",
     "IncidentProtocol",
     "IntervalJoin",
+    "IntradayBarAxis",
+    "IntradayResearchLab",
     "IntradayRollupJoin",
     "LedoitWolfDeclaration",
     "LgbmSpec",
@@ -4618,6 +5268,7 @@ __all__ = [
     "MineRecommendations",
     "MiningWave",
     "MiningWaveSpec",
+    "NeuralSpec",
     "OnlineExpertResult",
     "OnlineExpertSpec",
     "OptResult",
@@ -4635,9 +5286,11 @@ __all__ = [
     "ResearchWorkerDrainReceipt",
     "ResearchWorkerSession",
     "SessionClock",
+    "SessionSegment",
     "StaticJoin",
     "StratLgbmResearch",
     "StratLinearResearch",
+    "StratNeuralResearch",
     "StratPreview",
     "StrategyLedgerReport",
     "TableJoin",
@@ -4649,17 +5302,31 @@ __all__ = [
     "UniverseSpec",
     "WatchdogReport",
     "blend_sleeves",
+    "compiled_features",
+    "decompose_long_short_legs",
     "estimate_covariance",
+    "estimate_structural_factor_risk",
+    "evaluate_factor_attribution",
     "evaluate_multiple_testing",
+    "evaluate_r2_oos",
     "evaluate_rank_ic",
     "evaluate_t1_nav",
+    "evaluate_within_fe_ols",
+    "fit_binned_power_law",
+    "fit_pca_top_k",
+    "inspect_parquet_row_group_keys",
     "plan_mine_allocation",
     "plan_portfolio_rebalance",
     "promote_warehouse_closure",
+    "read_parquet_row_groups_by_keys",
     "reconcile_plan_fills",
     "replay_coordination_audit",
+    "rolling_pca_residuals",
     "run_gp_mine",
+    "simulate_intraday_taker_bars",
     "simulate_nav_backtest",
+    "simulate_passive_exec_skew",
+    "solve_admm_qp",
     "solve_kkt",
     "sweep_warehouse_blobs",
     "validate_mine_grammar",

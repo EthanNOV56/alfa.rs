@@ -11,6 +11,7 @@ mod helpers;
 mod live;
 mod live_prediction;
 mod model_specs;
+mod neural_specs;
 mod pseudo_prod;
 mod results;
 mod run;
@@ -21,6 +22,7 @@ pub(crate) use ensemble_specs::{PyBlendSpec, PyOnlineExpertSpec};
 pub(crate) use live::{PredictLiveArgs, predict_live_for_lab};
 pub(crate) use live_prediction::PyLivePrediction;
 pub(crate) use model_specs::{PyLgbmSpec, PyLinearSpec};
+pub(crate) use neural_specs::{PyDirectWeightsGuardrail, PyNeuralSpec, parse_neural_loss_arg};
 pub(crate) use pseudo_prod::{
     AuditParityArgs, PseudoProdArgs, PyPseudoProdResult, audit_parity_for_lab,
     run_pseudo_prod_for_lab,

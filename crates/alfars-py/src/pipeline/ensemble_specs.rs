@@ -12,12 +12,12 @@ use alfars_lab::pipeline::runner::{
     default_online_expert_pipeline_spec, validate_online_expert_spec,
 };
 use alfars_lab::pipeline::{BlendSpec, BlendWeights, OnlineExpertPipelineSpec};
-use alfars_strat::{MissingPolicy, PreviewMethod};
+use alfars_strat::{MissingPolicy, ModelOutputRole, PreviewMethod};
 
 use super::helpers::{extract_opt_blend_weights, extract_opt_str_vec, mapping_entries};
 use crate::conversions::lab_err;
 
-const ONLINE_EXPERT_SPEC_FIELDS: [&str; 12] = [
+const ONLINE_EXPERT_SPEC_FIELDS: [&str; 13] = [
     "method",
     "eta",
     "alpha_share",
@@ -30,6 +30,7 @@ const ONLINE_EXPERT_SPEC_FIELDS: [&str; 12] = [
     "feature_transform",
     "post_zscore",
     "features",
+    "role",
 ];
 
 fn validate_online_expert_py(spec: &OnlineExpertPipelineSpec) -> PyResult<()> {
@@ -54,6 +55,12 @@ fn apply_online_expert_spec_field(
         "feature_transform" => spec.feature_transform = val.extract()?,
         "post_zscore" => spec.post_zscore = val.extract()?,
         "features" => spec.features = extract_opt_str_vec(Some(val))?,
+        "role" => {
+            let s: String = val.extract()?;
+            spec.role = ModelOutputRole::parse(&s)
+                .map_err(alfars_lab::LabError::Strat)
+                .map_err(lab_err)?;
+        }
         _ => {}
     }
     Ok(())
@@ -83,6 +90,7 @@ impl PyOnlineExpertSpec {
         feature_transform="none",
         post_zscore=false,
         features=None,
+        role="alpha_score",
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -101,7 +109,11 @@ impl PyOnlineExpertSpec {
         feature_transform: &str,
         post_zscore: bool,
         features: Option<&Bound<'_, PyAny>>,
+        role: &str,
     ) -> PyResult<Self> {
+        let parsed_role = ModelOutputRole::parse(role)
+            .map_err(alfars_lab::LabError::Strat)
+            .map_err(lab_err)?;
         let inner = OnlineExpertPipelineSpec {
             method: method.to_string(),
             eta,
@@ -115,7 +127,7 @@ impl PyOnlineExpertSpec {
             feature_transform: feature_transform.to_string(),
             post_zscore,
             features: extract_opt_str_vec(features)?,
-            role: alfars_strat::ModelOutputRole::AlphaScore,
+            role: parsed_role,
         };
         validate_online_expert_py(&inner)?;
         Ok(Self { inner })
@@ -173,6 +185,10 @@ impl PyOnlineExpertSpec {
         }
     }
     #[getter]
+    fn role(&self) -> &str {
+        self.inner.role.as_str()
+    }
+    #[getter]
     fn fingerprint(&self) -> String {
         self.inner.fingerprint()
     }
@@ -194,6 +210,9 @@ impl PyOnlineExpertSpec {
         match &self.inner.features {
             None => d.set_item("features", py.None())?,
             Some(v) => d.set_item("features", PyList::new(py, v)?)?,
+        }
+        if self.inner.role != ModelOutputRole::AlphaScore {
+            d.set_item("role", self.inner.role.as_str())?;
         }
         Ok(d)
     }

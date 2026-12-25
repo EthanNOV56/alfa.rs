@@ -30,6 +30,7 @@ mod diag;
 mod executor;
 mod factor;
 mod governance;
+mod intraday;
 mod lab;
 mod lab_backtest;
 mod lab_direct;
@@ -37,6 +38,7 @@ mod lab_quantiles;
 mod mine;
 mod ns;
 mod opt;
+mod opt_ext;
 mod opt_spec;
 mod pipeline;
 mod portfolio;
@@ -66,34 +68,48 @@ use declarative_warehouse::{
     PyDeclarativeFactorRecord, PyFactorBoardServer, PyFactorCandidate, PyFactorReservation,
     PyFactorWarehouse, PyFactorWarehouseConfig,
 };
-use diag::{evaluate_multiple_testing, evaluate_rank_ic};
-use executor::{evaluate_t1_nav, simulate_nav_backtest};
+use diag::{
+    decompose_long_short_legs, evaluate_factor_attribution, evaluate_multiple_testing,
+    evaluate_r2_oos, evaluate_rank_ic, evaluate_within_fe_ols, fit_binned_power_law,
+};
+use executor::{
+    evaluate_t1_nav, simulate_intraday_taker_bars, simulate_nav_backtest,
+    simulate_passive_exec_skew,
+};
 use factor::PyFactor;
 use governance::{
     PyDeploymentRecord, PyGateReport, PyGateRequest, PyIncidentProtocol, PyPreflightCheck,
     PyReleasePlan, PyTelemetryEvent, PyWatchdogReport,
 };
+use intraday::{
+    PyIntradayBarAxis, PyIntradayResearchLab, PySessionSegment, inspect_parquet_row_group_keys,
+    read_parquet_row_groups_by_keys,
+};
 use lab::PyLab;
 use mine::{
     PyMineConfig, PyMineRecommendations, plan_mine_allocation, run_gp_mine, validate_mine_grammar,
 };
-use ns::{PyFactorCorrMatrix, PyOnlineExpertResult, PyRemoteHttpBackend};
+use ns::{PyBatchOrthIcReport, PyFactorCorrMatrix, PyOnlineExpertResult, PyRemoteHttpBackend};
 use opt::{
     PyClarabelSolverDeclaration, PyDailyStyleDeclaration, PyDailyStyleReport,
     PyExposurePreprocessDeclaration, PyLedoitWolfDeclaration, PyPureStylePortfolioReport,
     estimate_covariance, solve_kkt,
 };
+use opt_ext::{
+    estimate_structural_factor_risk, fit_pca_top_k, rolling_pca_residuals, solve_admm_qp,
+};
 use opt_spec::{PyBookSpec, PyOptResult};
 use pipeline::{
-    PyBlendSpec, PyLgbmSpec, PyLinearSpec, PyLivePrediction, PyOnlineExpertSpec, PyPipeline,
-    PyPipelineComparison, PyPipelineRun, PyPseudoProdResult, PyTruncationAuditReport,
+    PyBlendSpec, PyDirectWeightsGuardrail, PyLgbmSpec, PyLinearSpec, PyLivePrediction,
+    PyNeuralSpec, PyOnlineExpertSpec, PyPipeline, PyPipelineComparison, PyPipelineRun,
+    PyPseudoProdResult, PyTruncationAuditReport,
 };
 use portfolio::{blend_sleeves, plan_portfolio_rebalance};
 use reports::{
     PyBacktestComparison, PyBacktestResult, PyBacktestSpec, PyEpochView, PyExecutionSpec,
     PyQuantileReport, PyQuantileReportCollection, PyTearsheet,
 };
-use strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratNeuralResearch, PyStratPreview};
 use trial_ledger::{PyFactorLedgerReport, PyStrategyLedgerReport, PyTrialLedgerConfig};
 use warehouse::{promote_warehouse_closure, sweep_warehouse_blobs, verify_artifact_closure};
 
@@ -104,6 +120,16 @@ pyo3::create_exception!(
     AlfarsError,
     "query point beyond the lane's visibility bound (fail-closed, never clamped)"
 );
+
+/// Report compile-time optional feature availability (`gpu`, `nn`, `nn_wgpu`, `nn_cuda`).
+#[pyfunction]
+fn compiled_features<'py>(py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    let out = pyo3::types::PyDict::new(py);
+    for (k, v) in alfars_lab::compiled_features() {
+        out.set_item(k, v)?;
+    }
+    Ok(out)
+}
 
 pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDailyStyleDeclaration>()?;
@@ -129,6 +155,7 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStratPreview>()?;
     m.add_class::<PyStratLgbmResearch>()?;
     m.add_class::<PyStratLinearResearch>()?;
+    m.add_class::<PyStratNeuralResearch>()?;
     m.add_class::<PyExposurePreprocessDeclaration>()?;
     m.add_class::<PyLedoitWolfDeclaration>()?;
     m.add_class::<PyClarabelSolverDeclaration>()?;
@@ -152,6 +179,8 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLinearSpec>()?;
     m.add_class::<PyLgbmSpec>()?;
     m.add_class::<PyOnlineExpertSpec>()?;
+    m.add_class::<PyNeuralSpec>()?;
+    m.add_class::<PyDirectWeightsGuardrail>()?;
     m.add_class::<PyOnlineExpertResult>()?;
     m.add_class::<PyRemoteHttpBackend>()?;
     m.add_class::<PyBlendSpec>()?;
@@ -180,6 +209,10 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyForeignAsset>()?;
     m.add_class::<PyDataSpec>()?;
     m.add_class::<PyFactorCorrMatrix>()?;
+    m.add_class::<PyBatchOrthIcReport>()?;
+    m.add_class::<PySessionSegment>()?;
+    m.add_class::<PyIntradayBarAxis>()?;
+    m.add_class::<PyIntradayResearchLab>()?;
     m.add_class::<PyTrialLedgerConfig>()?;
     m.add_class::<PyFactorLedgerReport>()?;
     m.add_class::<PyStrategyLedgerReport>()?;
@@ -195,14 +228,28 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LookaheadError", py.get_type::<LookaheadError>())?;
     m.add_function(wrap_pyfunction!(_resolve_source_files, m)?)?;
     m.add_function(wrap_pyfunction!(_normalize_date, m)?)?;
+    m.add_function(wrap_pyfunction!(compiled_features, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_covariance, m)?)?;
+    m.add_function(wrap_pyfunction!(estimate_structural_factor_risk, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_pca_top_k, m)?)?;
+    m.add_function(wrap_pyfunction!(rolling_pca_residuals, m)?)?;
     m.add_function(wrap_pyfunction!(solve_kkt, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_admm_qp, m)?)?;
     m.add_function(wrap_pyfunction!(blend_sleeves, m)?)?;
     m.add_function(wrap_pyfunction!(plan_portfolio_rebalance, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_t1_nav, m)?)?;
     m.add_function(wrap_pyfunction!(simulate_nav_backtest, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_intraday_taker_bars, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_passive_exec_skew, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_rank_ic, m)?)?;
     m.add_function(wrap_pyfunction!(evaluate_multiple_testing, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_factor_attribution, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_r2_oos, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_within_fe_ols, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_binned_power_law, m)?)?;
+    m.add_function(wrap_pyfunction!(decompose_long_short_legs, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_parquet_row_group_keys, m)?)?;
+    m.add_function(wrap_pyfunction!(read_parquet_row_groups_by_keys, m)?)?;
     m.add_function(wrap_pyfunction!(reconcile_plan_fills, m)?)?;
     m.add_function(wrap_pyfunction!(verify_audit_wal, m)?)?;
     m.add_function(wrap_pyfunction!(replay_coordination_audit, m)?)?;

@@ -9,13 +9,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple, PyType};
 use serde_json::Value;
 
+use alfars_lab::pipeline::neural_spec::parse_refit_cadence;
 use alfars_lab::pipeline::runner::{
     LGBM_MONOTONE_KEY, extract_lgbm_spec_monotone, validate_lgbm_spec_monotone_af109,
 };
 use alfars_lab::pipeline::{LgbmSpec, LinearSpec, canonical_sha256_prefix16};
 use alfars_strat::{
-    FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, ParsedMonotoneConstraints,
-    monotone_to_json_value, parse_monotone_from_json_value,
+    FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, ModelOutputRole,
+    ParsedMonotoneConstraints, monotone_to_json_value, parse_monotone_from_json_value,
 };
 
 use super::helpers::{
@@ -24,7 +25,7 @@ use super::helpers::{
 };
 use crate::conversions::{lab_err, parse_monotone_constraints_arg};
 
-const LINEAR_SPEC_FIELDS: [&str; 21] = [
+const LINEAR_SPEC_FIELDS: [&str; 22] = [
     "model",
     "label",
     "mask",
@@ -46,6 +47,7 @@ const LINEAR_SPEC_FIELDS: [&str; 21] = [
     "weights",
     "min_feature_weight",
     "max_feature_weight",
+    "role",
 ];
 
 fn validate_linear_spec_enums(spec: &LinearSpec) -> PyResult<()> {
@@ -71,6 +73,17 @@ fn validate_lgbm_spec_enums(spec: &LgbmSpec) -> PyResult<()> {
     FeatureTransformKind::parse(&spec.feature_transform)
         .map_err(alfars_lab::LabError::Strat)
         .map_err(lab_err)?;
+    let _ = parse_refit_cadence(spec.refit_cadence.as_deref()).map_err(lab_err)?;
+    if spec.train_stride == 0 {
+        return Err(PyValueError::new_err("LgbmSpec.train_stride must be >= 1"));
+    }
+    if let Some(ef) = spec.eval_frac
+        && (!ef.is_finite() || !(0.0..1.0).contains(&ef))
+    {
+        return Err(PyValueError::new_err(format!(
+            "LgbmSpec.eval_frac must be finite in [0.0, 1.0) (got {ef})"
+        )));
+    }
     Ok(())
 }
 
@@ -118,6 +131,12 @@ fn apply_linear_spec_field(
         "weights" => spec.weights = extract_opt_f64_btreemap(Some(val), "LinearSpec.weights")?,
         "min_feature_weight" => spec.min_feature_weight = val.extract()?,
         "max_feature_weight" => spec.max_feature_weight = val.extract()?,
+        "role" => {
+            let s: String = val.extract()?;
+            spec.role = ModelOutputRole::parse(&s)
+                .map_err(alfars_lab::LabError::Strat)
+                .map_err(lab_err)?;
+        }
         _ => {}
     }
     Ok(())
@@ -158,6 +177,7 @@ impl PyLinearSpec {
         weights=None,
         min_feature_weight=None,
         max_feature_weight=None,
+        role="alpha_score",
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -185,7 +205,11 @@ impl PyLinearSpec {
         weights: Option<&Bound<'_, PyAny>>,
         min_feature_weight: Option<f64>,
         max_feature_weight: Option<f64>,
+        role: &str,
     ) -> PyResult<Self> {
+        let parsed_role = ModelOutputRole::parse(role)
+            .map_err(alfars_lab::LabError::Strat)
+            .map_err(lab_err)?;
         let inner = LinearSpec {
             model: model.to_string(),
             label: label.map(ToString::to_string),
@@ -208,7 +232,7 @@ impl PyLinearSpec {
             weights: extract_opt_f64_btreemap(weights, "LinearSpec.weights")?,
             min_feature_weight,
             max_feature_weight,
-            role: alfars_strat::ModelOutputRole::AlphaScore,
+            role: parsed_role,
         };
         validate_linear_spec_enums(&inner)?;
         Ok(Self { inner })
@@ -314,6 +338,10 @@ impl PyLinearSpec {
         self.inner.max_feature_weight
     }
     #[getter]
+    fn role(&self) -> &str {
+        self.inner.role.as_str()
+    }
+    #[getter]
     fn fingerprint(&self) -> String {
         self.inner.fingerprint()
     }
@@ -357,6 +385,9 @@ impl PyLinearSpec {
         }
         d.set_item("min_feature_weight", self.inner.min_feature_weight)?;
         d.set_item("max_feature_weight", self.inner.max_feature_weight)?;
+        if self.inner.role != ModelOutputRole::AlphaScore {
+            d.set_item("role", self.inner.role.as_str())?;
+        }
         Ok(d)
     }
 
@@ -430,10 +461,11 @@ impl PyLinearSpec {
     }
 }
 
-const LGBM_SPEC_FIELDS: [&str; 13] = [
+const LGBM_SPEC_FIELDS: [&str; 20] = [
     "label",
     "mask",
     "cadence_days",
+    "refit_cadence",
     "n_estimators",
     "fit_mode",
     "rolling_window_days",
@@ -444,6 +476,12 @@ const LGBM_SPEC_FIELDS: [&str; 13] = [
     "include_model_text",
     "features",
     "monotone_constraints",
+    "sample_weight_expr",
+    "eval_frac",
+    "early_stopping_rounds",
+    "train_stride",
+    "ndcg_truncation",
+    "role",
 ];
 
 fn parse_monotone_py(val: &Value) -> PyResult<Option<ParsedMonotoneConstraints>> {
@@ -531,6 +569,18 @@ fn apply_lgbm_spec_field(spec: &mut LgbmSpec, key: &str, val: &Bound<'_, PyAny>)
         "post_zscore" => spec.post_zscore = val.extract()?,
         "include_model_text" => spec.include_model_text = val.extract()?,
         "features" => spec.features = extract_opt_str_vec(Some(val))?,
+        "refit_cadence" => spec.refit_cadence = val.extract()?,
+        "sample_weight_expr" => spec.sample_weight_expr = val.extract()?,
+        "eval_frac" => spec.eval_frac = val.extract()?,
+        "early_stopping_rounds" => spec.early_stopping_rounds = val.extract()?,
+        "train_stride" => spec.train_stride = val.extract()?,
+        "ndcg_truncation" => spec.ndcg_truncation = val.extract()?,
+        "role" => {
+            let s: String = val.extract()?;
+            spec.role = ModelOutputRole::parse(&s)
+                .map_err(alfars_lab::LabError::Strat)
+                .map_err(lab_err)?;
+        }
         _ => {}
     }
     Ok(())
@@ -564,6 +614,13 @@ impl PyLgbmSpec {
         include_model_text=false,
         features=None,
         monotone_constraints=None,
+        refit_cadence=None,
+        sample_weight_expr=None,
+        eval_frac=None,
+        early_stopping_rounds=None,
+        train_stride=1,
+        ndcg_truncation=None,
+        role="alpha_score",
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -583,6 +640,13 @@ impl PyLgbmSpec {
         include_model_text: bool,
         features: Option<&Bound<'_, PyAny>>,
         monotone_constraints: Option<&Bound<'_, PyAny>>,
+        refit_cadence: Option<String>,
+        sample_weight_expr: Option<String>,
+        eval_frac: Option<f64>,
+        early_stopping_rounds: Option<u32>,
+        train_stride: usize,
+        ndcg_truncation: Option<u32>,
+        role: &str,
     ) -> PyResult<Self> {
         let mut params_map = extract_opt_lgbm_params(lgbm_params)?.unwrap_or_default();
         let (mc_map, mc_vec) = parse_monotone_constraints_arg(monotone_constraints)?;
@@ -609,11 +673,14 @@ impl PyLgbmSpec {
                 monotone_to_json_value(&parsed),
             );
         }
+        let parsed_role = ModelOutputRole::parse(role)
+            .map_err(alfars_lab::LabError::Strat)
+            .map_err(lab_err)?;
         let inner = LgbmSpec {
             label,
             mask,
             cadence_days,
-            refit_cadence: None,
+            refit_cadence,
             n_estimators,
             fit_mode: fit_mode.to_string(),
             rolling_window_days,
@@ -623,12 +690,12 @@ impl PyLgbmSpec {
             post_zscore,
             include_model_text,
             features: extract_opt_str_vec(features)?,
-            sample_weight_expr: None,
-            eval_frac: None,
-            early_stopping_rounds: None,
-            train_stride: 1,
-            ndcg_truncation: None,
-            role: alfars_strat::ModelOutputRole::AlphaScore,
+            sample_weight_expr,
+            eval_frac,
+            early_stopping_rounds,
+            train_stride,
+            ndcg_truncation,
+            role: parsed_role,
         };
         validate_lgbm_spec_enums(&inner)?;
         Ok(Self { inner })
@@ -713,6 +780,34 @@ impl PyLgbmSpec {
         }
     }
     #[getter]
+    fn refit_cadence(&self) -> Option<&str> {
+        self.inner.refit_cadence.as_deref()
+    }
+    #[getter]
+    fn sample_weight_expr(&self) -> Option<&str> {
+        self.inner.sample_weight_expr.as_deref()
+    }
+    #[getter]
+    fn eval_frac(&self) -> Option<f64> {
+        self.inner.eval_frac
+    }
+    #[getter]
+    fn early_stopping_rounds(&self) -> Option<u32> {
+        self.inner.early_stopping_rounds
+    }
+    #[getter]
+    fn train_stride(&self) -> usize {
+        self.inner.train_stride
+    }
+    #[getter]
+    fn ndcg_truncation(&self) -> Option<u32> {
+        self.inner.ndcg_truncation
+    }
+    #[getter]
+    fn role(&self) -> &str {
+        self.inner.role.as_str()
+    }
+    #[getter]
     fn fingerprint(&self) -> String {
         canonical_sha256_prefix16(&self.inner.to_json_value())
     }
@@ -764,6 +859,27 @@ impl PyLgbmSpec {
         match &self.inner.features {
             None => d.set_item("features", py.None())?,
             Some(v) => d.set_item("features", PyList::new(py, v)?)?,
+        }
+        if let Some(ref rc) = self.inner.refit_cadence {
+            d.set_item("refit_cadence", rc.as_str())?;
+        }
+        if let Some(ref sw) = self.inner.sample_weight_expr {
+            d.set_item("sample_weight_expr", sw.as_str())?;
+        }
+        if let Some(ef) = self.inner.eval_frac {
+            d.set_item("eval_frac", ef)?;
+        }
+        if let Some(es) = self.inner.early_stopping_rounds {
+            d.set_item("early_stopping_rounds", es)?;
+        }
+        if self.inner.train_stride != 1 {
+            d.set_item("train_stride", self.inner.train_stride)?;
+        }
+        if let Some(k) = self.inner.ndcg_truncation {
+            d.set_item("ndcg_truncation", k)?;
+        }
+        if self.inner.role != ModelOutputRole::AlphaScore {
+            d.set_item("role", self.inner.role.as_str())?;
         }
         Ok(d)
     }

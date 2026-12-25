@@ -2,9 +2,15 @@ use chrono::Datelike;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 
 use alfars_core::time::{Date, TradingDate};
+use alfars_diag::regression::{
+    BinnedPowerLawReport, FactorAttributionReport, FactorAttributionTerm, LongShortDecomposition,
+    WithinFeOlsReport, binned_power_law_fit, decompose_long_short_legs as diag_decompose_ls,
+    evaluate_factor_attribution as diag_evaluate_factor_attribution, r2_oos as diag_r2_oos,
+    within_group_fe_ols,
+};
 
 use super::conversions::*;
 
@@ -500,5 +506,213 @@ pub(crate) fn evaluate_multiple_testing<'py>(
         out.set_item("pbo", pbo_dict)?;
     }
 
+    Ok(out)
+}
+
+/// Evaluate multivariate OLS factor attribution `returns = alpha + sum_j beta_j * factor_j + u`
+/// with both homoskedastic OLS and small-sample Bartlett Newey-West HAC inference.
+#[pyfunction]
+#[pyo3(signature = (
+    returns,
+    factor_returns,
+    factor_names,
+    *,
+    hac_lags = 0,
+    annualization_factor = 252.0,
+))]
+pub(crate) fn evaluate_factor_attribution<'py>(
+    py: Python<'py>,
+    returns: &Bound<'py, PyAny>,
+    factor_returns: &Bound<'py, PyAny>,
+    factor_names: Vec<String>,
+    hac_lags: usize,
+    annualization_factor: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let rets = extract_1d_f64(returns, "returns")?;
+    let (f_rows, f_cols, f_flat) = extract_2d_f64(factor_returns, "factor_returns")?;
+    if f_rows != rets.len() || f_cols != factor_names.len() {
+        return Err(PyValueError::new_err(format!(
+            "factor_returns shape ({f_rows}, {f_cols}) does not match (len(returns)={}, len(factor_names)={})",
+            rets.len(),
+            factor_names.len()
+        )));
+    }
+    let rep: FactorAttributionReport = diag_evaluate_factor_attribution(
+        &rets,
+        &f_flat,
+        &factor_names,
+        hac_lags,
+        annualization_factor,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let py_factors = PyList::empty(py);
+    for term in &rep.factors {
+        let term: &FactorAttributionTerm = term;
+        let td = PyDict::new(py);
+        td.set_item("name", term.name.as_str())?;
+        td.set_item("beta", term.beta)?;
+        td.set_item("se_ols", term.se_ols)?;
+        td.set_item("t_stat_ols", term.t_stat_ols)?;
+        td.set_item("p_value_ols", term.p_value_ols)?;
+        td.set_item("se_hac", term.se_hac)?;
+        td.set_item("t_stat_hac", term.t_stat_hac)?;
+        td.set_item("p_value_hac", term.p_value_hac)?;
+        py_factors.append(td)?;
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("n_obs", rep.n_obs)?;
+    out.set_item("n_factors", rep.n_factors)?;
+    out.set_item("hac_lags", rep.hac_lags)?;
+    out.set_item("alpha", rep.alpha)?;
+    out.set_item("alpha_se_ols", rep.alpha_se_ols)?;
+    out.set_item("alpha_t_stat_ols", rep.alpha_t_stat_ols)?;
+    out.set_item("alpha_p_value_ols", rep.alpha_p_value_ols)?;
+    out.set_item("alpha_se_hac", rep.alpha_se_hac)?;
+    out.set_item("alpha_t_stat_hac", rep.alpha_t_stat_hac)?;
+    out.set_item("alpha_p_value_hac", rep.alpha_p_value_hac)?;
+    out.set_item("alpha_annualized", rep.alpha_annualized)?;
+    out.set_item("r_squared", rep.r_squared)?;
+    out.set_item("adj_r_squared", rep.adj_r_squared)?;
+    out.set_item("residual_std", rep.residual_std)?;
+    out.set_item("factors", py_factors)?;
+    Ok(out)
+}
+
+/// Evaluate out-of-sample `R^2_OOS = 1 - SS_res / SS_bench` (Campbell-Thompson zero benchmark
+/// when `zero_benchmark=True`, or sample-mean benchmark when `zero_benchmark=False`).
+#[pyfunction]
+#[pyo3(signature = (y_true, y_pred, *, zero_benchmark = true))]
+pub(crate) fn evaluate_r2_oos(
+    y_true: &Bound<'_, PyAny>,
+    y_pred: &Bound<'_, PyAny>,
+    zero_benchmark: bool,
+) -> PyResult<f64> {
+    let yt = extract_1d_f64(y_true, "y_true")?;
+    let yp = extract_1d_f64(y_pred, "y_pred")?;
+    diag_r2_oos(&yt, &yp, zero_benchmark).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Estimate one-way within-group fixed-effects OLS `y_{g,i} = alpha_g + beta * x_{g,i} + u_{g,i}`
+/// with exact `df_within = n_obs - n_groups - 1` standard errors and Student-t p-values.
+#[pyfunction]
+#[pyo3(signature = (x, y, group_ids, *, min_obs = 2))]
+pub(crate) fn evaluate_within_fe_ols<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    group_ids: &Bound<'py, PyAny>,
+    min_obs: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xv = extract_1d_f64(x, "x")?;
+    let yv = extract_1d_f64(y, "y")?;
+    let gids = extract_1d_u64(group_ids, "group_ids")?;
+    let rep: WithinFeOlsReport = within_group_fe_ols(&xv, &yv, &gids, min_obs)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let out = PyDict::new(py);
+    out.set_item("beta", rep.beta)?;
+    out.set_item("se", rep.se)?;
+    out.set_item("t_stat", rep.t_stat)?;
+    out.set_item("p_value", rep.p_value)?;
+    out.set_item("r2_within", rep.r2_within)?;
+    out.set_item("n_obs", rep.n_obs)?;
+    out.set_item("n_groups", rep.n_groups)?;
+    Ok(out)
+}
+
+/// Fit a quantile-binned log-log power law `y ~ c * x^exponent` on per-bin `(median(x), mean(y))`.
+#[pyfunction]
+#[pyo3(signature = (x, y, *, n_bins = 10))]
+pub(crate) fn fit_binned_power_law<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    n_bins: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xv = extract_1d_f64(x, "x")?;
+    let yv = extract_1d_f64(y, "y")?;
+    let rep: BinnedPowerLawReport =
+        binned_power_law_fit(&xv, &yv, n_bins).map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let counts_i64: Vec<i64> = rep
+        .bin_counts
+        .into_iter()
+        .map(|c| i64::try_from(c).unwrap_or(i64::MAX))
+        .collect();
+    let out = PyDict::new(py);
+    out.set_item("exponent", rep.exponent)?;
+    out.set_item("exponent_se", rep.exponent_se)?;
+    out.set_item("intercept", rep.intercept)?;
+    out.set_item("r_squared", rep.r_squared)?;
+    out.set_item("n_bins_used", rep.n_bins_used)?;
+    out.set_item("bin_x_median", rep.bin_x_median.into_pyarray(py))?;
+    out.set_item("bin_y_mean", rep.bin_y_mean.into_pyarray(py))?;
+    out.set_item("bin_counts", counts_i64.into_pyarray(py))?;
+    Ok(out)
+}
+
+/// Decompose a long/short strategy into additive and compounded long-leg, short-leg, and
+/// optional hedge-basis return/Sharpe contributions.
+#[pyfunction]
+#[pyo3(signature = (
+    long_returns,
+    short_returns,
+    *,
+    long_weight = 1.0,
+    short_weight = 1.0,
+    hedge_returns = None,
+    hedge_ratio = 1.0,
+    annualization_factor = 252.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Top-level PyO3 entrypoint mirrors decompose_long_short_legs parameters"
+)]
+pub(crate) fn decompose_long_short_legs<'py>(
+    py: Python<'py>,
+    long_returns: &Bound<'py, PyAny>,
+    short_returns: &Bound<'py, PyAny>,
+    long_weight: f64,
+    short_weight: f64,
+    hedge_returns: Option<&Bound<'py, PyAny>>,
+    hedge_ratio: f64,
+    annualization_factor: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let lr = extract_1d_f64(long_returns, "long_returns")?;
+    let sr = extract_1d_f64(short_returns, "short_returns")?;
+    let hr = match hedge_returns {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => Some(extract_1d_f64(obj, "hedge_returns")?),
+    };
+    let rep: LongShortDecomposition = diag_decompose_ls(
+        &lr,
+        &sr,
+        long_weight,
+        short_weight,
+        hr.as_deref(),
+        hedge_ratio,
+        annualization_factor,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let out = PyDict::new(py);
+    out.set_item("n_obs", rep.n_obs)?;
+    out.set_item("long_total_return", rep.long_total_return)?;
+    out.set_item("short_total_return", rep.short_total_return)?;
+    out.set_item("combined_total_return", rep.combined_total_return)?;
+    out.set_item("long_ann_return", rep.long_ann_return)?;
+    out.set_item("short_ann_return", rep.short_ann_return)?;
+    out.set_item("combined_ann_return", rep.combined_ann_return)?;
+    out.set_item("long_sharpe", rep.long_sharpe)?;
+    out.set_item("short_sharpe", rep.short_sharpe)?;
+    out.set_item("combined_sharpe", rep.combined_sharpe)?;
+    out.set_item("long_return_share", rep.long_return_share)?;
+    out.set_item("short_return_share", rep.short_return_share)?;
+    out.set_item("hedge_basis_total_return", rep.hedge_basis_total_return)?;
+    out.set_item("hedged_net_total_return", rep.hedged_net_total_return)?;
+    out.set_item("hedged_net_sharpe", rep.hedged_net_sharpe)?;
     Ok(out)
 }

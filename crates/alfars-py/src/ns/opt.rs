@@ -23,7 +23,9 @@ use crate::opt::{
     PyDailyStyleDeclaration, PyDailyStyleReport, PyPureStylePortfolioReport, SolveKktArgs,
 };
 use crate::opt_spec::{PyBookSpec, PyOptResult};
-use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use crate::strat::{
+    PyStratLgbmResearch, PyStratLinearResearch, PyStratNeuralResearch, PyStratPreview,
+};
 
 fn resolve_budget_bytes(lab: &alfars_lab::AlfarsLab, explicit: Option<usize>) -> usize {
     explicit
@@ -225,6 +227,14 @@ impl PyOptNS {
         benchmark_weights=None,
         active_risk=None,
         max_active_weight=None,
+        group_active_bound=None,
+        max_off_benchmark_weight=None,
+        max_ex_ante_te=None,
+        factor_ridge_lambda=None,
+        factor_shrinkage=None,
+        admm_rho=None,
+        admm_omega=None,
+        admm_fallback_clarabel=None,
         net_bounds=None,
         risk_budgets=None,
         group_risk_budgets=None,
@@ -286,6 +296,14 @@ impl PyOptNS {
         benchmark_weights: Option<&Bound<'_, PyAny>>,
         active_risk: Option<bool>,
         max_active_weight: Option<f64>,
+        group_active_bound: Option<f64>,
+        max_off_benchmark_weight: Option<f64>,
+        max_ex_ante_te: Option<f64>,
+        factor_ridge_lambda: Option<f64>,
+        factor_shrinkage: Option<f64>,
+        admm_rho: Option<f64>,
+        admm_omega: Option<f64>,
+        admm_fallback_clarabel: Option<bool>,
         net_bounds: Option<&Bound<'_, PyAny>>,
         risk_budgets: Option<&Bound<'_, PyAny>>,
         group_risk_budgets: Option<&Bound<'_, PyAny>>,
@@ -360,6 +378,14 @@ impl PyOptNS {
                 benchmark_weights,
                 active_risk,
                 max_active_weight,
+                group_active_bound,
+                max_off_benchmark_weight,
+                max_ex_ante_te,
+                factor_ridge_lambda,
+                factor_shrinkage,
+                admm_rho,
+                admm_omega,
+                admm_fallback_clarabel,
                 net_bounds,
                 risk_budgets,
                 group_risk_budgets,
@@ -676,6 +702,9 @@ impl PyOptNS {
                 .is_ok()
             || research.extract::<PyRef<'_, PyStratLgbmResearch>>().is_ok()
             || research
+                .extract::<PyRef<'_, PyStratNeuralResearch>>()
+                .is_ok()
+            || research
                 .extract::<PyRef<'_, PyOnlineExpertResult>>()
                 .is_ok()
             || research.is_instance_of::<PyString>();
@@ -714,6 +743,14 @@ impl PyOptNS {
                 None,
                 None,
                 false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
                 None,
                 None,
                 None,

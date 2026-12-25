@@ -6,6 +6,11 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 
+use alfars_executor::intraday::exec_skew::{
+    IntradayTakerConfig, PassiveExecSkewConfig,
+    simulate_intraday_taker_bars as exec_simulate_intraday_taker_bars,
+    simulate_passive_exec_skew as exec_simulate_passive_exec_skew,
+};
 use alfars_executor::{
     LotRoundingPolicy, MatrixCostDecl, NavAccountConfig, NavMode, NavSlippageModel,
     RebalanceSchedule, T1CostDecl, TradableState, compute_t1_executed_turnover,
@@ -15,6 +20,7 @@ use alfars_executor::{
 use super::conversions::{
     exec_err_to_py, extract_1d_bool, extract_1d_f64, extract_2d_bool, extract_2d_f64,
 };
+use super::intraday::{PyIntradayBarAxis, passive_skew_result_to_py, taker_result_to_py};
 
 /// Evaluate stateless T+1 two-leg matrix NAV with suspension-freeze carry and sided costs.
 ///
@@ -451,4 +457,111 @@ pub(crate) fn simulate_nav_backtest<'py>(
     out.set_item("realized_weights", rw_arr)?;
     out.set_item("active_holdings", holdings_i64.into_pyarray(py))?;
     Ok(out)
+}
+
+/// Simulate a non-overlapping causal intraday taker bar strategy across `IntradayBarAxis`
+/// continuous sessions with half-spread and proportional fee costs.
+#[pyfunction]
+#[pyo3(signature = (
+    axis,
+    signals,
+    bar_returns_bps,
+    spread_bps,
+    *,
+    horizon_bars = 1,
+    latency_bars = 0,
+    skip_session_open_bars = 1,
+    dollar_neutral = true,
+    fee_bps = 0.0,
+    charge_session_close_cost = false,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Top-level stateless PyO3 entrypoint mirrors IntradayTakerConfig parameters"
+)]
+pub(crate) fn simulate_intraday_taker_bars<'py>(
+    py: Python<'py>,
+    axis: &PyIntradayBarAxis,
+    signals: &Bound<'py, PyAny>,
+    bar_returns_bps: &Bound<'py, PyAny>,
+    spread_bps: &Bound<'py, PyAny>,
+    horizon_bars: usize,
+    latency_bars: usize,
+    skip_session_open_bars: usize,
+    dollar_neutral: bool,
+    fee_bps: f64,
+    charge_session_close_cost: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (s_bars, n_assets, s_flat) = extract_2d_f64(signals, "signals")?;
+    let (r_bars, r_assets, r_flat) = extract_2d_f64(bar_returns_bps, "bar_returns_bps")?;
+    let (p_bars, p_assets, p_flat) = extract_2d_f64(spread_bps, "spread_bps")?;
+    if (s_bars, n_assets) != (r_bars, r_assets) || (s_bars, n_assets) != (p_bars, p_assets) {
+        return Err(PyValueError::new_err(format!(
+            "shape mismatch: signals=({s_bars},{n_assets}), bar_returns_bps=({r_bars},{r_assets}), spread_bps=({p_bars},{p_assets})"
+        )));
+    }
+    let cfg = IntradayTakerConfig {
+        horizon_bars,
+        latency_bars,
+        skip_session_open_bars,
+        dollar_neutral,
+        fee_bps,
+        charge_session_close_cost,
+    };
+    let res =
+        exec_simulate_intraday_taker_bars(&axis.inner, &s_flat, &r_flat, &p_flat, n_assets, &cfg)
+            .map_err(exec_err_to_py)?;
+    taker_result_to_py(py, res)
+}
+
+/// Evaluate causal signal-driven TWAP child-order deferral skew on L1 `bid1`/`ask1` prices
+/// strictly within continuous `IntradayBarAxis` sessions.
+#[pyfunction]
+#[pyo3(signature = (
+    axis,
+    signals,
+    bid1_prices,
+    ask1_prices,
+    *,
+    defer_bars = 1,
+    latency_bars = 0,
+    step_bars = 1,
+    skip_session_open_bars = 1,
+    signal_threshold = 0.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Top-level stateless PyO3 entrypoint mirrors PassiveExecSkewConfig parameters"
+)]
+pub(crate) fn simulate_passive_exec_skew<'py>(
+    py: Python<'py>,
+    axis: &PyIntradayBarAxis,
+    signals: &Bound<'py, PyAny>,
+    bid1_prices: &Bound<'py, PyAny>,
+    ask1_prices: &Bound<'py, PyAny>,
+    defer_bars: usize,
+    latency_bars: usize,
+    step_bars: usize,
+    skip_session_open_bars: usize,
+    signal_threshold: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (s_bars, n_assets, s_flat) = extract_2d_f64(signals, "signals")?;
+    let (b_bars, b_assets, b_flat) = extract_2d_f64(bid1_prices, "bid1_prices")?;
+    let (a_bars, a_assets, a_flat) = extract_2d_f64(ask1_prices, "ask1_prices")?;
+    if (s_bars, n_assets) != (b_bars, b_assets) || (s_bars, n_assets) != (a_bars, a_assets) {
+        return Err(PyValueError::new_err(format!(
+            "shape mismatch: signals=({s_bars},{n_assets}), bid1_prices=({b_bars},{b_assets}), ask1_prices=({a_bars},{a_assets})"
+        )));
+    }
+    let cfg = PassiveExecSkewConfig {
+        defer_bars,
+        latency_bars,
+        step_bars,
+        skip_session_open_bars,
+        signal_threshold,
+    };
+    let res =
+        exec_simulate_passive_exec_skew(&axis.inner, &s_flat, &b_flat, &a_flat, n_assets, &cfg)
+            .map_err(exec_err_to_py)?;
+    passive_skew_result_to_py(py, res)
 }

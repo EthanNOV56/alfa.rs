@@ -108,6 +108,9 @@ pub(crate) fn lab_err(e: impl Into<LabError>) -> PyErr {
         LabError::Strat(alfars_strat::StratError::UnsupportedFormat { found }) => {
             PyValueError::new_err(format!("unsupported Strat format {found}"))
         }
+        LabError::Strat(alfars_strat::StratError::FeatureDisabled { feature, hint }) => {
+            PyRuntimeError::new_err(format!("optional feature `{feature}` is disabled: {hint}"))
+        }
         LabError::Strat(error) => PyRuntimeError::new_err(format!("{error:?}")),
         LabError::Portfolio { kind, detail } => match kind {
             alfars_lab::LabPortfolioErrorKind::InvalidRequest => PyValueError::new_err(detail),
@@ -232,6 +235,20 @@ pub(crate) fn exec_err_to_py(error: alfars_executor::ExecError) -> PyErr {
         alfars_executor::ExecError::ResourceLimit(detail) => PyMemoryError::new_err(detail),
         alfars_executor::ExecError::Venue => PyRuntimeError::new_err("venue error"),
         other => PyValueError::new_err(other.to_string()),
+    }
+}
+
+pub(crate) fn learn_err_to_py(error: alfars_learn::LearnError) -> PyErr {
+    match error {
+        alfars_learn::LearnError::InvalidInput { detail } => PyValueError::new_err(detail),
+        alfars_learn::LearnError::FeatureDisabled { feature, hint } => {
+            PyRuntimeError::new_err(format!("optional feature `{feature}` is disabled: {hint}"))
+        }
+        alfars_learn::LearnError::ResourceLimit { requested, limit } => PyMemoryError::new_err(
+            format!("learn resource limit exceeded: {requested} > {limit}"),
+        ),
+        alfars_learn::LearnError::Model { detail }
+        | alfars_learn::LearnError::Internal { detail } => PyRuntimeError::new_err(detail),
     }
 }
 

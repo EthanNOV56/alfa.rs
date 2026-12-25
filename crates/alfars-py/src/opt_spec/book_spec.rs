@@ -110,6 +110,14 @@ impl PyBookSpec {
         benchmark_weights=None,
         active_risk=None,
         max_active_weight=None,
+        group_active_bound=None,
+        max_off_benchmark_weight=None,
+        max_ex_ante_te=None,
+        factor_ridge_lambda=None,
+        factor_shrinkage=None,
+        admm_rho=None,
+        admm_omega=None,
+        admm_fallback_clarabel=None,
         net_bounds=None,
         risk_budgets=None,
         group_risk_budgets=None,
@@ -159,6 +167,14 @@ impl PyBookSpec {
         benchmark_weights: Option<&Bound<'_, PyAny>>,
         active_risk: Option<bool>,
         max_active_weight: Option<f64>,
+        group_active_bound: Option<f64>,
+        max_off_benchmark_weight: Option<f64>,
+        max_ex_ante_te: Option<f64>,
+        factor_ridge_lambda: Option<f64>,
+        factor_shrinkage: Option<f64>,
+        admm_rho: Option<f64>,
+        admm_omega: Option<f64>,
+        admm_fallback_clarabel: Option<bool>,
         net_bounds: Option<&Bound<'_, PyAny>>,
         risk_budgets: Option<&Bound<'_, PyAny>>,
         group_risk_budgets: Option<&Bound<'_, PyAny>>,
@@ -331,14 +347,14 @@ impl PyBookSpec {
             benchmark_weights: bench_vec,
             active_risk,
             max_active_weight,
-            group_active_bound: None,
-            max_off_benchmark_weight: None,
-            max_ex_ante_te: None,
-            factor_ridge_lambda: None,
-            factor_shrinkage: None,
-            admm_rho: None,
-            admm_omega: None,
-            admm_fallback_clarabel: None,
+            group_active_bound,
+            max_off_benchmark_weight,
+            max_ex_ante_te,
+            factor_ridge_lambda,
+            factor_shrinkage,
+            admm_rho,
+            admm_omega,
+            admm_fallback_clarabel,
             net_bounds: net_bounds_val,
             risk_budgets: risk_budgets_spec,
             max_turnover_1way,
@@ -483,6 +499,38 @@ impl PyBookSpec {
     #[getter]
     fn max_active_weight(&self) -> Option<f64> {
         self.inner.max_active_weight
+    }
+    #[getter]
+    fn group_active_bound(&self) -> Option<f64> {
+        self.inner.group_active_bound
+    }
+    #[getter]
+    fn max_off_benchmark_weight(&self) -> Option<f64> {
+        self.inner.max_off_benchmark_weight
+    }
+    #[getter]
+    fn max_ex_ante_te(&self) -> Option<f64> {
+        self.inner.max_ex_ante_te
+    }
+    #[getter]
+    fn factor_ridge_lambda(&self) -> Option<f64> {
+        self.inner.factor_ridge_lambda
+    }
+    #[getter]
+    fn factor_shrinkage(&self) -> Option<f64> {
+        self.inner.factor_shrinkage
+    }
+    #[getter]
+    fn admm_rho(&self) -> Option<f64> {
+        self.inner.admm_rho
+    }
+    #[getter]
+    fn admm_omega(&self) -> Option<f64> {
+        self.inner.admm_omega
+    }
+    #[getter]
+    fn admm_fallback_clarabel(&self) -> Option<bool> {
+        self.inner.admm_fallback_clarabel
     }
     #[getter]
     fn net_bounds(&self) -> Option<(f64, f64)> {
@@ -792,6 +840,30 @@ impl PyBookSpec {
         }
         d.set_item("active_risk", self.inner.active_risk)?;
         d.set_item("max_active_weight", self.inner.max_active_weight)?;
+        if let Some(v) = self.inner.group_active_bound {
+            d.set_item("group_active_bound", v)?;
+        }
+        if let Some(v) = self.inner.max_off_benchmark_weight {
+            d.set_item("max_off_benchmark_weight", v)?;
+        }
+        if let Some(v) = self.inner.max_ex_ante_te {
+            d.set_item("max_ex_ante_te", v)?;
+        }
+        if let Some(v) = self.inner.factor_ridge_lambda {
+            d.set_item("factor_ridge_lambda", v)?;
+        }
+        if let Some(v) = self.inner.factor_shrinkage {
+            d.set_item("factor_shrinkage", v)?;
+        }
+        if let Some(v) = self.inner.admm_rho {
+            d.set_item("admm_rho", v)?;
+        }
+        if let Some(v) = self.inner.admm_omega {
+            d.set_item("admm_omega", v)?;
+        }
+        if let Some(v) = self.inner.admm_fallback_clarabel {
+            d.set_item("admm_fallback_clarabel", v)?;
+        }
         d.set_item("net_bounds", self.inner.net_bounds)?;
         if let Some(ref fp) = self.plane_fingerprints.risk_budgets {
             d.set_item("risk_budgets", format!("__factor_plane__:{fp}"))?;

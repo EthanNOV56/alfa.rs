@@ -12,7 +12,9 @@ use super::errors::lab_err;
 use super::time::fmt_trading_day;
 use crate::factor::PyFactor;
 use crate::ns::PyOnlineExpertResult;
-use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use crate::strat::{
+    PyStratLgbmResearch, PyStratLinearResearch, PyStratNeuralResearch, PyStratPreview,
+};
 
 pub(crate) fn resolve_ic_source(
     report: &Bound<'_, PyAny>,
@@ -232,6 +234,14 @@ pub(crate) fn extract_strat_factor_records(
             let name = format!("linear_{idx}");
             records.push(std::sync::Arc::new(
                 linear
+                    .inner
+                    .to_factor_record(Some(&name), false)
+                    .map_err(lab_err)?,
+            ));
+        } else if let Ok(neural) = item.extract::<PyRef<'_, PyStratNeuralResearch>>() {
+            let name = format!("neural_{idx}");
+            records.push(std::sync::Arc::new(
+                neural
                     .inner
                     .to_factor_record(Some(&name), false)
                     .map_err(lab_err)?,
@@ -641,6 +651,32 @@ pub(crate) fn extract_signal_matrix(
             mask,
             Some(outside),
             lgbm.inner.baseline().lag_sessions,
+        ))
+    } else if let Ok(neural) = signal.extract::<PyRef<'_, PyStratNeuralResearch>>() {
+        let s = &neural.inner.baseline().signal;
+        let vals = neural.inner.values().to_vec();
+        let miss = neural.inner.missing();
+        let mask: Vec<bool> = vals
+            .iter()
+            .zip(miss)
+            .map(|(v, m)| m.is_none() && v.is_finite())
+            .collect();
+        let outside: Vec<bool> = miss
+            .iter()
+            .map(|m| {
+                matches!(
+                    m,
+                    Some(alfars_contracts::market::missing::MissingReason::NotInUniverse)
+                )
+            })
+            .collect();
+        Ok((
+            s.rows.clone(),
+            s.instruments.clone(),
+            vals,
+            mask,
+            Some(outside),
+            neural.inner.baseline().lag_sessions,
         ))
     } else if let Ok(linear) = signal.extract::<PyRef<'_, PyStratLinearResearch>>() {
         let s = &linear.inner.baseline().signal;

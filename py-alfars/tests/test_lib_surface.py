@@ -241,12 +241,12 @@ def test_three_place_sync():
             f"!= alfars.__version__={al.__version__}"
         )
     assert (len(classes), len(functions), len(imported), len(exported), len(pyi), len(core)) == (
-        84,
-        17,
-        103,
-        103,
-        110,
-        103,
+        91,
+        31,
+        124,
+        124,
+        131,
+        124,
     )
     assert _B24_PUBLIC_NAMES <= classes & imported & exported & pyi
     assert not (_RETIRED_LEGACY_EXPORTS & (classes | imported | exported | pyi | core)), (
@@ -327,6 +327,7 @@ def test_stub_member_and_signature_sync():
         "AlfarsLab",
         "BacktestComparison",
         "BacktestResult",
+        "BatchOrthIcReport",
         "ClusterNS",
         "DataNS",
         "DeclarativeFactorBatchReport",
@@ -346,6 +347,7 @@ def test_stub_member_and_signature_sync():
         "QuantileReport",
         "QuantileReportCollection",
         "StratNS",
+        "StratNeuralResearch",
         "StrategyLedgerReport",
         "Tearsheet",
         "TruncationAuditReport",

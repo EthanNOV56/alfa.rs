@@ -53,7 +53,7 @@ build-dev:
 fmt:
     cargo fmt --all -- --check
 
-# Run Clippy across all 21 crates and Ruff across Python sources
+# Run Clippy across all 22 crates and Ruff across Python sources
 lint:
     cargo clippy {{ clippy_crates }} --lib --no-deps -- -D warnings
     cargo clippy -p alfars-server -p alfars-cli --bins --no-deps -- -D warnings
@@ -123,6 +123,7 @@ test-py *args:
         tests/test_portfolio_core.py \
         tests/test_pure_style_portfolios.py \
         tests/test_qp_cov_and_futures_contracts.py \
+        tests/test_quant_infra_v3.py \
         tests/test_research_ergonomics.py \
         tests/test_strat_and_risk_contracts.py \
         tests/test_t2_backtest_oracle.py \

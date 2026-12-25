@@ -20,7 +20,10 @@ use crate::conversions::{
 use crate::factor::PyFactor;
 use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::ns::factor_ops::{EvalFactorsArgs, eval_factors_inner};
-use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use crate::pipeline::parse_neural_loss_arg;
+use crate::strat::{
+    PyStratLgbmResearch, PyStratLinearResearch, PyStratNeuralResearch, PyStratPreview,
+};
 
 fn is_mapping(obj: &Bound<'_, PyAny>) -> bool {
     if obj.cast::<PyDict>().is_ok() {
@@ -475,6 +478,7 @@ impl PyStratNS {
         fit_window,
         inference_window,
         cadence_days=20,
+        refit_cadence=None,
         n_estimators=64,
         label=None,
         mask=OptArg::Unset,
@@ -486,6 +490,11 @@ impl PyStratNS {
         feature_transform="none",
         post_zscore=false,
         include_model_text=false,
+        sample_weight_expr=None,
+        eval_frac=None,
+        early_stopping_rounds=None,
+        train_stride=1,
+        ndcg_truncation=None,
         max_threads=None,
         max_task_allocation_bytes=None,
     ))]
@@ -500,6 +509,7 @@ impl PyStratNS {
         fit_window: &Bound<'_, PyAny>,
         inference_window: &Bound<'_, PyAny>,
         cadence_days: usize,
+        refit_cadence: Option<String>,
         n_estimators: usize,
         label: Option<String>,
         mask: OptArg<Option<Py<PyAny>>>,
@@ -511,6 +521,11 @@ impl PyStratNS {
         feature_transform: &str,
         post_zscore: bool,
         include_model_text: bool,
+        sample_weight_expr: Option<String>,
+        eval_frac: Option<f64>,
+        early_stopping_rounds: Option<u32>,
+        train_stride: usize,
+        ndcg_truncation: Option<u32>,
         max_threads: Option<usize>,
         max_task_allocation_bytes: Option<usize>,
     ) -> PyResult<PyStratLgbmResearch> {
@@ -569,11 +584,15 @@ impl PyStratNS {
         } else {
             None
         };
+        let parsed_refit_cadence =
+            alfars_lab::pipeline::neural_spec::parse_refit_cadence(refit_cadence.as_deref())
+                .map_err(lab_err)?;
         let options = alfars_lab::ResearchLgbmOptions {
             label,
             mask_expr,
             fit_mode: parsed_fit_mode,
             rolling_window_days,
+            refit_cadence: parsed_refit_cadence,
             purge_gap,
             lgbm_params: params_map,
             feature_transform: parsed_transform,
@@ -582,7 +601,11 @@ impl PyStratNS {
             max_threads,
             feature_names,
             monotone_constraints: named_monotone_constraints,
-            ..alfars_lab::ResearchLgbmOptions::default()
+            sample_weight_expr,
+            eval_frac,
+            early_stopping_rounds,
+            train_stride,
+            ndcg_truncation,
         };
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;
@@ -889,6 +912,174 @@ impl PyStratNS {
             })
             .map_err(|err: DetachedLabError| err.into_py_err(map_strat_lab_err))?;
         Ok(PyOnlineExpertResult {
+            inner: research,
+            symbols,
+        })
+    }
+
+    /// Purged walk-forward pure-Rust neural modeling (`ConditionedMlp` / `CausalConvTransformer`).
+    ///
+    /// Fails closed with a descriptive `RuntimeError` when compiled without `--features nn`.
+    #[pyo3(signature = (
+        factors,
+        *,
+        fit_window,
+        inference_window,
+        cadence_days=20,
+        refit_cadence=None,
+        model_kind="conditioned_mlp",
+        projection="none",
+        basis_exprs=None,
+        macro_exprs=None,
+        loss=None,
+        hidden_dims=None,
+        macro_lstm_hidden=0,
+        d_model=16,
+        n_heads=2,
+        conv_kernel=3,
+        seq_len=8,
+        dropout=0.0,
+        epochs=20,
+        lr=1e-3,
+        weight_decay=1e-4,
+        seeds=None,
+        grad_clip_norm=Some(1.0),
+        label=None,
+        mask=OptArg::Unset,
+        fit_mode="expanding",
+        rolling_window_days=None,
+        purge_gap=None,
+        feature_transform="cs_rank",
+        post_zscore=false,
+        max_threads=None,
+        max_task_allocation_bytes=None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors ResearchNeuralOptions surface"
+    )]
+    fn research_neural(
+        &self,
+        py: Python<'_>,
+        factors: &Bound<'_, PyAny>,
+        fit_window: &Bound<'_, PyAny>,
+        inference_window: &Bound<'_, PyAny>,
+        cadence_days: usize,
+        refit_cadence: Option<String>,
+        model_kind: &str,
+        projection: &str,
+        basis_exprs: Option<Vec<String>>,
+        macro_exprs: Option<Vec<String>>,
+        loss: Option<&Bound<'_, PyAny>>,
+        hidden_dims: Option<Vec<usize>>,
+        macro_lstm_hidden: usize,
+        d_model: usize,
+        n_heads: usize,
+        conv_kernel: usize,
+        seq_len: usize,
+        dropout: f64,
+        epochs: usize,
+        lr: f64,
+        weight_decay: f64,
+        seeds: Option<Vec<u64>>,
+        grad_clip_norm: Option<f64>,
+        label: Option<String>,
+        mask: OptArg<Option<Py<PyAny>>>,
+        fit_mode: &str,
+        rolling_window_days: Option<usize>,
+        purge_gap: Option<usize>,
+        feature_transform: &str,
+        post_zscore: bool,
+        max_threads: Option<usize>,
+        max_task_allocation_bytes: Option<usize>,
+    ) -> PyResult<PyStratNeuralResearch> {
+        let fit_range = resolve_window(fit_window, "fit_window")?;
+        let inf_range = resolve_window(inference_window, "inference_window")?;
+        let eff_mask = {
+            let lab_ref = self.lab.borrow(py);
+            lab_ref.resolve_mask_any(py, &mask)?
+        };
+        let (resolved_factors, feature_names) =
+            resolve_features(py, &self.lab, factors, eff_mask.as_ref(), max_threads)?;
+        let owned_records = extract_strat_factor_records(&resolved_factors, "research_neural")?;
+        let (mask_expr, mask_factor) = extract_mask_arg(eff_mask.as_ref().map(|m| m.bind(py)))?;
+
+        let parsed_model_kind = alfars_learn::nn_spec::NeuralModelKind::parse(model_kind)
+            .map_err(LabError::from)
+            .map_err(lab_err)?;
+        let parsed_projection = alfars_learn::nn_spec::SubspaceProjectionKind::parse(projection)
+            .map_err(LabError::from)
+            .map_err(lab_err)?;
+        let parsed_loss = match loss {
+            None => alfars_learn::nn_spec::NeuralLossKind::Mse,
+            Some(obj) if obj.is_none() => alfars_learn::nn_spec::NeuralLossKind::Mse,
+            Some(obj) => parse_neural_loss_arg(obj)?,
+        };
+        let parsed_fit_mode = alfars_strat::FitMode::parse(fit_mode)
+            .map_err(LabError::from)
+            .map_err(lab_err)?;
+        let parsed_refit_cadence =
+            alfars_lab::pipeline::neural_spec::parse_refit_cadence(refit_cadence.as_deref())
+                .map_err(lab_err)?;
+        let parsed_transform = alfars_strat::FeatureTransformKind::parse(feature_transform)
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+
+        let options = alfars_lab::ResearchNeuralOptions {
+            model_kind: parsed_model_kind,
+            projection: parsed_projection,
+            basis_exprs: basis_exprs.unwrap_or_default(),
+            macro_exprs: macro_exprs.unwrap_or_default(),
+            loss: parsed_loss,
+            hidden_dims: hidden_dims.unwrap_or_else(|| vec![32, 16]),
+            macro_lstm_hidden,
+            d_model,
+            n_heads,
+            conv_kernel,
+            seq_len,
+            dropout,
+            epochs,
+            lr,
+            weight_decay,
+            seeds: seeds.unwrap_or_else(|| vec![17]),
+            grad_clip_norm,
+            label,
+            mask_expr,
+            fit_mode: parsed_fit_mode,
+            rolling_window_days,
+            refit_cadence: parsed_refit_cadence,
+            purge_gap,
+            feature_transform: parsed_transform,
+            post_zscore,
+            max_threads,
+            feature_names,
+        };
+        let inner = Arc::clone(&self.lab.borrow(py).inner);
+        let (research, symbols) = py
+            .detach(move || {
+                let factor_refs: Vec<&FactorValueRecord> =
+                    owned_records.iter().map(Arc::as_ref).collect();
+                let mut lab = checked_lab_detached(&inner)?;
+                let cap = resolve_budget_bytes(&lab, max_task_allocation_bytes);
+                let research = alfars_lab::modeling::research_neural(
+                    &mut lab,
+                    &factor_refs,
+                    mask_factor.as_ref(),
+                    fit_range,
+                    inf_range,
+                    cadence_days,
+                    options,
+                    cap,
+                )
+                .map_err(DetachedLabError::Lab)?;
+                let symbols = alfars_lab::execution::t2_weights::resolve_symbols(
+                    &lab,
+                    &research.baseline().signal.instruments,
+                )
+                .ok();
+                Ok((research, symbols))
+            })
+            .map_err(|err: DetachedLabError| err.into_py_err(map_strat_lab_err))?;
+        Ok(PyStratNeuralResearch {
             inner: research,
             symbols,
         })

@@ -4,6 +4,7 @@
 
 mod corr;
 mod eval;
+mod orth_ic;
 mod warehouse;
 
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use eval::{
     eval_many_raw_impl, eval_raw_impl, extract_expr_items, from_matrix_impl, from_polars_impl,
     postprocess_impl, postprocess_many_impl,
 };
+use orth_ic::{OrthIcBatchArgs, orth_ic_batch_impl};
 use warehouse::{
     ListFactorsArgs, RevisePolicyArgs, TestBatchArgs, aliases_impl, export_catalog_impl, get_impl,
     history_impl, list_impl, profile_impl, reserve_impl, revise_policy_impl, test_batch_impl,
@@ -33,6 +35,7 @@ use crate::factor::PyFactor;
 use crate::lab::PyLab;
 
 pub(crate) use corr::PyFactorCorrMatrix;
+pub(crate) use orth_ic::PyBatchOrthIcReport;
 
 /// `lab.factor` namespace: Expr DSL evaluation, custom matrices, cross-sectional
 /// post-processing, and declarative FactorWarehouse verbs.
@@ -463,6 +466,66 @@ impl PyFactorNS {
                 min_obs,
                 min_days,
                 cutoff,
+                max_threads,
+            },
+        )
+    }
+
+    /// Evaluate orthogonalized cross-sectional Rank IC across multiple factors and forward
+    /// horizons sharing a single per-date FWL basis orthogonalization pass.
+    #[pyo3(signature = (
+        factors,
+        basis,
+        *,
+        mask=OptArg::Unset,
+        horizons=None,
+        window=None,
+        cutoff=None,
+        min_obs=10,
+        min_days=5,
+        hac_lags=None,
+        include_intercept=true,
+        orthogonalize_returns=false,
+        price_field="close",
+        max_threads=None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "PyO3 keyword method mirrors BatchOrthIcRequest parameters"
+    )]
+    fn orth_ic_batch(
+        &self,
+        py: Python<'_>,
+        factors: &Bound<'_, PyAny>,
+        basis: &Bound<'_, PyAny>,
+        mask: OptArg<Option<Py<PyAny>>>,
+        horizons: Option<Vec<usize>>,
+        window: Option<&Bound<'_, PyAny>>,
+        cutoff: Option<&Bound<'_, PyAny>>,
+        min_obs: usize,
+        min_days: usize,
+        hac_lags: Option<usize>,
+        include_intercept: bool,
+        orthogonalize_returns: bool,
+        price_field: &str,
+        max_threads: Option<usize>,
+    ) -> PyResult<PyBatchOrthIcReport> {
+        orth_ic_batch_impl(
+            py,
+            OrthIcBatchArgs {
+                lab: &self.lab,
+                factors,
+                basis,
+                mask,
+                horizons: horizons.unwrap_or_else(|| vec![1, 5, 20]),
+                window,
+                cutoff,
+                min_obs,
+                min_days,
+                hac_lags,
+                include_intercept,
+                orthogonalize_returns,
+                price_field: price_field.to_string(),
                 max_threads,
             },
         )

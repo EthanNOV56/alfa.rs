@@ -10,20 +10,26 @@ use pyo3::types::{PyBool, PyDict, PyModule, PyTuple};
 use alfars_lab::StrategyBatchTrialInput;
 use alfars_lab::governance::trial_ledger::TrialLedgerMode;
 
-use super::parse::{BacktestArgs, BenchmarkArgs, extract_execution_spec};
+use super::parse::{
+    BacktestArgs, BenchmarkArgs, extract_execution_spec, parse_execution, parse_opt_cutoff,
+    resolve_parsed_cutoff,
+};
 use super::single::backtest_impl;
-use crate::conversions::{OptArg, normalize_naive_date};
+use crate::conversions::{
+    OptArg, canonical_symbol_perm, explicit_report_to_py_dict, extract_2d_f64, lab_err,
+    normalize_naive_date, resolve_backtest_window,
+};
 use crate::factor::PyFactor;
 use crate::lab::{PyLab, checked_lab};
 use crate::ns::factor_ops::{EvalFactorArgs, eval_factor_inner};
 use crate::opt_spec::PyBookSpec;
 use crate::reports::{
     PyBacktestComparison, PyBacktestResult, PyBacktestSpec, apply_execution_spec_overrides,
-    extract_f64_vec, extract_string_vec, new_backtest_comparison,
+    extract_f64_vec, extract_string_vec, new_backtest_comparison, new_backtest_result_from_mapping,
 };
 use crate::trial_ledger::map_ledger_err;
 
-/// Frictionless equal-weight benchmark (`lab.benchmark`).
+/// Frictionless equal-weight or custom-weighted benchmark (`lab.benchmark`).
 pub(crate) fn benchmark_impl<'py>(
     py: Python<'py>,
     args: BenchmarkArgs<'_, 'py>,
@@ -32,14 +38,26 @@ pub(crate) fn benchmark_impl<'py>(
         lab_ref,
         mask,
         method,
+        weights,
         window,
         execution,
         tradable,
         cutoff,
     } = args;
+    let weights_opt = weights.filter(|w| !w.is_none());
+    if let Some(w_obj) = weights_opt {
+        if method != "equal_weight" && method != "weighted" {
+            return Err(PyValueError::new_err(format!(
+                "unsupported benchmark method {method:?} (expected 'equal_weight' or 'weighted')"
+            )));
+        }
+        return weighted_benchmark_impl(
+            py, lab_ref, mask, w_obj, window, execution, tradable, cutoff,
+        );
+    }
     if method != "equal_weight" {
         return Err(PyValueError::new_err(format!(
-            "unsupported benchmark method {method:?} (expected 'equal_weight')"
+            "unsupported benchmark method {method:?} (expected 'equal_weight', or pass weights=)"
         )));
     }
     let eff_mask = lab_ref.resolve_mask_any(py, &mask)?;
@@ -140,6 +158,303 @@ pub(crate) fn benchmark_impl<'py>(
     )?;
     PyBacktestResult::set_name(&res, Some(bm_name));
     Ok(res)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "weighted benchmark mirrors benchmark_impl arguments"
+)]
+fn weighted_benchmark_impl<'py>(
+    py: Python<'py>,
+    lab_ref: &PyLab,
+    mask: OptArg<Option<Py<PyAny>>>,
+    weights_obj: &Bound<'py, PyAny>,
+    window: Option<&Bound<'py, PyAny>>,
+    execution: &str,
+    tradable: bool,
+    cutoff: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyBacktestResult>> {
+    let eff_mask = lab_ref.resolve_mask_any(py, &mask)?;
+    let (mask_str_opt, mask_factor_opt): (Option<String>, Option<PyFactor>) = match eff_mask {
+        None => (None, None),
+        Some(m_py) => {
+            let m = m_py.bind(py);
+            if let Ok(s) = m.extract::<String>() {
+                (Some(s), None)
+            } else if let Ok(f) = m.extract::<PyRef<'_, PyFactor>>() {
+                (None, Some(f.clone()))
+            } else {
+                return Err(PyTypeError::new_err(
+                    "benchmark mask must be a str, Factor, or None",
+                ));
+            }
+        }
+    };
+
+    let (dates, instruments, raw_weights, mut mask_vec, pre_lagged, bm_name) = if let Ok(expr_str) =
+        weights_obj.extract::<String>()
+    {
+        let fac = eval_factor_inner(EvalFactorArgs {
+            lab_ref,
+            expression: expr_str.clone(),
+            direction: "long",
+            universe: None,
+            mask: mask_str_opt.clone(),
+            market: "CN",
+            max_bytes: None,
+            max_threads: None,
+            cache_dir: None,
+        })?;
+        let rec = &fac.inner;
+        let vals: Vec<f64> = rec
+            .panel()
+            .values
+            .iter()
+            .map(|v| v.unwrap_or(f64::NAN))
+            .collect();
+        let valid: Vec<bool> = rec
+            .panel()
+            .missing
+            .iter()
+            .zip(&vals)
+            .map(|(m, v)| m.is_none() && v.is_finite())
+            .collect();
+        (
+            rec.dates().to_vec(),
+            rec.instruments().to_vec(),
+            vals,
+            Some(valid),
+            true,
+            format!("Weighted({expr_str})"),
+        )
+    } else if let Ok(pf) = weights_obj.extract::<PyRef<'_, PyFactor>>() {
+        if pf.inner.lag_sessions() != 1 {
+            return Err(crate::LookaheadError::new_err(format!(
+                "benchmark weights Factor requires lag_sessions == 1, got {}",
+                pf.inner.lag_sessions()
+            )));
+        }
+        let rec = &pf.inner;
+        let vals: Vec<f64> = rec
+            .panel()
+            .values
+            .iter()
+            .map(|v| v.unwrap_or(f64::NAN))
+            .collect();
+        let valid: Vec<bool> = rec
+            .panel()
+            .missing
+            .iter()
+            .zip(&vals)
+            .map(|(m, v)| m.is_none() && v.is_finite())
+            .collect();
+        (
+            rec.dates().to_vec(),
+            rec.instruments().to_vec(),
+            vals,
+            Some(valid),
+            true,
+            format!("Weighted({})", rec.expression()),
+        )
+    } else {
+        let (rows, cols, flat_canonical) = extract_2d_f64(weights_obj, "weights")?;
+        let ref_fac = eval_factor_inner(EvalFactorArgs {
+            lab_ref,
+            expression: "where(is_finite(close), 1.0, nan)".to_string(),
+            direction: "long",
+            universe: None,
+            mask: mask_str_opt.clone(),
+            market: "CN",
+            max_bytes: None,
+            max_threads: None,
+            cache_dir: None,
+        })?;
+        let rec = &ref_fac.inner;
+        let n_d = rec.dates().len();
+        let n_a = rec.instruments().len();
+        if (rows, cols) != (n_d, n_a) {
+            return Err(PyValueError::new_err(format!(
+                "benchmark weights matrix shape ({rows}, {cols}) does not match panel shape ({n_d}, {n_a})"
+            )));
+        }
+        // Remap from canonical sorted symbol columns into internal instrument order.
+        let raw_internal =
+            if let Some(order) = ref_fac.symbols.as_deref().and_then(canonical_symbol_perm) {
+                let mut remapped = vec![f64::NAN; n_d * n_a];
+                for r in 0..n_d {
+                    let off = r * n_a;
+                    for (canon_c, &orig_c) in order.iter().enumerate() {
+                        remapped[off + orig_c] = flat_canonical[off + canon_c];
+                    }
+                }
+                remapped
+            } else {
+                flat_canonical
+            };
+        let valid: Vec<bool> = rec.panel().missing.iter().map(Option::is_none).collect();
+        (
+            rec.dates().to_vec(),
+            rec.instruments().to_vec(),
+            raw_internal,
+            Some(valid),
+            false,
+            "WeightedBenchmark".to_string(),
+        )
+    };
+
+    // Intersect explicit Factor mask if provided.
+    if let Some(mf) = mask_factor_opt {
+        let m_rec = &mf.inner;
+        let expected_cells = dates.len() * instruments.len();
+        if m_rec.dates() != dates.as_slice() || m_rec.instruments() != instruments.as_slice() {
+            return Err(PyValueError::new_err(
+                "benchmark mask Factor axis does not match weights axis",
+            ));
+        }
+        let f_mask: Vec<bool> = m_rec
+            .panel()
+            .values
+            .iter()
+            .zip(&m_rec.panel().missing)
+            .map(|(v, m)| m.is_none() && v.is_some_and(|x| x.is_finite() && x != 0.0))
+            .collect();
+        if f_mask.len() == expected_cells {
+            mask_vec = match mask_vec {
+                Some(prev) => Some(prev.into_iter().zip(f_mask).map(|(a, b)| a && b).collect()),
+                None => Some(f_mask),
+            };
+        }
+    } else if let Some(ref ms) = mask_str_opt
+        && weights_obj.extract::<PyRef<'_, PyFactor>>().is_ok()
+    {
+        let m_fac = eval_factor_inner(EvalFactorArgs {
+            lab_ref,
+            expression: "where(is_finite(close), 1.0, nan)".to_string(),
+            direction: "long",
+            universe: None,
+            mask: Some(ms.clone()),
+            market: "CN",
+            max_bytes: None,
+            max_threads: None,
+            cache_dir: None,
+        })?;
+        if m_fac.inner.dates() == dates.as_slice()
+            && m_fac.inner.instruments() == instruments.as_slice()
+        {
+            let f_mask: Vec<bool> = m_fac
+                .inner
+                .panel()
+                .missing
+                .iter()
+                .map(Option::is_none)
+                .collect();
+            mask_vec = match mask_vec {
+                Some(prev) => Some(prev.into_iter().zip(f_mask).map(|(a, b)| a && b).collect()),
+                None => Some(f_mask),
+            };
+        }
+    }
+
+    let window_iso: Option<(String, String)> = match window {
+        Some(w) if !w.is_none() => {
+            let items: Vec<Bound<'py, PyAny>> = w.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+            let [s_obj, e_obj] = items.as_slice() else {
+                return Err(PyValueError::new_err("window must be a (start, end) pair"));
+            };
+            Some((
+                normalize_naive_date(s_obj, "window[0]")?
+                    .format("%Y-%m-%d")
+                    .to_string(),
+                normalize_naive_date(e_obj, "window[1]")?
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            ))
+        }
+        _ => None,
+    };
+
+    let parsed_cutoff = parse_opt_cutoff(cutoff)?;
+    let exec_val = parse_execution(execution)?;
+    let mut lab = checked_lab(&lab_ref.inner)?;
+    let research_cutoff = resolve_parsed_cutoff(&lab, parsed_cutoff, "benchmark")?;
+    let symbols =
+        alfars_lab::execution::t2_weights::resolve_symbols(&lab, &instruments).map_err(lab_err)?;
+
+    let (dates, raw_weights, mask_vec) = if let Some((i0, i1)) =
+        resolve_backtest_window(&dates, window_iso.as_ref(), research_cutoff)?
+    {
+        let n_a = instruments.len();
+        let sub_dates = dates.get(i0..=i1).unwrap_or_default().to_vec();
+        let range = i0 * n_a..(i1 + 1) * n_a;
+        let sub_w = raw_weights.get(range.clone()).unwrap_or_default().to_vec();
+        let sub_m = mask_vec.map(|m| m.get(range).unwrap_or_default().to_vec());
+        (sub_dates, sub_w, sub_m)
+    } else {
+        (dates, raw_weights, mask_vec)
+    };
+
+    let eff_bytes = lab.budget_max_bytes().unwrap_or(4_294_967_296);
+    let eff_threads = lab.budget_max_threads();
+    let base_req = alfars_lab::execution::t2_weights::ExplicitWeightsRequest {
+        dates: Vec::new(),
+        instruments: Vec::new(),
+        symbols: Vec::new(),
+        weights: Vec::new(),
+        research_cutoff,
+        booksize: 1.0,
+        cost: alfars_executor::MatrixCostDecl {
+            buy_fee: 0.0,
+            sell_fee: 0.0,
+            buy_slippage: 0.0,
+            sell_slippage: 0.0,
+        },
+        fee_schedule: alfars_executor::FeeSchedule::Constant,
+        max_task_allocation_bytes: eff_bytes,
+        max_threads: eff_threads,
+        cache_dir: None,
+        ignore_tradability: !tradable,
+        tier: alfars_lab::execution::t2_weights::ExplicitTier::T2,
+        mode: alfars_lab::execution::t2_weights::ExplicitMode::LongOnly,
+        execution: exec_val,
+        rebalance: alfars_lab::execution::t2_weights::ExplicitRebalance::Daily,
+        allow_cash: true,
+        outside_participation: None,
+        sizing: alfars_lab::execution::t2_weights::ExplicitSizing::Nav,
+        limit_rule: crate::conversions::parse_limit_rule("none")?,
+        lot_size: None,
+        lot_rounding: alfars_executor::LotRoundingPolicy::Floor,
+        extra_lag_sessions: 0,
+        slippage_model: alfars_executor::NavSlippageModel::Flat,
+        adv_field: None,
+        pre_lagged,
+        skip_rebalance: None,
+        contract_multipliers: None,
+        min_commission: 0.0,
+        buy_commission_rate: Some(0.0),
+        sell_commission_rate: Some(0.0),
+    };
+
+    let report = alfars_lab::run_weighted_benchmark(
+        &mut lab,
+        dates,
+        instruments,
+        symbols,
+        &raw_weights,
+        mask_vec.as_deref(),
+        base_req,
+    )
+    .map_err(|e| match e {
+        alfars_lab::LabError::Strat(alfars_strat::StratError::InvalidRequest { detail }) => {
+            PyValueError::new_err(detail)
+        }
+        alfars_lab::LabError::Internal(detail) if detail.starts_with("benchmark ") => {
+            PyValueError::new_err(detail)
+        }
+        other => lab_err(other),
+    })?;
+    drop(lab);
+    let raw = explicit_report_to_py_dict(py, &report)?;
+    new_backtest_result_from_mapping(py, raw.bind(py), Some(bm_name), 1.0, true)
 }
 
 /// Heterogeneous multi-target backtest comparison (`lab.backtest_many`).

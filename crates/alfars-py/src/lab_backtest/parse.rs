@@ -217,6 +217,7 @@ pub(crate) struct BenchmarkArgs<'a, 'py> {
     pub(crate) lab_ref: &'a PyLab,
     pub(crate) mask: OptArg<Option<Py<PyAny>>>,
     pub(crate) method: &'a str,
+    pub(crate) weights: Option<&'a Bound<'py, PyAny>>,
     pub(crate) window: Option<&'a Bound<'py, PyAny>>,
     pub(crate) execution: &'a str,
     pub(crate) tradable: bool,

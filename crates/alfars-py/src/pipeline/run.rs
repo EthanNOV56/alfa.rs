@@ -26,7 +26,9 @@ use crate::lab::{DetachedLabError, PyLab, checked_lab, checked_lab_detached};
 use crate::ns::PyOnlineExpertResult;
 use crate::opt_spec::PyOptResult;
 use crate::reports::{PyBacktestComparison, new_backtest_result_from_mapping};
-use crate::strat::{PyStratLgbmResearch, PyStratLinearResearch, PyStratPreview};
+use crate::strat::{
+    PyStratLgbmResearch, PyStratLinearResearch, PyStratNeuralResearch, PyStratPreview,
+};
 
 struct ResolvedRunSymbols {
     factor_syms: Vec<Option<Vec<String>>>,
@@ -141,11 +143,14 @@ fn wrap_pipeline_run_outcome(
                 },
             )?
             .into_any(),
-            PipelineModelOutput::Neural(_) => {
-                return Err(PyRuntimeError::new_err(
-                    "PipelineModelOutput::Neural Python wrapper is not yet wired",
-                ));
-            }
+            PipelineModelOutput::Neural(r) => Bound::new(
+                py,
+                PyStratNeuralResearch {
+                    inner: *r,
+                    symbols: m_syms,
+                },
+            )?
+            .into_any(),
         };
         models_out.set_item(m_name, &obj)?;
         model_py_objs.push(obj.unbind());

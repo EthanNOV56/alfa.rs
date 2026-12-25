@@ -13,7 +13,7 @@ pub(crate) mod universe;
 
 pub(crate) use cluster::PyClusterNS;
 pub(crate) use data::PyDataNS;
-pub(crate) use factor::{PyFactorCorrMatrix, PyFactorNS};
+pub(crate) use factor::{PyBatchOrthIcReport, PyFactorCorrMatrix, PyFactorNS};
 pub(crate) use ml::{PyMlNS, PyRemoteHttpBackend};
 pub(crate) use opt::PyOptNS;
 pub(crate) use strat::{PyOnlineExpertResult, PyStratNS};

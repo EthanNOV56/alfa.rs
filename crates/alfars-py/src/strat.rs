@@ -706,3 +706,218 @@ impl PyStratPreview {
         )
     }
 }
+
+/// Walk-forward neural alpha research output returned by `lab.strat.research_neural(...)`.
+#[pyclass(name = "StratNeuralResearch", frozen)]
+pub(crate) struct PyStratNeuralResearch {
+    pub(super) inner: alfars_lab::StratNeuralResearch,
+    pub(super) symbols: Option<Vec<String>>,
+}
+
+impl PyStratNeuralResearch {
+    fn array<'py>(&self, py: Python<'py>, values: Vec<f64>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let signal = &self.inner.baseline().signal;
+        let n_rows = signal.rows.len();
+        let n_cols = signal.instruments.len();
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
+        let vals = permute_matrix_cols(values, n_rows, n_cols, perm.as_deref())?;
+        let matrix = Array2::from_shape_vec((n_rows, n_cols), vals)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        Ok(matrix.into_pyarray(py))
+    }
+}
+
+#[pymethods]
+impl PyStratNeuralResearch {
+    #[getter]
+    fn dates(&self) -> Vec<u64> {
+        self.inner
+            .baseline()
+            .signal
+            .rows
+            .iter()
+            .copied()
+            .map(TradingDate::days)
+            .collect()
+    }
+    #[getter]
+    fn date_strs(&self) -> Vec<String> {
+        self.inner
+            .baseline()
+            .signal
+            .rows
+            .iter()
+            .map(fmt_trading_day)
+            .collect()
+    }
+    #[getter]
+    fn instruments(&self) -> Vec<u64> {
+        let insts = &self.inner.baseline().signal.instruments;
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
+            None => insts
+                .iter()
+                .copied()
+                .map(alfars_core::ids::InstrumentId::as_u64)
+                .collect(),
+            Some(order) => order.into_iter().map(|i| insts[i].as_u64()).collect(),
+        }
+    }
+    #[getter]
+    fn symbols(&self) -> PyResult<Vec<String>> {
+        let syms = self.symbols.as_ref().ok_or_else(|| {
+            PyValueError::new_err(
+                "StratNeuralResearch.symbols unavailable; call lab.resolve_symbols(res.instruments)",
+            )
+        })?;
+        match self.symbols.as_deref().and_then(canonical_symbol_perm) {
+            None => Ok(syms.clone()),
+            Some(order) => Ok(order.into_iter().map(|i| syms[i].clone()).collect()),
+        }
+    }
+    #[getter]
+    fn feature_names(&self) -> Vec<String> {
+        self.inner.feature_names().to_vec()
+    }
+    #[getter]
+    fn factor_fingerprints(&self) -> Vec<String> {
+        self.inner.baseline().factor_fingerprints.clone()
+    }
+    #[getter]
+    fn input_version_fingerprints(&self) -> Vec<String> {
+        self.inner.baseline().input_version_fingerprints.clone()
+    }
+    #[getter]
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        self.array(py, self.inner.values().to_vec())
+    }
+    #[getter]
+    fn baseline<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        self.array(py, self.inner.baseline().signal.values.clone())
+    }
+    #[getter]
+    fn labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        self.array(
+            py,
+            self.inner
+                .label()
+                .panel
+                .values
+                .iter()
+                .map(|value| value.unwrap_or(f64::NAN))
+                .collect(),
+        )
+    }
+    #[getter]
+    fn missing(&self) -> Vec<Vec<Option<String>>> {
+        let n_cols = self.inner.baseline().signal.instruments.len();
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
+        self.inner
+            .missing()
+            .chunks(n_cols)
+            .map(|row| match perm.as_deref() {
+                None => row
+                    .iter()
+                    .map(|reason| reason.as_ref().map(|r| format!("{r:?}")))
+                    .collect(),
+                Some(order) => order
+                    .iter()
+                    .map(|&j| row[j].as_ref().map(|r| format!("{r:?}")))
+                    .collect(),
+            })
+            .collect()
+    }
+    #[getter]
+    fn label_missing(&self) -> Vec<Vec<Option<String>>> {
+        let n_cols = self.inner.baseline().signal.instruments.len();
+        let perm = self.symbols.as_deref().and_then(canonical_symbol_perm);
+        self.inner
+            .label()
+            .panel
+            .missing
+            .chunks(n_cols)
+            .map(|row| match perm.as_deref() {
+                None => row
+                    .iter()
+                    .map(|reason| reason.as_ref().map(|r| format!("{r:?}")))
+                    .collect(),
+                Some(order) => order
+                    .iter()
+                    .map(|&j| row[j].as_ref().map(|r| format!("{r:?}")))
+                    .collect(),
+            })
+            .collect()
+    }
+    #[getter]
+    fn label_input_version(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serde_to_py_dict(py, &self.inner.label().source_input_version)
+    }
+    #[getter]
+    fn parameters(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        serde_to_py_dict(py, self.inner.parameters())
+    }
+    #[getter]
+    fn windows(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let out = pyo3::types::PyList::empty(py);
+        for w in self.inner.windows() {
+            let d = PyDict::new(py);
+            let fmt = |days: u64| -> PyResult<String> {
+                let d = u32::try_from(days)
+                    .map_err(|_| PyValueError::new_err("window day index out of u32 range"))?;
+                Ok(alfars_lab::execution::t2_weights::format_ymd(
+                    alfars_core::time::Date::from_days(d),
+                ))
+            };
+            d.set_item("training_start", fmt(w.training_start)?)?;
+            d.set_item("training_end", fmt(w.training_end)?)?;
+            d.set_item("inference_start", fmt(w.inference_start)?)?;
+            d.set_item("inference_end", fmt(w.inference_end)?)?;
+            d.set_item("training_samples", w.training_samples)?;
+            d.set_item("seed_final_losses", w.seed_final_losses.clone())?;
+            d.set_item("seeds_used", w.seeds_used.clone())?;
+            out.append(d)?;
+        }
+        Ok(out.into_any().unbind())
+    }
+    #[getter]
+    fn estimated_allocation_bytes(&self) -> usize {
+        self.inner.estimated_allocation_bytes()
+    }
+    #[pyo3(signature = (name=None, *, include_fitted=false))]
+    fn to_factor(&self, name: Option<&str>, include_fitted: bool) -> PyResult<PyFactor> {
+        let record = self
+            .inner
+            .to_factor_record(name, include_fitted)
+            .map_err(lab_err)?;
+        Ok(PyFactor::new(record, self.symbols.clone()))
+    }
+    #[pyo3(signature = (*, symbols=None, include_fitted=false))]
+    fn to_polars(
+        &self,
+        py: Python<'_>,
+        symbols: Option<Vec<String>>,
+        include_fitted: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let factor = self.to_factor(None, include_fitted)?;
+        factor.to_polars(py, symbols, "lagged")
+    }
+    #[pyo3(signature = (*, symbols=None, include_fitted=false))]
+    fn to_pandas(
+        &self,
+        py: Python<'_>,
+        symbols: Option<Vec<String>>,
+        include_fitted: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let factor = self.to_factor(None, include_fitted)?;
+        factor.to_pandas(py, symbols, "lagged")
+    }
+    fn __repr__(&self) -> String {
+        let sig = &self.inner.baseline().signal;
+        format!(
+            "StratNeuralResearch(dates={}, assets={}, windows={}, features={})",
+            sig.rows.len(),
+            sig.instruments.len(),
+            self.inner.windows().len(),
+            self.inner.feature_names().len(),
+        )
+    }
+}

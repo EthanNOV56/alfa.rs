@@ -20,8 +20,8 @@ pub(crate) use domain::{
 };
 pub(crate) use errors::{
     OptArg, core_portfolio_err, disposition_from_str, exec_err_to_py, expand_tilde,
-    gate_kind_from_str, gate_kind_name, lab_err, nonnegative_u64_arg, positive_u64_arg,
-    positive_usize_arg, verdict_str,
+    gate_kind_from_str, gate_kind_name, lab_err, learn_err_to_py, nonnegative_u64_arg,
+    positive_u64_arg, positive_usize_arg, verdict_str,
 };
 pub(crate) use time::{
     _normalize_date, date_from_py, fmt_date, fmt_trading_day, format_factor_research_range,

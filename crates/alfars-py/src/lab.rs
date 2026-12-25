@@ -547,14 +547,15 @@ impl PyLab {
         )
     }
 
-    /// Evaluate an equal-weight frictionless benchmark curve over a universe mask.
-    #[pyo3(signature = (mask=OptArg::Unset, *, method="equal_weight", window=None, execution="vwap", tradable=false, cutoff=None))]
+    /// Evaluate a frictionless equal-weight or custom-weighted benchmark curve over a universe mask.
+    #[pyo3(signature = (mask=OptArg::Unset, *, method="equal_weight", weights=None, window=None, execution="vwap", tradable=false, cutoff=None))]
     #[allow(clippy::too_many_arguments, reason = "PyO3 keyword method")]
     fn benchmark<'py>(
         &self,
         py: Python<'py>,
         mask: OptArg<Option<Py<PyAny>>>,
         method: &str,
+        weights: Option<&Bound<'py, PyAny>>,
         window: Option<&Bound<'py, PyAny>>,
         execution: &str,
         tradable: bool,
@@ -566,6 +567,7 @@ impl PyLab {
                 lab_ref: self,
                 mask,
                 method,
+                weights,
                 window,
                 execution,
                 tradable,
