@@ -3,6 +3,7 @@
 
 pub mod corporate_actions;
 pub mod data_views;
+pub mod intraday;
 pub mod missing;
 pub mod prices;
 
@@ -14,5 +15,6 @@ pub use data_views::{
     DailyStyleProjectionView, DataViewError, EffectiveChannelView, IndustryMembershipView,
     TerminationNoticeView,
 };
+pub use intraday::{IntradayBarAxis, IntradayContractError, L2BarTensorView, SessionSegment};
 pub use missing::{MatrixError, MissingReason};
 pub use prices::PriceView;

@@ -58,6 +58,9 @@ pub use market::data_views::{
     DailyStyleProjectionView, DataViewError, EffectiveChannelView, IndustryMembershipView,
     TerminationNoticeView,
 };
+pub use market::intraday::{
+    IntradayBarAxis, IntradayContractError, L2BarTensorView, SessionSegment,
+};
 pub use market::missing::{MatrixError, MissingReason};
 pub use market::prices::PriceView;
 pub use trading::account_snapshot::{AccountSnapshotError, PositionTier, TieredAccountSnapshot};

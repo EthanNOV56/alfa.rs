@@ -10,6 +10,7 @@ members = [
     "crates/alfars-audit",
     "crates/alfars-expr",
     "crates/alfars-risk",
+    "crates/alfars-learn",
     "crates/alfars-strat",
     "crates/alfars-book",
     "crates/alfars-portfolio",
@@ -42,6 +43,7 @@ alfars-persistence = { version = "0.6.0", path = "crates/alfars-persistence" }
 alfars-audit = { version = "0.6.0", path = "crates/alfars-audit" }
 alfars-expr = { version = "0.6.0", path = "crates/alfars-expr" }
 alfars-risk = { version = "0.6.0", path = "crates/alfars-risk" }
+alfars-learn = { version = "0.6.0", path = "crates/alfars-learn" }
 alfars-strat = { version = "0.6.0", path = "crates/alfars-strat" }
 alfars-book = { version = "0.6.0", path = "crates/alfars-book" }
 alfars-portfolio = { version = "0.6.0", path = "crates/alfars-portfolio" }
@@ -90,8 +92,9 @@ so-multivar = "0.6.0"
 num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
-arborsum-core = "0.1.0"
-arborsum-gbdt = "0.1.0"
+arborsum-core = "0.2.1"
+arborsum-gbdt = "0.2.1"
+burn = { version = "0.22.1", default-features = false, features = ["std", "autodiff", "optim", "flex", "simd", "rayon"] }
 clarabel = { version = "=0.11.1", default-features = false, features = ["serde"] }
 amd = "=0.2.2"
 

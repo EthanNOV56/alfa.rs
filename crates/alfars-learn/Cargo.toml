@@ -1,0 +1,24 @@
+[package]
+name = "alfars-learn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = true
+description = "Pure numerical and tensor causal ML/DL learning primitives (L2a) for alfa.rs."
+keywords = ["quantitative-finance", "machine-learning", "deep-learning", "gbdt", "walk-forward"]
+categories = ["finance", "science", "algorithms"]
+
+[features]
+nn = ["dep:burn"]
+nn-wgpu = ["nn", "burn/wgpu"]
+nn-cuda = ["nn", "burn/cuda"]
+
+[dependencies]
+alfars-core.workspace = true
+burn = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use arborsum_core::{
-    BinningConfig, BoostingConfig, DeterminismConfig, GossConfig, ObjectiveSpec, ParallelMode,
-    ParallelismConfig, RegularizationConfig, TreeGrowthConfig,
+    BinningConfig, BoostingConfig, BoostingType, DeterminismConfig, GossConfig, GradHessPrecision,
+    ObjectiveSpec, ParallelMode, ParallelismConfig, RegularizationConfig, TreeGrowthConfig,
 };
 use serde::de::{DeserializeSeed, Error as DeError, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -13,7 +13,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::error::StratError;
 
-pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "arborsum-core-0.1.0/arborsum-gbdt-0.1.0";
+pub const NATIVE_LGBM_PACKAGE_VERSION: &str = "arborsum-core-0.2.1/arborsum-gbdt-0.2.1";
 
 fn native_lgbm_producer_code_hash() -> &'static str {
     alfars_core::provenance::git_hash()
@@ -277,6 +277,8 @@ impl LgbmTrainingDecl {
             monotone_constraints: None,
             interaction_constraints: None,
             early_stopping_rounds: None,
+            boosting: BoostingType::Gbdt,
+            grad_hess_precision: GradHessPrecision::F32,
         };
         cfg.validate()
             .map_err(|err| invalid(format!("invalid ArborSum GBDT config: {err}")))?;
@@ -911,6 +913,8 @@ impl ResearchLgbmParams {
             monotone_constraints: self.monotone_constraints.clone(),
             interaction_constraints: None,
             early_stopping_rounds: None,
+            boosting: BoostingType::Gbdt,
+            grad_hess_precision: GradHessPrecision::F32,
         };
         cfg.validate()
             .map_err(|err| invalid(format!("invalid ArborSum GBDT config: {err}")))?;
@@ -1178,16 +1182,16 @@ mod tests {
     fn strat_arborsum_dependency_tuple_exact() {
         let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"));
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
-        assert!(manifest.contains("arborsum-core = \"0.1.0\""));
-        assert!(manifest.contains("arborsum-gbdt = \"0.1.0\""));
+        assert!(manifest.contains("arborsum-core = \"0.2.1\""));
+        assert!(manifest.contains("arborsum-gbdt = \"0.2.1\""));
         assert!(!manifest.contains("lightgbm3"));
-        assert!(lock.contains("name = \"arborsum-core\"\nversion = \"0.1.0\""));
-        assert!(lock.contains("name = \"arborsum-gbdt\"\nversion = \"0.1.0\""));
+        assert!(lock.contains("name = \"arborsum-core\"\nversion = \"0.2.1\""));
+        assert!(lock.contains("name = \"arborsum-gbdt\"\nversion = \"0.2.1\""));
         assert!(!lock.contains("name = \"lightgbm3\""));
         assert!(!lock.contains("name = \"lightgbm3-sys\""));
         assert_eq!(
             NATIVE_LGBM_PACKAGE_VERSION,
-            "arborsum-core-0.1.0/arborsum-gbdt-0.1.0"
+            "arborsum-core-0.2.1/arborsum-gbdt-0.2.1"
         );
     }
 

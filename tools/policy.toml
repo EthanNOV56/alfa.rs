@@ -8,9 +8,19 @@ zero_workspace_deps = ["alfars-core", "alfars-finmath"]
 unidirectional_pipelines = [
     ["alfars-core", "alfars-contracts"],
     ["alfars-risk", "alfars-book", "alfars-portfolio", "alfars-executor"],
+    ["alfars-learn", "alfars-expr"],
+    ["alfars-learn", "alfars-strat"],
+    ["alfars-learn", "alfars-risk"],
+    ["alfars-learn", "alfars-book"],
+    ["alfars-learn", "alfars-portfolio"],
+    ["alfars-learn", "alfars-executor"],
+    ["alfars-learn", "alfars-diag"],
 ]
 independent_siblings = [
     ["alfars-data", "alfars-persistence"],
+    ["alfars-learn", "alfars-contracts"],
+    ["alfars-learn", "alfars-data"],
+    ["alfars-learn", "alfars-persistence"],
 ]
 
 [architecture.layers]
@@ -21,6 +31,7 @@ alfars-data = 1
 alfars-persistence = 1
 alfars-expr = 2
 alfars-risk = 2
+alfars-learn = 2
 alfars-strat = 2
 alfars-book = 2
 alfars-portfolio = 2
@@ -41,8 +52,9 @@ libm = ["alfars-finmath"]
 pyo3 = ["alfars-py"]
 numpy = ["alfars-py"]
 axum = ["alfars-server"]
-arborsum-core = ["alfars-strat"]
-arborsum-gbdt = ["alfars-strat"]
+arborsum-core = ["alfars-learn", "alfars-strat"]
+arborsum-gbdt = ["alfars-learn", "alfars-strat"]
+burn = ["alfars-learn"]
 clarabel = ["alfars-book"]
 amd = ["alfars-book"]
 cudarc = ["alfars-executor"]
@@ -66,6 +78,7 @@ forbid_crates = [
     "crates/alfars-data/src/lib.rs",
     "crates/alfars-persistence/src/lib.rs",
     "crates/alfars-expr/src/lib.rs",
+    "crates/alfars-learn/src/lib.rs",
     "crates/alfars-strat/src/lib.rs",
     "crates/alfars-audit/src/lib.rs",
     "crates/alfars-risk/src/lib.rs",
@@ -107,6 +120,7 @@ crates = [
     "crates/alfars-data/src/lib.rs",
     "crates/alfars-persistence/src/lib.rs",
     "crates/alfars-expr/src/lib.rs",
+    "crates/alfars-learn/src/lib.rs",
     "crates/alfars-strat/src/lib.rs",
     "crates/alfars-risk/src/lib.rs",
     "crates/alfars-book/src/lib.rs",

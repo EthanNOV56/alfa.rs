@@ -107,18 +107,24 @@ def test_hygiene_catches_personal_paths_and_broken_links(tmp_path: Path) -> None
 def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
     arch = cfg["architecture"]
-    assert len(arch["layers"]) == 21
+    assert len(arch["layers"]) == 22
     assert arch["layers"]["alfars-contracts"] == 0
+    assert arch["layers"]["alfars-learn"] == 2
     assert ["alfars-core", "alfars-contracts"] in arch["unidirectional_pipelines"]
+    assert ["alfars-learn", "alfars-strat"] in arch["unidirectional_pipelines"]
     assert ["alfars-persistence", "alfars-data"] not in arch["unidirectional_pipelines"]
     assert ["alfars-data", "alfars-persistence"] in arch["independent_siblings"]
+    assert ["alfars-learn", "alfars-contracts"] in arch["independent_siblings"]
+    assert ["alfars-learn", "alfars-data"] in arch["independent_siblings"]
+    assert ["alfars-learn", "alfars-persistence"] in arch["independent_siblings"]
     assert arch["zero_workspace_deps"] == ["alfars-core", "alfars-finmath"]
 
     heavy = arch["heavy_deps"]
-    assert len(heavy) == 19
+    assert len(heavy) == 20
     assert heavy["libm"] == ["alfars-finmath"]
-    assert heavy["arborsum-core"] == ["alfars-strat"]
-    assert heavy["arborsum-gbdt"] == ["alfars-strat"]
+    assert heavy["arborsum-core"] == ["alfars-learn", "alfars-strat"]
+    assert heavy["arborsum-gbdt"] == ["alfars-learn", "alfars-strat"]
+    assert heavy["burn"] == ["alfars-learn"]
     assert "lightgbm3" not in heavy
     assert "lightgbm3-sys" not in heavy
     assert heavy["windows-permissions"] == ["alfars-persistence"]
@@ -139,6 +145,7 @@ def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     assert cp.scan_zero_legacy(REPO_ROOT, cfg) == []
 
     assert "crates/alfars-mine/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
+    assert "crates/alfars-learn/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
     assert "crates/alfars-strat/src/lib.rs" in cfg["unsafe_audit"]["forbid_crates"]
     assert "crates/alfars-mine/src/gpu_similarity.rs" not in cfg["unsafe_audit"]["allowed_files"]
     assert "crates/alfars-strat/src/lgbm/ffi.rs" not in cfg["unsafe_audit"]["allowed_files"]
@@ -319,6 +326,7 @@ def test_repo_strict_lint_ratchet_and_diff_guard_config() -> None:
         "crates/alfars-data/src/lib.rs",
         "crates/alfars-persistence/src/lib.rs",
         "crates/alfars-expr/src/lib.rs",
+        "crates/alfars-learn/src/lib.rs",
         "crates/alfars-strat/src/lib.rs",
         "crates/alfars-risk/src/lib.rs",
         "crates/alfars-book/src/lib.rs",
