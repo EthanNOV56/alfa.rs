@@ -12,6 +12,9 @@ categories = ["finance", "science", "simulation"]
 
 [features]
 gpu = ["alfars-executor/gpu"]
+nn = ["alfars-learn/nn", "alfars-strat/nn"]
+nn-wgpu = ["nn", "alfars-learn/nn-wgpu", "alfars-strat/nn-wgpu"]
+nn-cuda = ["nn", "alfars-learn/nn-cuda", "alfars-strat/nn-cuda"]
 test-support = ["alfars-data/test-support"]
 
 [dependencies]

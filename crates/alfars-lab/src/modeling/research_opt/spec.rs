@@ -18,6 +18,7 @@ pub enum ResearchOptSolver {
     #[default]
     Kkt,
     Qp,
+    Admm,
     Erc,
     RiskBudget,
 }
@@ -27,10 +28,11 @@ impl ResearchOptSolver {
         match s {
             "kkt" | "KKT" => Ok(Self::Kkt),
             "qp" | "QP" | "clarabel" => Ok(Self::Qp),
+            "admm" | "ADMM" => Ok(Self::Admm),
             "erc" | "ERC" => Ok(Self::Erc),
             "risk_budget" | "RISK_BUDGET" => Ok(Self::RiskBudget),
             other => Err(LabError::Internal(format!(
-                "unknown optimizer solver {other:?} (expected 'kkt', 'qp', 'erc', or 'risk_budget')"
+                "unknown optimizer solver {other:?} (expected 'kkt', 'qp', 'admm', 'erc', or 'risk_budget')"
             ))),
         }
     }
@@ -39,6 +41,7 @@ impl ResearchOptSolver {
         match self {
             Self::Kkt => "kkt",
             Self::Qp => "qp",
+            Self::Admm => "admm",
             Self::Erc => "erc",
             Self::RiskBudget => "risk_budget",
         }
@@ -54,6 +57,7 @@ pub enum ResearchCovModel {
     LedoitWolf,
     Sample,
     Ewma,
+    FactorModel,
 }
 
 impl ResearchCovModel {
@@ -64,8 +68,9 @@ impl ResearchCovModel {
             "ledoit_wolf" => Ok(Self::LedoitWolf),
             "sample" => Ok(Self::Sample),
             "ewma" => Ok(Self::Ewma),
+            "factor_model" => Ok(Self::FactorModel),
             other => Err(LabError::Internal(format!(
-                "unknown covariance model {other:?} (expected 'none', 'diagonal', 'ledoit_wolf', 'sample', or 'ewma')"
+                "unknown covariance model {other:?} (expected 'none', 'diagonal', 'ledoit_wolf', 'sample', 'ewma', or 'factor_model')"
             ))),
         }
     }
@@ -77,6 +82,7 @@ impl ResearchCovModel {
             Self::LedoitWolf => "ledoit_wolf",
             Self::Sample => "sample",
             Self::Ewma => "ewma",
+            Self::FactorModel => "factor_model",
         }
     }
 
@@ -86,7 +92,7 @@ impl ResearchCovModel {
         diag_shrink: f64,
     ) -> Option<MaskedCovarianceMethod> {
         match self {
-            Self::None => None,
+            Self::None | Self::FactorModel => None,
             Self::Diagonal => Some(MaskedCovarianceMethod::Diagonal),
             Self::LedoitWolf => Some(MaskedCovarianceMethod::LedoitWolf),
             Self::Sample => Some(MaskedCovarianceMethod::Sample),
@@ -186,6 +192,30 @@ pub struct ResearchOptSpec {
     /// AF-128: Optional per-asset active weight deviation cap `|w_i - w_{b,i}| <= delta`.
     #[serde(default)]
     pub max_active_weight: Option<f64>,
+    /// Optional symmetric active group weight deviation cap `|sum_{i in g} (w_i - w_{b,i})| <= delta`.
+    #[serde(default)]
+    pub group_active_bound: Option<f64>,
+    /// Optional cap on total weight allocated to off-benchmark assets (`w_{b,i} <= 1e-12`).
+    #[serde(default)]
+    pub max_off_benchmark_weight: Option<f64>,
+    /// Optional hard ex-ante tracking-error ceiling `||(Sigma)^{1/2}(w - w_ref)||_2 <= te_max`.
+    #[serde(default)]
+    pub max_ex_ante_te: Option<f64>,
+    /// Optional cross-sectional Ridge penalty `lambda > 0` for `covariance="factor_model"`.
+    #[serde(default)]
+    pub factor_ridge_lambda: Option<f64>,
+    /// Optional diagonal shrinkage intensity in `[0.0, 1.0]` for `covariance="factor_model"`.
+    #[serde(default)]
+    pub factor_shrinkage: Option<f64>,
+    /// Optional ADMM penalty hint `rho > 0` for `solver="admm"`.
+    #[serde(default)]
+    pub admm_rho: Option<f64>,
+    /// Optional ADMM over-relaxation factor `omega in [1.0, 1.95]` for `solver="admm"`.
+    #[serde(default)]
+    pub admm_omega: Option<f64>,
+    /// Whether `solver="admm"` falls back to Clarabel on unsupported cones/non-convergence (default `true`).
+    #[serde(default)]
+    pub admm_fallback_clarabel: Option<bool>,
     /// AF-129: Optional net exposure bounds `(lo, hi)` in `mode == Signed` (mutually exclusive with `target_sum`).
     #[serde(default)]
     pub net_bounds: Option<(f64, f64)>,
@@ -271,6 +301,14 @@ impl Default for ResearchOptSpec {
             benchmark_weights: None,
             active_risk: None,
             max_active_weight: None,
+            group_active_bound: None,
+            max_off_benchmark_weight: None,
+            max_ex_ante_te: None,
+            factor_ridge_lambda: None,
+            factor_shrinkage: None,
+            admm_rho: None,
+            admm_omega: None,
+            admm_fallback_clarabel: None,
             net_bounds: None,
             risk_budgets: None,
             max_turnover_1way: None,
@@ -393,9 +431,14 @@ impl ResearchOptSpec {
                         "group_neutral / style_neutral / styles require solver='qp'".into(),
                     ));
                 }
-                if self.active_risk == Some(true) || self.max_active_weight.is_some() {
+                if self.active_risk == Some(true)
+                    || self.max_active_weight.is_some()
+                    || self.group_active_bound.is_some()
+                    || self.max_off_benchmark_weight.is_some()
+                    || self.max_ex_ante_te.is_some()
+                {
                     return Err(LabError::Internal(
-                        "active_risk / max_active_weight require solver='qp'".into(),
+                        "active_risk / max_active_weight / group_active_bound / max_off_benchmark_weight / max_ex_ante_te require solver='qp' or 'admm'".into(),
                     ));
                 }
                 if self.risk_budgets.is_some() || has_external_risk_budgets {
@@ -404,7 +447,7 @@ impl ResearchOptSpec {
                     ));
                 }
             }
-            ResearchOptSolver::Qp => {
+            ResearchOptSolver::Qp | ResearchOptSolver::Admm => {
                 if self.risk_budgets.is_some() || has_external_risk_budgets {
                     return Err(LabError::Internal(
                         "risk_budgets is only valid for solver='risk_budget' or 'erc'".into(),
@@ -421,7 +464,7 @@ impl ResearchOptSpec {
                 }
                 if self.covariance == ResearchCovModel::None {
                     return Err(LabError::Internal(format!(
-                        "solver='{}' requires covariance='diagonal', 'ledoit_wolf', 'sample', or 'ewma'",
+                        "solver='{}' requires covariance='diagonal', 'ledoit_wolf', 'sample', 'ewma', or 'factor_model'",
                         self.solver.as_str()
                     )));
                 }
@@ -443,9 +486,14 @@ impl ResearchOptSpec {
                         self.solver.as_str()
                     )));
                 }
-                if self.active_risk == Some(true) || self.max_active_weight.is_some() {
+                if self.active_risk == Some(true)
+                    || self.max_active_weight.is_some()
+                    || self.group_active_bound.is_some()
+                    || self.max_off_benchmark_weight.is_some()
+                    || self.max_ex_ante_te.is_some()
+                {
                     return Err(LabError::Internal(format!(
-                        "solver='{}' does not support active_risk / max_active_weight",
+                        "solver='{}' does not support active_risk / max_active_weight / group_active_bound / max_off_benchmark_weight / max_ex_ante_te",
                         self.solver.as_str()
                     )));
                 }
@@ -539,6 +587,70 @@ impl ResearchOptSpec {
                     "BookSpec.max_active_weight requires benchmark_weights to be set".into(),
                 ));
             }
+        }
+        if let Some(delta) = self.group_active_bound {
+            if !delta.is_finite() || delta < 0.0 {
+                return Err(LabError::Internal(format!(
+                    "BookSpec.group_active_bound must be finite >= 0 (got {delta})"
+                )));
+            }
+            if !self.has_group() {
+                return Err(LabError::Internal(
+                    "BookSpec.group_active_bound requires group to be set".into(),
+                ));
+            }
+        }
+        if let Some(c_off) = self.max_off_benchmark_weight {
+            if !c_off.is_finite() || c_off < 0.0 {
+                return Err(LabError::Internal(format!(
+                    "BookSpec.max_off_benchmark_weight must be finite >= 0 (got {c_off})"
+                )));
+            }
+            if !has_benchmark {
+                return Err(LabError::Internal(
+                    "BookSpec.max_off_benchmark_weight requires benchmark_weights to be set".into(),
+                ));
+            }
+        }
+        if let Some(te_max) = self.max_ex_ante_te {
+            if !te_max.is_finite() || te_max < 0.0 {
+                return Err(LabError::Internal(format!(
+                    "BookSpec.max_ex_ante_te must be finite >= 0 (got {te_max})"
+                )));
+            }
+            if self.covariance == ResearchCovModel::None {
+                return Err(LabError::Internal(
+                    "BookSpec.max_ex_ante_te requires a covariance model".into(),
+                ));
+            }
+        }
+        if let Some(lam) = self.factor_ridge_lambda
+            && (!lam.is_finite() || lam <= 0.0)
+        {
+            return Err(LabError::Internal(format!(
+                "BookSpec.factor_ridge_lambda must be finite > 0 (got {lam})"
+            )));
+        }
+        if let Some(shrink) = self.factor_shrinkage
+            && (!shrink.is_finite() || !(0.0..=1.0).contains(&shrink))
+        {
+            return Err(LabError::Internal(format!(
+                "BookSpec.factor_shrinkage must be in [0.0, 1.0] (got {shrink})"
+            )));
+        }
+        if let Some(rho) = self.admm_rho
+            && (!rho.is_finite() || rho <= 0.0)
+        {
+            return Err(LabError::Internal(format!(
+                "BookSpec.admm_rho must be finite > 0 (got {rho})"
+            )));
+        }
+        if let Some(omega) = self.admm_omega
+            && (!omega.is_finite() || !(1.0..=1.95).contains(&omega))
+        {
+            return Err(LabError::Internal(format!(
+                "BookSpec.admm_omega must be in [1.0, 1.95] (got {omega})"
+            )));
         }
 
         if let Some((lo, hi)) = self.net_bounds {

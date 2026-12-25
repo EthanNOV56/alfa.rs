@@ -15,7 +15,7 @@ name = "alfars"
 crate-type = ["rlib"]
 
 [dependencies]
-# Pure-Rust workspace facade re-exporting all 17 L0-L3 domain crates (zero PyO3/NumPy deps)
+# Pure-Rust workspace facade re-exporting all 18 L0-L3 domain crates (zero PyO3/NumPy deps)
 alfars-audit.workspace = true
 alfars-book.workspace = true
 alfars-contracts.workspace = true
@@ -27,6 +27,7 @@ alfars-executor.workspace = true
 alfars-expr.workspace = true
 alfars-finmath.workspace = true
 alfars-lab.workspace = true
+alfars-learn.workspace = true
 alfars-mine.workspace = true
 alfars-persistence.workspace = true
 alfars-portfolio.workspace = true
@@ -36,6 +37,9 @@ alfars-warehouse.workspace = true
 
 [features]
 gpu = ["alfars-executor/gpu", "alfars-lab/gpu", "alfars-distributed/gpu"]
+nn = ["alfars-learn/nn", "alfars-strat/nn", "alfars-lab/nn"]
+nn-wgpu = ["nn", "alfars-learn/nn-wgpu", "alfars-strat/nn-wgpu", "alfars-lab/nn-wgpu"]
+nn-cuda = ["nn", "alfars-learn/nn-cuda", "alfars-strat/nn-cuda", "alfars-lab/nn-cuda"]
 
 [dev-dependencies]
 criterion.workspace = true

@@ -23,10 +23,22 @@ mod error;
 pub mod execution;
 pub mod factors;
 pub mod governance;
+pub mod intraday_research;
 pub mod modeling;
 pub(crate) mod parallel;
 pub mod pipeline;
 pub mod session;
+
+/// Report compile-time optional feature availability for this `alfars-lab` build.
+#[must_use]
+pub fn compiled_features() -> std::collections::BTreeMap<&'static str, bool> {
+    std::collections::BTreeMap::from([
+        ("gpu", cfg!(feature = "gpu")),
+        ("nn", alfars_learn::nn_feature_enabled()),
+        ("nn_wgpu", cfg!(feature = "nn-wgpu")),
+        ("nn_cuda", cfg!(feature = "nn-cuda")),
+    ])
+}
 
 pub use alfars_contracts::domain_ids::distributed::DistributedResearchErrorCode;
 pub use data::{FactorPanelLineage, FactorValueProvenance, FactorValueRecord, LabDataEnv};
@@ -40,12 +52,16 @@ pub use execution::intraday::{
 pub use execution::reports::{ContractMultiplierSpec, resolve_contract_multipliers};
 pub use execution::t2_weights::{
     CommissionAndExtraRates, cn_ashare_pit_cost, cn_ashare_pit_statutory_rates, cn_cb_pit_cost,
-    resolve_commission_and_extra_rates,
+    normalize_weighted_benchmark_matrix, resolve_commission_and_extra_rates,
+    run_weighted_benchmark,
 };
 pub use factors::corr::{
     FactorCorrMatrixReport, FactorCorrMethod, FactorCorrRequest, compute_factor_corr_matrix,
 };
 pub use factors::matrix::{ChunkedFactorEvalOptions, ChunkedFactorEvalOutcome};
+pub use factors::orth_ic::{
+    BatchOrthIcReport, BatchOrthIcRequest, BatchOrthIcRow, evaluate_batch_orthogonal_ic,
+};
 pub use governance::declarative_warehouse::{
     DeclarativeAliasRecord, DeclarativeBatchOptions, DeclarativeCandidateInput,
     DeclarativeDisposition, DeclarativeFactorBatchReport, DeclarativeFactorHistory,
@@ -68,6 +84,9 @@ pub use governance::trial_ledger::{
     StrategyTrialRecord, TestUnsealRecord, TestUnsealSummary, TrialLedger, TrialLedgerConfig,
     TrialLedgerMode, TrialScopeKey, TrialSplitRole, canonical_expr_hash,
 };
+pub use intraday_research::{
+    CrossImpactResearchReport, IntradayDayOfiReport, IntradayResearchLab, IntradaySymbolOfiReport,
+};
 pub use modeling::ml_bundle::{
     BundleTransform, DesensitizedExportRequest, DesensitizedExportResult, DesensitizedImportResult,
     LabDesensitizedBundleRequest, export_desensitized_bundle, import_desensitized_predictions,
@@ -77,8 +96,9 @@ pub use modeling::ml_bundle::{
 pub use modeling::research_opt::OptTradeRow;
 pub use modeling::{
     LabelMissingKind, LabelPanelEvidence, LabelPanelWire, OnlineExpertResearchOptions,
-    OnlineExpertResearchResult, ResearchLgbmOptions, ResearchLinearOptions, StratLgbmResearch,
-    StratLinearResearch, StratLinearWindow, StratPreview, StratResearchWindow,
+    OnlineExpertResearchResult, ResearchLgbmOptions, ResearchLinearOptions, ResearchNeuralOptions,
+    StratLgbmResearch, StratLinearResearch, StratLinearWindow, StratNeuralResearch,
+    StratNeuralWindow, StratPreview, StratResearchWindow,
 };
 pub use session::gates::{
     CheckStatus, GateKind, GateReport, GateRequest, GateVerdict, PreflightCheck, PreflightReport,

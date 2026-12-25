@@ -342,8 +342,10 @@ impl PyPipeline {
                 universes: u_list,
                 factors: factor_vec,
                 external_factor_hashes,
+                learned_features: None,
                 models: models_vec,
                 blend: blend_spec,
+                direct_weights_guardrail: None,
                 optimizer_json: None,
                 execution: exec_spec,
             },
@@ -395,6 +397,11 @@ impl PyPipeline {
                 }
                 ModelSpec::OnlineExpert(oe) => {
                     d.set_item(k, Bound::new(py, PyOnlineExpertSpec { inner: oe.clone() })?)?;
+                }
+                ModelSpec::Neural(_) => {
+                    return Err(PyValueError::new_err(
+                        "ModelSpec::Neural Python wrapper is not yet wired",
+                    ));
                 }
             }
         }
@@ -479,6 +486,11 @@ impl PyPipeline {
                         ModelSpec::OnlineExpert(oe) => {
                             let poe = PyOnlineExpertSpec { inner: oe.clone() };
                             m_dict.set_item(k, poe.to_dict(py)?)?;
+                        }
+                        ModelSpec::Neural(_) => {
+                            return Err(PyValueError::new_err(
+                                "ModelSpec::Neural Python wrapper is not yet wired",
+                            ));
                         }
                     }
                 }

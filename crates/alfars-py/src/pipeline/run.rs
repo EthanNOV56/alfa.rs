@@ -62,6 +62,7 @@ fn resolve_pipeline_run_symbols(
             PipelineModelOutput::OnlineExpert(r) => {
                 alfars_lab::execution::t2_weights::resolve_symbols(guard, r.instruments()).ok()
             }
+            PipelineModelOutput::Neural(_) => None,
         })
         .collect();
     let signal_syms: Option<Vec<String>> = match &out.signal {
@@ -140,6 +141,11 @@ fn wrap_pipeline_run_outcome(
                 },
             )?
             .into_any(),
+            PipelineModelOutput::Neural(_) => {
+                return Err(PyRuntimeError::new_err(
+                    "PipelineModelOutput::Neural Python wrapper is not yet wired",
+                ));
+            }
         };
         models_out.set_item(m_name, &obj)?;
         model_py_objs.push(obj.unbind());

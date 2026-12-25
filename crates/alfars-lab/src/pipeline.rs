@@ -2,9 +2,13 @@
 //! runtime, and hoisted close-of-day live prediction (`ADR-020`).
 
 pub mod live_predict;
+pub mod neural_spec;
 pub mod runner;
 pub mod spec;
 
+pub use neural_spec::{
+    NeuralSpec, PipelineEcologicalPlan, parse_refit_cadence, validate_pipeline_ecological_roles,
+};
 pub use spec::{
     AlignedMatrixCompareResult, BlendSpec, BlendWeights, LgbmSpec, LinearSpec, ModelSpec,
     OnlineExpertPipelineSpec, PipelineSpec, TruncationAuditReport, TruncationAuditRow,

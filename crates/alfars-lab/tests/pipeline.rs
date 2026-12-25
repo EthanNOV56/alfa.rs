@@ -21,6 +21,7 @@ fn pipeline_spec_canonical_json_and_fingerprint_are_order_independent() {
         }],
         factors,
         external_factor_hashes: BTreeMap::new(),
+        learned_features: None,
         models: Some(vec![
             (
                 "ridge".into(),
@@ -49,6 +50,7 @@ fn pipeline_spec_canonical_json_and_fingerprint_are_order_independent() {
             missing_policy: "renormalize".into(),
         }),
         optimizer_json: None,
+        direct_weights_guardrail: None,
         execution: Some(ExecutionSpec::default()),
     };
 

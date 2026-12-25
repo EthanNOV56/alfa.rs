@@ -700,3 +700,109 @@ pub fn run_signal_backtest(
     base_req.weights = weights;
     run_explicit_weights(lab, &base_req)
 }
+
+/// Cross-sectionally normalize non-negative raw benchmark weights `(n_dates, n_assets)`
+/// across active masked assets into row-wise simplex weights summing to `1.0` (or `0.0`
+/// on dates with zero positive weight). Fails closed on any negative or infinite entry.
+pub fn normalize_weighted_benchmark_matrix(
+    raw_weights: &[f64],
+    mask: Option<&[bool]>,
+    n_dates: usize,
+    n_assets: usize,
+) -> Result<Vec<f64>, LabError> {
+    let cells = n_dates
+        .checked_mul(n_assets)
+        .ok_or_else(|| LabError::Internal("benchmark weights D*N overflow".into()))?;
+    if raw_weights.len() != cells {
+        return Err(LabError::Internal(format!(
+            "benchmark weights length {} != n_dates*n_assets ({cells})",
+            raw_weights.len()
+        )));
+    }
+    if let Some(m) = mask
+        && m.len() != cells
+    {
+        return Err(LabError::Internal(format!(
+            "benchmark mask length {} != n_dates*n_assets ({cells})",
+            m.len()
+        )));
+    }
+    let mut out = vec![0.0_f64; cells];
+    for t in 0..n_dates {
+        let base = t * n_assets;
+        let mut row_sum = 0.0_f64;
+        for a in 0..n_assets {
+            let idx = base + a;
+            let v = raw_weights[idx];
+            if v.is_infinite() {
+                return Err(LabError::Internal(format!(
+                    "benchmark weight at date_idx={t} asset={a} is infinite ({v})"
+                )));
+            }
+            if v.is_finite() && v < 0.0 {
+                return Err(LabError::Internal(format!(
+                    "benchmark weight at date_idx={t} asset={a} must be >= 0.0 (got {v})"
+                )));
+            }
+            let active = mask.is_none_or(|m| m[idx]);
+            if active && v.is_finite() && v > 0.0 {
+                out[idx] = v;
+                row_sum += v;
+            }
+        }
+        if row_sum > 0.0 {
+            let inv = 1.0 / row_sum;
+            for slot in &mut out[base..base + n_assets] {
+                *slot *= inv;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Execute a frictionless weighted benchmark (e.g. cap-weighted or custom-weighted)
+/// via cross-sectional normalization into `run_explicit_weights`, failing closed on
+/// negative weights while leaving equal-weight benchmarks untouched.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "weighted benchmark entry point parallels run_signal_backtest signature"
+)]
+pub fn run_weighted_benchmark(
+    lab: &mut AlfarsLab,
+    dates: Vec<TradingDate>,
+    instruments: Vec<InstrumentId>,
+    symbols: Vec<String>,
+    raw_weights: &[f64],
+    mask: Option<&[bool]>,
+    mut base_req: ExplicitWeightsRequest,
+) -> Result<ExplicitWeightsReport, LabError> {
+    let n_dates = dates.len();
+    let n_assets = instruments.len();
+    if n_dates < 2 || n_assets == 0 {
+        return Err(LabError::Internal(
+            "benchmark requires at least 2 dates and 1 instrument".into(),
+        ));
+    }
+    let last_civil = Date::try_from(dates[n_dates - 1])
+        .map_err(|_| LabError::Internal("benchmark end date out of civil Date range".into()))?;
+    check_lookahead(last_civil, base_req.research_cutoff)?;
+
+    let normalized = normalize_weighted_benchmark_matrix(raw_weights, mask, n_dates, n_assets)?;
+    base_req.dates = dates;
+    base_req.instruments = instruments;
+    base_req.symbols = symbols;
+    base_req.weights = normalized;
+    base_req.mode = ExplicitMode::LongOnly;
+    base_req.allow_cash = true;
+    base_req.cost = alfars_executor::MatrixCostDecl {
+        buy_fee: 0.0,
+        sell_fee: 0.0,
+        buy_slippage: 0.0,
+        sell_slippage: 0.0,
+    };
+    base_req.fee_schedule = alfars_executor::FeeSchedule::Constant;
+    base_req.min_commission = 0.0;
+    base_req.buy_commission_rate = Some(0.0);
+    base_req.sell_commission_rate = Some(0.0);
+    run_explicit_weights(lab, &base_req)
+}

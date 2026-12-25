@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::Sha256Hasher;
+use alfars_strat::roles::{DirectWeightsGuardrail, ModelOutputRole};
 use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::error::ArrowError;
@@ -13,7 +14,12 @@ use arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::neural_spec::NeuralSpec;
 use crate::execution::reports::{ExecutionSpec, html_escape};
+
+fn default_train_stride() -> usize {
+    1
+}
 
 // ---------------------------------------------------------------------------
 // Canonical JSON & SHA-256 fingerprinting
@@ -144,6 +150,8 @@ pub struct LinearSpec {
     pub min_feature_weight: Option<f64>,
     #[serde(default)]
     pub max_feature_weight: Option<f64>,
+    #[serde(default)]
+    pub role: ModelOutputRole,
 }
 
 impl Default for LinearSpec {
@@ -170,13 +178,14 @@ impl Default for LinearSpec {
             weights: None,
             min_feature_weight: None,
             max_feature_weight: None,
+            role: ModelOutputRole::AlphaScore,
         }
     }
 }
 
 impl LinearSpec {
     pub fn to_json_value(&self) -> Value {
-        json!({
+        let mut val = json!({
             "kind": "linear",
             "model": self.model,
             "label": self.label,
@@ -199,7 +208,13 @@ impl LinearSpec {
             "weights": self.weights,
             "min_feature_weight": self.min_feature_weight,
             "max_feature_weight": self.max_feature_weight,
-        })
+        });
+        if self.role != ModelOutputRole::AlphaScore
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("role".into(), json!(self.role.as_str()));
+        }
+        val
     }
 
     pub fn fingerprint(&self) -> String {
@@ -213,6 +228,8 @@ pub struct LgbmSpec {
     pub label: Option<String>,
     pub mask: Option<String>,
     pub cadence_days: i64,
+    #[serde(default)]
+    pub refit_cadence: Option<String>,
     pub n_estimators: i64,
     pub fit_mode: String,
     pub rolling_window_days: Option<i64>,
@@ -222,6 +239,18 @@ pub struct LgbmSpec {
     pub post_zscore: bool,
     pub include_model_text: bool,
     pub features: Option<Vec<String>>,
+    #[serde(default)]
+    pub sample_weight_expr: Option<String>,
+    #[serde(default)]
+    pub eval_frac: Option<f64>,
+    #[serde(default)]
+    pub early_stopping_rounds: Option<u32>,
+    #[serde(default = "default_train_stride")]
+    pub train_stride: usize,
+    #[serde(default)]
+    pub ndcg_truncation: Option<u32>,
+    #[serde(default)]
+    pub role: ModelOutputRole,
 }
 
 impl Default for LgbmSpec {
@@ -230,6 +259,7 @@ impl Default for LgbmSpec {
             label: None,
             mask: None,
             cadence_days: 20,
+            refit_cadence: None,
             n_estimators: 64,
             fit_mode: "expanding".to_string(),
             rolling_window_days: None,
@@ -239,13 +269,19 @@ impl Default for LgbmSpec {
             post_zscore: false,
             include_model_text: false,
             features: None,
+            sample_weight_expr: None,
+            eval_frac: None,
+            early_stopping_rounds: None,
+            train_stride: 1,
+            ndcg_truncation: None,
+            role: ModelOutputRole::AlphaScore,
         }
     }
 }
 
 impl LgbmSpec {
     pub fn to_json_value(&self) -> Value {
-        json!({
+        let mut val = json!({
             "kind": "lgbm",
             "label": self.label,
             "mask": self.mask,
@@ -259,7 +295,31 @@ impl LgbmSpec {
             "post_zscore": self.post_zscore,
             "include_model_text": self.include_model_text,
             "features": self.features,
-        })
+        });
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(ref rc) = self.refit_cadence {
+                obj.insert("refit_cadence".into(), json!(rc));
+            }
+            if let Some(ref sw) = self.sample_weight_expr {
+                obj.insert("sample_weight_expr".into(), json!(sw));
+            }
+            if let Some(ef) = self.eval_frac {
+                obj.insert("eval_frac".into(), json!(ef));
+            }
+            if let Some(es) = self.early_stopping_rounds {
+                obj.insert("early_stopping_rounds".into(), json!(es));
+            }
+            if self.train_stride != 1 {
+                obj.insert("train_stride".into(), json!(self.train_stride));
+            }
+            if let Some(k) = self.ndcg_truncation {
+                obj.insert("ndcg_truncation".into(), json!(k));
+            }
+            if self.role != ModelOutputRole::AlphaScore {
+                obj.insert("role".into(), json!(self.role.as_str()));
+            }
+        }
+        val
     }
 }
 
@@ -278,6 +338,8 @@ pub struct OnlineExpertPipelineSpec {
     pub feature_transform: String,
     pub post_zscore: bool,
     pub features: Option<Vec<String>>,
+    #[serde(default)]
+    pub role: ModelOutputRole,
 }
 
 impl Default for OnlineExpertPipelineSpec {
@@ -295,13 +357,14 @@ impl Default for OnlineExpertPipelineSpec {
             feature_transform: "cs_rank".to_string(),
             post_zscore: false,
             features: None,
+            role: ModelOutputRole::AlphaScore,
         }
     }
 }
 
 impl OnlineExpertPipelineSpec {
     pub fn to_json_value(&self) -> Value {
-        json!({
+        let mut val = json!({
             "kind": "online_expert",
             "method": self.method,
             "eta": self.eta,
@@ -315,7 +378,13 @@ impl OnlineExpertPipelineSpec {
             "feature_transform": self.feature_transform,
             "post_zscore": self.post_zscore,
             "features": self.features,
-        })
+        });
+        if self.role != ModelOutputRole::AlphaScore
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert("role".into(), json!(self.role.as_str()));
+        }
+        val
     }
 
     pub fn fingerprint(&self) -> String {
@@ -323,13 +392,14 @@ impl OnlineExpertPipelineSpec {
     }
 }
 
-/// Tagged union of declarative model specs inside `Pipeline.models`.
+/// Tagged union of declarative model specs inside `Pipeline.models` and `Pipeline.learned_features`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ModelSpec {
     Linear(LinearSpec),
     Lgbm(LgbmSpec),
     OnlineExpert(OnlineExpertPipelineSpec),
+    Neural(NeuralSpec),
 }
 
 impl ModelSpec {
@@ -338,6 +408,7 @@ impl ModelSpec {
             Self::Linear(spec) => spec.to_json_value(),
             Self::Lgbm(spec) => spec.to_json_value(),
             Self::OnlineExpert(spec) => spec.to_json_value(),
+            Self::Neural(spec) => spec.to_json_value(),
         }
     }
 
@@ -346,6 +417,7 @@ impl ModelSpec {
             Self::Linear(spec) => spec.features.as_deref(),
             Self::Lgbm(spec) => spec.features.as_deref(),
             Self::OnlineExpert(spec) => spec.features.as_deref(),
+            Self::Neural(spec) => spec.features.as_deref(),
         }
     }
 
@@ -354,6 +426,16 @@ impl ModelSpec {
             Self::Linear(spec) => spec.mask.as_deref(),
             Self::Lgbm(spec) => spec.mask.as_deref(),
             Self::OnlineExpert(spec) => spec.mask.as_deref(),
+            Self::Neural(spec) => spec.mask.as_deref(),
+        }
+    }
+
+    pub fn role(&self) -> ModelOutputRole {
+        match self {
+            Self::Linear(spec) => spec.role,
+            Self::Lgbm(spec) => spec.role,
+            Self::OnlineExpert(spec) => spec.role,
+            Self::Neural(spec) => spec.role,
         }
     }
 }
@@ -452,7 +534,7 @@ pub fn hash_external_factor_tensor(dates: &[String], symbols: &[String], values:
 }
 
 /// Pure-Rust declarative multi-stage research pipeline specification.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PipelineSpec {
     pub name: Option<String>,
     pub mask: Option<String>,
@@ -460,9 +542,13 @@ pub struct PipelineSpec {
     pub factors: Vec<(String, String)>,
     /// AF-126: Cryptographic SHA-256 digests for any external pre-computed `Factor` inputs.
     pub external_factor_hashes: BTreeMap<String, String>,
+    /// Slot 1 (`ModelOutputRole::Feature`): strictly causal learned features registered ahead of `models`.
+    pub learned_features: Option<Vec<(String, ModelSpec)>>,
     pub models: Option<Vec<(String, ModelSpec)>>,
     pub blend: Option<BlendSpec>,
     pub optimizer_json: Option<Value>,
+    /// Slot 3 (`ModelOutputRole::DirectWeights`): optional risk/tradability guardrail overriding defaults.
+    pub direct_weights_guardrail: Option<DirectWeightsGuardrail>,
     pub execution: Option<ExecutionSpec>,
 }
 
@@ -522,9 +608,19 @@ impl PipelineSpec {
                 json!(self.external_factor_hashes),
             );
         }
+        if let Some(ref lf) = self.learned_features {
+            let mut m = Map::new();
+            for (k, v) in lf {
+                m.insert(k.clone(), v.to_json_value());
+            }
+            root.insert("learned_features".into(), Value::Object(m));
+        }
         root.insert("models".into(), models_val);
         root.insert("blend".into(), blend_val);
         root.insert("optimizer".into(), opt_val);
+        if let Some(ref guard) = self.direct_weights_guardrail {
+            root.insert("direct_weights_guardrail".into(), json!(guard));
+        }
         root.insert("execution".into(), exec_val);
         Value::Object(root)
     }
@@ -1058,6 +1154,7 @@ mod tests {
             }],
             factors,
             external_factor_hashes: BTreeMap::new(),
+            learned_features: None,
             models: Some(vec![
                 (
                     "ridge".into(),
@@ -1086,6 +1183,7 @@ mod tests {
                 missing_policy: "renormalize".into(),
             }),
             optimizer_json: None,
+            direct_weights_guardrail: None,
             execution: Some(ExecutionSpec::default()),
         };
 

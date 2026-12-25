@@ -18,7 +18,8 @@ use crate::error::LabError;
 use crate::execution::t2_weights::{ExplicitWeightsReport, resolve_symbols};
 use crate::modeling::research_opt::{ResearchOptResult, ResearchSignalInput};
 use crate::modeling::{
-    OnlineExpertResearchResult, StratLgbmResearch, StratLinearResearch, StratPreview,
+    OnlineExpertResearchResult, StratLgbmResearch, StratLinearResearch, StratNeuralResearch,
+    StratPreview,
 };
 use crate::pipeline::live_predict::UnknownInitialPolicy;
 use crate::pipeline::spec::{BlendSpec, BlendWeights, TruncationAuditReport};
@@ -34,6 +35,7 @@ pub enum PipelineModelOutput {
     Linear(Box<StratLinearResearch>),
     Lgbm(Box<StratLgbmResearch>),
     OnlineExpert(Box<OnlineExpertResearchResult>),
+    Neural(Box<StratNeuralResearch>),
 }
 
 impl PipelineModelOutput {
@@ -44,6 +46,7 @@ impl PipelineModelOutput {
             Self::Linear(r) => r.to_factor_record(name, false),
             Self::Lgbm(r) => r.to_factor_record(name, false),
             Self::OnlineExpert(r) => r.to_factor_record(name),
+            Self::Neural(r) => r.to_factor_record(name, false),
         }
     }
 
@@ -114,6 +117,35 @@ impl PipelineModelOutput {
             Self::OnlineExpert(oe) => {
                 let rec = oe.to_factor_record(None)?;
                 factor_record_to_research_signal_input(lab, &rec)
+            }
+            Self::Neural(neural) => {
+                let s = &neural.baseline().signal;
+                let vals = neural.values().to_vec();
+                let miss = neural.missing();
+                let mask: Vec<bool> = vals
+                    .iter()
+                    .zip(miss)
+                    .map(|(v, m)| m.is_none() && v.is_finite())
+                    .collect();
+                let outside: Vec<bool> = miss
+                    .iter()
+                    .map(|m| matches!(m, Some(MissingReason::NotInUniverse)))
+                    .collect();
+                let symbols = resolve_symbols(lab, &s.instruments).unwrap_or_else(|_| {
+                    s.instruments
+                        .iter()
+                        .map(|id| id.as_u64().to_string())
+                        .collect()
+                });
+                Ok(ResearchSignalInput {
+                    dates: s.rows.clone(),
+                    instruments: s.instruments.clone(),
+                    symbols,
+                    values: vals,
+                    valid_mask: mask,
+                    outside_participation: Some(outside),
+                    lag_sessions: neural.baseline().lag_sessions,
+                })
             }
         }
     }

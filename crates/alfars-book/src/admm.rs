@@ -62,6 +62,9 @@ pub struct AdmmConfig {
     /// Delegate automatically to Clarabel [`solve_research_qp`] when the problem uses unsupported
     /// cones/constraints or when ADMM residuals exceed tolerance at `max_iter` (default `true`).
     pub fallback_to_clarabel: bool,
+    /// Optional initial penalty parameter $\rho_1 > 0$ overriding the diagonal-median heuristic.
+    #[serde(default)]
+    pub initial_rho: Option<f64>,
 }
 
 impl Default for AdmmConfig {
@@ -75,6 +78,7 @@ impl Default for AdmmConfig {
             te_tol: 1e-3,
             max_te_bisection_steps: 10,
             fallback_to_clarabel: true,
+            initial_rho: None,
         }
     }
 }
@@ -126,6 +130,13 @@ impl AdmmConfig {
                     reason: "AdmmConfig max_te_bisection_steps must be >= 1".into(),
                 });
             }
+        }
+        if let Some(rho) = self.initial_rho
+            && (!rho.is_finite() || rho <= 0.0)
+        {
+            return Err(FeasibilityError::Declaration {
+                reason: format!("AdmmConfig initial_rho must be finite and > 0, got {rho}"),
+            });
         }
         Ok(())
     }
@@ -437,11 +448,16 @@ fn run_woodbury_admm_core(
         && ws.z3.iter().all(|v| v.is_finite())
         && ws.dual3.iter().all(|v| v.is_finite());
 
-    let mut rho1 = if let Some(med) = median_positive(&d_q) {
-        (2.0 * med).clamp(1e-2, 1e4)
-    } else {
-        (c_inf_raw * inv_s_obj).max(1.0).clamp(1e-2, 1e4)
-    };
+    let mut rho1 = cfg
+        .initial_rho
+        .map(|r| r.clamp(1e-4, 1e6))
+        .unwrap_or_else(|| {
+            if let Some(med) = median_positive(&d_q) {
+                (2.0 * med).clamp(1e-2, 1e4)
+            } else {
+                (c_inf_raw * inv_s_obj).max(1.0).clamp(1e-2, 1e4)
+            }
+        });
     let mut rho3 = if has_l1 { rho1 } else { 0.0 };
     let mut rho2 = if m > 0 { 25.0 * rho1 } else { 0.0 };
 

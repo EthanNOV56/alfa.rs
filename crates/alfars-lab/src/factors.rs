@@ -6,5 +6,6 @@ pub mod cache;
 pub mod corr;
 pub mod library;
 pub mod matrix;
+pub mod orth_ic;
 pub mod postprocess;
 pub(crate) mod postprocess_kernel;

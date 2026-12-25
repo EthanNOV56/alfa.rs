@@ -58,7 +58,11 @@ impl SubspaceProjectionLayer {
 
     /// Project a single-date packed `(n_t, D)` matrix against its `(n_t, r_t)` orthonormal basis `Q_t`.
     #[must_use]
-    pub fn project_packed_2d(x: Tensor<2>, q_t: &Tensor<2>) -> Tensor<2> {
+    #[allow(
+        dead_code,
+        reason = "internal helper retained for packed single-date projection tests"
+    )]
+    pub(crate) fn project_packed_2d(x: Tensor<2>, q_t: &Tensor<2>) -> Tensor<2> {
         let [_, r] = q_t.dims();
         if r == 0 {
             return x;

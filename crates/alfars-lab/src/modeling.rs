@@ -5,6 +5,7 @@ pub mod label;
 pub mod lgbm;
 pub mod linear;
 pub mod ml_bundle;
+pub mod neural;
 pub mod online;
 pub mod preview;
 pub mod research_opt;
@@ -18,6 +19,7 @@ pub use linear::{
     ResearchLinearOptions, StratLinearResearch, StratLinearWindow, research_linear,
     research_linear_live_row,
 };
+pub use neural::{ResearchNeuralOptions, StratNeuralResearch, StratNeuralWindow, research_neural};
 pub use online::{
     OnlineExpertResearchOptions, OnlineExpertResearchResult, research_online,
     research_online_live_row,

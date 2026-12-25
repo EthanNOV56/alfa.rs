@@ -1,6 +1,7 @@
 //! Decoupled research portfolio optimization (`BookSpec`, `OptResult`) and
 //! closed-loop drifted-weight account backtesting (`AF-021..025`).
 
+pub(crate) mod cov_dispatch;
 mod runner;
 mod solve;
 mod spec;

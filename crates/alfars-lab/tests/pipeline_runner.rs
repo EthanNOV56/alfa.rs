@@ -125,6 +125,7 @@ fn make_demo_pipeline_spec() -> (PipelineSpec, PipelineBookConfig) {
             ),
         ],
         external_factor_hashes: BTreeMap::new(),
+        learned_features: None,
         models: Some(vec![(
             "ridge".into(),
             ModelSpec::Linear(LinearSpec {
@@ -137,6 +138,7 @@ fn make_demo_pipeline_spec() -> (PipelineSpec, PipelineBookConfig) {
         )]),
         blend: None,
         optimizer_json: None,
+        direct_weights_guardrail: None,
         execution: Some(ExecutionSpec {
             tier: "t2".into(),
             sizing: Some("nav".into()),

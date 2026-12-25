@@ -16,13 +16,15 @@ use alfars_executor::{
 use alfars_risk::cov::masked::count_finite_returns_in_window;
 use rayon::prelude::*;
 
+use super::cov_dispatch::SectionAdmmWarmStart;
 use super::solve::{
     PreparedOptContext, SingleDateSolveOutput, compute_row_group_max, prepare_opt_context,
     solve_single_date,
 };
 use super::spec::{
     ClosedLoopBacktestResult, OptDiagnostics, OptSummary, ResearchCovModel, ResearchOptExtras,
-    ResearchOptResult, ResearchOptSpec, ResearchSignalInput, parse_rebalance_anchor_date,
+    ResearchOptResult, ResearchOptSolver, ResearchOptSpec, ResearchSignalInput,
+    parse_rebalance_anchor_date,
 };
 use crate::Sha256Hasher;
 use crate::error::LabError;
@@ -464,6 +466,7 @@ pub fn run_research_opt(
         Vec::new()
     };
     let can_parallelize_rebalances = !use_drift_trigger
+        && spec.solver != ResearchOptSolver::Admm
         && rebalance_dates.len() >= 2
         && spec.turnover_l1 == 0.0
         && spec.turnover_l2 == 0.0
@@ -508,6 +511,7 @@ pub fn run_research_opt(
                                 None,
                                 None,
                                 allow_cov_warmup,
+                                None,
                             )?;
                             Ok((t, sol))
                         })
@@ -526,6 +530,7 @@ pub fn run_research_opt(
             Vec::new()
         };
 
+    let mut admm_ws = SectionAdmmWarmStart::default();
     for t in start_idx..=end_idx {
         let d = signal
             .dates
@@ -553,6 +558,7 @@ pub fn run_research_opt(
                         None,
                         None,
                         allow_cov_warmup,
+                        (spec.solver == ResearchOptSolver::Admm).then_some(&mut admm_ws),
                     )?
                 };
                 if matches!(sol.status.as_str(), "skipped_no_signal" | "warmup_cov") {
@@ -604,6 +610,7 @@ pub fn run_research_opt(
                     None,
                     None,
                     allow_cov_warmup,
+                    (spec.solver == ResearchOptSolver::Admm).then_some(&mut admm_ws),
                 )?;
                 if matches!(
                     sol.status.as_str(),
@@ -841,6 +848,7 @@ pub fn run_closed_loop_opt_backtest(
     let mut has_rebalanced = false;
     let mut days_since_rebalance: usize = 0;
     let mut prev_eligible = vec![false; n_assets];
+    let mut cl_admm_ws = SectionAdmmWarmStart::default();
 
     let mut decide = |local_t: usize,
                       h_prev: &[f64],
@@ -892,6 +900,7 @@ pub fn run_closed_loop_opt_backtest(
             Some(can_buy),
             Some(can_sell),
             true,
+            (spec.solver == ResearchOptSolver::Admm).then_some(&mut cl_admm_ws),
         )
         .map_err(|e| alfars_executor::ExecError::Internal(format!("{e:?}")))?;
         if !use_drift_trigger

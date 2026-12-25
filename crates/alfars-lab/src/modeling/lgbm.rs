@@ -7,16 +7,20 @@ use rayon::prelude::*;
 
 use alfars_contracts::market::missing::MissingReason;
 use alfars_core::time::{Date, DateRange, TradingDate};
+use alfars_learn::{
+    RefitCadence, ResearchLgbmFitInput, build_walkforward_schedule_with_cadence,
+    fit_predict_research_ext, is_ranking_objective,
+};
 use alfars_strat::{
     FeatureTransformKind, FitMode, ImputePolicy, LiveRefitMode, PreviewMethod, ResearchLgbmParams,
-    StratError, WalkForwardBounds, WalkForwardWindow, build_walkforward_schedule,
-    fit_predict_research, post_zscore_plane, prepare_feature_matrix,
+    StratError, WalkForwardBounds, WalkForwardWindow, post_zscore_plane, prepare_feature_matrix,
     resolve_lgbm_monotone_constraints, resolve_live_refit_train_window,
     resolve_walkforward_windows, transform_and_impute_cs_row,
 };
 
 use crate::data::factor_record::FactorValueRecord;
 use crate::error::LabError;
+use crate::factors::matrix::eval_lagged_expr_aligned;
 use crate::factors::postprocess::resolve_strat_mask;
 use crate::modeling::label::{LabelPanelEvidence, evaluate_research_label, factor_panel_views};
 use crate::modeling::preview::{StratPreview, preview_strat_ext_allow_single};
@@ -269,13 +273,14 @@ impl StratLgbmResearch {
     }
 }
 
-/// Configurable walk-forward LightGBM options (`AF-015`..`AF-133`).
+/// Configurable walk-forward LightGBM options (`AF-015`..`AF-133`, extended ArborSum `0.2.1`).
 #[derive(Debug, Clone)]
 pub struct ResearchLgbmOptions {
     pub label: Option<String>,
     pub mask_expr: Option<String>,
     pub fit_mode: FitMode,
     pub rolling_window_days: Option<usize>,
+    pub refit_cadence: Option<RefitCadence>,
     pub purge_gap: Option<usize>,
     pub lgbm_params: BTreeMap<String, String>,
     pub feature_transform: FeatureTransformKind,
@@ -284,6 +289,11 @@ pub struct ResearchLgbmOptions {
     pub max_threads: Option<usize>,
     pub feature_names: Option<Vec<String>>,
     pub monotone_constraints: Option<BTreeMap<String, i8>>,
+    pub sample_weight_expr: Option<String>,
+    pub eval_frac: Option<f64>,
+    pub early_stopping_rounds: Option<u32>,
+    pub train_stride: usize,
+    pub ndcg_truncation: Option<u32>,
 }
 
 impl Default for ResearchLgbmOptions {
@@ -293,6 +303,7 @@ impl Default for ResearchLgbmOptions {
             mask_expr: None,
             fit_mode: FitMode::Expanding,
             rolling_window_days: None,
+            refit_cadence: None,
             purge_gap: None,
             lgbm_params: BTreeMap::new(),
             feature_transform: FeatureTransformKind::None,
@@ -301,8 +312,157 @@ impl Default for ResearchLgbmOptions {
             max_threads: None,
             feature_names: None,
             monotone_constraints: None,
+            sample_weight_expr: None,
+            eval_frac: None,
+            early_stopping_rounds: None,
+            train_stride: 1,
+            ndcg_truncation: None,
         }
     }
+}
+
+struct AssembledLgbmBlock {
+    features: Vec<f64>,
+    labels: Vec<f32>,
+    weights: Option<Vec<f64>>,
+    groups: Option<Vec<u32>>,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "assembling a purged training or validation block requires panel slices, date range, and ranking/weight flags"
+)]
+fn assemble_lgbm_date_range(
+    x_all: &[f64],
+    cell_missing: &[Option<MissingReason>],
+    label_vals: &[Option<f64>],
+    sample_weights_plane: Option<&[f64]>,
+    date_start: usize,
+    date_end: usize,
+    assets: usize,
+    features: usize,
+    is_ranking: bool,
+    ctx_label: &str,
+) -> Result<AssembledLgbmBlock, LabError> {
+    let mut out_x = Vec::new();
+    let mut out_y = Vec::new();
+    let mut out_w: Option<Vec<f64>> = sample_weights_plane.map(|_| Vec::new());
+    let mut out_g: Option<Vec<u32>> = is_ranking.then(Vec::new);
+
+    for t in date_start..=date_end {
+        let row_start = t * assets;
+        let mut row_cells: Vec<(usize, f32, f64)> = Vec::new();
+        for a in 0..assets {
+            let cell = row_start + a;
+            if cell_missing[cell].is_some() {
+                continue;
+            }
+            let Some(target) = label_vals[cell].filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let target_f32 = target as f32;
+            if !target_f32.is_finite() {
+                return Err(invalid(format!(
+                    "LightGBM {ctx_label} label is outside finite f32 range"
+                )));
+            }
+            let w_val = if let Some(wp) = sample_weights_plane {
+                let raw_w = wp[cell];
+                if !raw_w.is_finite() || raw_w < 0.0 {
+                    return Err(invalid(format!(
+                        "LightGBM {ctx_label} sample_weight at date_idx={t} asset={a} must be finite >= 0 (got {raw_w})"
+                    )));
+                }
+                raw_w
+            } else {
+                1.0
+            };
+            row_cells.push((cell, target_f32, w_val));
+        }
+        if row_cells.is_empty() {
+            continue;
+        }
+        let group_count = u32::try_from(row_cells.len())
+            .map_err(|_| invalid(format!("LightGBM {ctx_label} group size exceeds u32")))?;
+        // For ranking objectives, ArborSum requires query-uniform weights per date group.
+        let group_mean_w = if is_ranking && sample_weights_plane.is_some() {
+            row_cells.iter().map(|&(_, _, w)| w).sum::<f64>() / (row_cells.len() as f64)
+        } else {
+            1.0
+        };
+        for &(cell, target_f32, w_val) in &row_cells {
+            let off = cell * features;
+            out_x.extend_from_slice(&x_all[off..off + features]);
+            out_y.push(target_f32);
+            if let Some(ref mut wv) = out_w {
+                wv.push(if is_ranking { group_mean_w } else { w_val });
+            }
+        }
+        if let Some(ref mut gv) = out_g {
+            gv.push(group_count);
+        }
+    }
+
+    if out_y.is_empty() {
+        return Err(invalid(format!(
+            "LightGBM {ctx_label} window has no measured rows"
+        )));
+    }
+    Ok(AssembledLgbmBlock {
+        features: out_x,
+        labels: out_y,
+        weights: out_w,
+        groups: out_g,
+    })
+}
+
+struct PurgedDateSplit {
+    fit_start: usize,
+    fit_end: usize,
+    eval_span: Option<(usize, usize)>,
+}
+
+fn split_purged_train_eval_dates(
+    tr_s: usize,
+    tr_e: usize,
+    eval_frac: Option<f64>,
+    effective_purge: usize,
+) -> Result<PurgedDateSplit, LabError> {
+    let Some(ef) = eval_frac else {
+        return Ok(PurgedDateSplit {
+            fit_start: tr_s,
+            fit_end: tr_e,
+            eval_span: None,
+        });
+    };
+    if !ef.is_finite() || ef <= 0.0 || ef >= 1.0 {
+        return Err(invalid(format!(
+            "LightGBM eval_frac must be finite in (0.0, 1.0) (got {ef})"
+        )));
+    }
+    let total_days = tr_e.saturating_sub(tr_s) + 1;
+    let eval_days = ((total_days as f64) * ef).round() as usize;
+    let eval_days = eval_days.max(1);
+    let eval_s = tr_e
+        .checked_add(1)
+        .and_then(|end_excl| end_excl.checked_sub(eval_days))
+        .ok_or_else(|| invalid("LightGBM eval_frac split index underflow"))?;
+    let purge_span = effective_purge.saturating_add(1);
+    let Some(fit_e) = eval_s.checked_sub(purge_span) else {
+        return Err(invalid(format!(
+            "LightGBM eval_frac={ef} with purge_gap={effective_purge} leaves no training dates"
+        )));
+    };
+    if fit_e < tr_s {
+        return Err(invalid(format!(
+            "LightGBM eval_frac={ef} with purge_gap={effective_purge} leaves no training dates in [{tr_s}..={tr_e}]"
+        )));
+    }
+    Ok(PurgedDateSplit {
+        fit_start: tr_s,
+        fit_end: fit_e,
+        eval_span: Some((eval_s, tr_e)),
+    })
 }
 
 fn resolve_lgbm_feature_names(
@@ -393,11 +553,30 @@ pub fn research_lgbm_with_options(
     if cadence_days == 0 || n_estimators == 0 {
         return Err(invalid("LightGBM cadence and tree count must be positive"));
     }
+    if options.train_stride == 0 {
+        return Err(invalid("LightGBM train_stride must be >= 1"));
+    }
+    if let Some(ef) = options.eval_frac
+        && (!ef.is_finite() || ef <= 0.0 || ef >= 1.0)
+    {
+        return Err(invalid(format!(
+            "LightGBM eval_frac must be finite in (0.0, 1.0) (got {ef})"
+        )));
+    }
     let mut lgbm_params = ResearchLgbmParams::defaults(n_estimators);
     lgbm_params.include_model_text = options.include_model_text;
     lgbm_params
         .apply_overrides(&options.lgbm_params)
         .map_err(LabError::from)?;
+    if let Some(es) = options.early_stopping_rounds {
+        lgbm_params.early_stopping_rounds = Some(es);
+    }
+    if options.train_stride > 1 {
+        lgbm_params.train_stride = options.train_stride;
+    }
+    if let Some(ndcg_k) = options.ndcg_truncation {
+        lgbm_params.ndcg_truncation = Some(ndcg_k);
+    }
     let explicit_lgbm_threads = options.lgbm_params.contains_key("num_threads");
 
     let first = *factors
@@ -529,16 +708,32 @@ pub fn research_lgbm_with_options(
         data_budget as u64,
     )?;
     let effective_purge = evaluated_label.effective_purge_sessions;
-    let schedule = build_walkforward_schedule(
+    let eff_cadence = options
+        .refit_cadence
+        .unwrap_or(RefitCadence::TradingDays(cadence_days));
+    let schedule = build_walkforward_schedule_with_cadence(
+        &dates,
         fit_start,
         inference_start,
         inference_end,
-        cadence_days,
+        eff_cadence,
         options.fit_mode,
         options.rolling_window_days,
         effective_purge,
     )
     .map_err(LabError::from)?;
+
+    let sample_weight_plane: Option<Vec<f64>> = match options.sample_weight_expr.as_deref() {
+        Some(expr) if !expr.trim().is_empty() => Some(eval_lagged_expr_aligned(
+            lab,
+            &dates,
+            first.instruments(),
+            expr,
+            data_budget as u64,
+            options.max_threads.or_else(|| lab.budget_max_threads()),
+        )?),
+        _ => None,
+    };
 
     let panel_views = factor_panel_views(factors);
     let (x_all, cell_missing) = prepare_feature_matrix(
@@ -549,6 +744,9 @@ pub fn research_lgbm_with_options(
     )
     .map_err(LabError::Strat)?;
     let label_vals = &evaluated_label.evidence.panel.values;
+    let is_ranking = is_ranking_objective(&lgbm_params.objective);
+    let eval_frac = options.eval_frac;
+    let train_stride = lgbm_params.train_stride;
 
     let requested_threads = options.max_threads.or_else(|| lab.budget_max_threads());
     let workers = Workers::resolve(requested_threads, true)?;
@@ -580,46 +778,60 @@ pub fn research_lgbm_with_options(
         ),
         LabError,
     > {
-        let tr_cell_start = tr_s * assets;
-        let tr_cell_end = (tr_e + 1) * assets;
-        let active_tr_rows = (tr_cell_start..tr_cell_end)
-            .filter(|&cell| {
-                cell_missing[cell].is_none() && label_vals[cell].is_some_and(|v| v.is_finite())
-            })
-            .count();
-        if active_tr_rows == 0 {
-            return Err(invalid("LightGBM window has no measured training rows"));
-        }
-        let mut x_tr = Vec::with_capacity(active_tr_rows * features);
-        let mut y_tr = Vec::with_capacity(active_tr_rows);
-        for cell in tr_cell_start..tr_cell_end {
-            if cell_missing[cell].is_some() {
-                continue;
-            }
-            let Some(target) = label_vals[cell].filter(|v| v.is_finite()) else {
-                continue;
-            };
-            let target = target as f32;
-            if !target.is_finite() {
-                return Err(invalid("LightGBM label is outside finite f32 range"));
-            }
-            let off = cell * features;
-            x_tr.extend_from_slice(&x_all[off..off + features]);
-            y_tr.push(target);
-        }
-        if y_tr.is_empty() {
-            return Err(invalid("LightGBM window has no measured training rows"));
-        }
+        let PurgedDateSplit {
+            fit_start: fit_s,
+            fit_end: fit_e,
+            eval_span,
+        } = split_purged_train_eval_dates(tr_s, tr_e, eval_frac, effective_purge)?;
+        let train_blk = assemble_lgbm_date_range(
+            &x_all,
+            &cell_missing,
+            label_vals,
+            sample_weight_plane.as_deref(),
+            fit_s,
+            fit_e,
+            assets,
+            features,
+            is_ranking,
+            "training",
+        )?;
+        let eval_blk = match eval_span {
+            Some((ev_s, ev_e)) => Some(assemble_lgbm_date_range(
+                &x_all,
+                &cell_missing,
+                label_vals,
+                sample_weight_plane.as_deref(),
+                ev_s,
+                ev_e,
+                assets,
+                features,
+                is_ranking,
+                "eval_set",
+            )?),
+            None => None,
+        };
         let inf_slice = &x_all[inf_s * assets * features..(inf_e + 1) * assets * features];
         let fit_slice = if w_idx == 0 {
             Some(fit_slice_for_w0)
         } else {
             None
         };
-        let fitted =
-            fit_predict_research(&lgbm_params, &x_tr, &y_tr, inf_slice, fit_slice, features)
-                .map_err(LabError::from)?;
-        Ok((tr_s, tr_e, inf_s, inf_e, y_tr.len(), fitted))
+        let fit_input = ResearchLgbmFitInput {
+            training_features: &train_blk.features,
+            labels: &train_blk.labels,
+            inference_features: inf_slice,
+            fitted_features: fit_slice,
+            feature_count: features,
+            sample_weights: train_blk.weights.as_deref(),
+            groups: train_blk.groups.as_deref(),
+            eval_features: eval_blk.as_ref().map(|b| b.features.as_slice()),
+            eval_labels: eval_blk.as_ref().map(|b| b.labels.as_slice()),
+            eval_sample_weights: eval_blk.as_ref().and_then(|b| b.weights.as_deref()),
+            eval_groups: eval_blk.as_ref().and_then(|b| b.groups.as_deref()),
+            train_stride,
+        };
+        let fitted = fit_predict_research_ext(&lgbm_params, &fit_input).map_err(LabError::from)?;
+        Ok((tr_s, tr_e, inf_s, inf_e, train_blk.labels.len(), fitted))
     };
 
     let window_outputs: Vec<_> = if window_workers > 1 {
@@ -790,6 +1002,15 @@ pub fn research_lgbm_live_row(
     lgbm_params
         .apply_overrides(&options.lgbm_params)
         .map_err(LabError::from)?;
+    if let Some(es) = options.early_stopping_rounds {
+        lgbm_params.early_stopping_rounds = Some(es);
+    }
+    if options.train_stride > 1 {
+        lgbm_params.train_stride = options.train_stride;
+    }
+    if let Some(ndcg_k) = options.ndcg_truncation {
+        lgbm_params.ndcg_truncation = Some(ndcg_k);
+    }
     let resolved_feature_names =
         resolve_lgbm_feature_names(factors, options.feature_names.as_deref());
     lgbm_params.monotone_constraints = resolve_lgbm_monotone_constraints(
@@ -841,6 +1062,18 @@ pub fn research_lgbm_live_row(
     )
     .map_err(LabError::from)?;
 
+    let sample_weight_plane: Option<Vec<f64>> = match options.sample_weight_expr.as_deref() {
+        Some(expr) if !expr.trim().is_empty() => Some(eval_lagged_expr_aligned(
+            lab,
+            &dates,
+            first.instruments(),
+            expr,
+            data_budget,
+            options.max_threads.or_else(|| lab.budget_max_threads()),
+        )?),
+        _ => None,
+    };
+
     let panel_views = factor_panel_views(factors);
     let (x_all, cell_missing) = prepare_feature_matrix(
         &panel_views,
@@ -850,41 +1083,39 @@ pub fn research_lgbm_live_row(
     )
     .map_err(LabError::Strat)?;
     let label_vals = &evaluated_label.evidence.panel.values;
-
-    let tr_cell_start = tr_s * assets;
-    let tr_cell_end = (tr_e + 1) * assets;
-    let active_tr_rows = (tr_cell_start..tr_cell_end)
-        .filter(|&cell| {
-            cell_missing[cell].is_none() && label_vals[cell].is_some_and(|v| v.is_finite())
-        })
-        .count();
-    if active_tr_rows == 0 {
-        return Err(invalid(
-            "LightGBM live window has no measured training rows",
-        ));
-    }
-    let mut x_tr = Vec::with_capacity(active_tr_rows * features);
-    let mut y_tr = Vec::with_capacity(active_tr_rows);
-    for cell in tr_cell_start..tr_cell_end {
-        if cell_missing[cell].is_some() {
-            continue;
-        }
-        let Some(target) = label_vals[cell].filter(|v| v.is_finite()) else {
-            continue;
-        };
-        let target = target as f32;
-        if !target.is_finite() {
-            return Err(invalid("LightGBM label is outside finite f32 range"));
-        }
-        let off = cell * features;
-        x_tr.extend_from_slice(&x_all[off..off + features]);
-        y_tr.push(target);
-    }
-    if y_tr.is_empty() {
-        return Err(invalid(
-            "LightGBM live window has no measured training rows",
-        ));
-    }
+    let is_ranking = is_ranking_objective(&lgbm_params.objective);
+    let PurgedDateSplit {
+        fit_start: fit_s,
+        fit_end: fit_e,
+        eval_span,
+    } = split_purged_train_eval_dates(tr_s, tr_e, options.eval_frac, effective_purge)?;
+    let train_blk = assemble_lgbm_date_range(
+        &x_all,
+        &cell_missing,
+        label_vals,
+        sample_weight_plane.as_deref(),
+        fit_s,
+        fit_e,
+        assets,
+        features,
+        is_ranking,
+        "live training",
+    )?;
+    let eval_blk = match eval_span {
+        Some((ev_s, ev_e)) => Some(assemble_lgbm_date_range(
+            &x_all,
+            &cell_missing,
+            label_vals,
+            sample_weight_plane.as_deref(),
+            ev_s,
+            ev_e,
+            assets,
+            features,
+            is_ranking,
+            "live eval_set",
+        )?),
+        None => None,
+    };
 
     let transformed: Vec<Vec<f64>> = raw_as_of_features
         .iter()
@@ -906,8 +1137,21 @@ pub fn research_lgbm_live_row(
         }
     }
 
-    let fitted = fit_predict_research(&lgbm_params, &x_tr, &y_tr, &x_live, None, features)
-        .map_err(LabError::from)?;
+    let fit_input = ResearchLgbmFitInput {
+        training_features: &train_blk.features,
+        labels: &train_blk.labels,
+        inference_features: &x_live,
+        fitted_features: None,
+        feature_count: features,
+        sample_weights: train_blk.weights.as_deref(),
+        groups: train_blk.groups.as_deref(),
+        eval_features: eval_blk.as_ref().map(|b| b.features.as_slice()),
+        eval_labels: eval_blk.as_ref().map(|b| b.labels.as_slice()),
+        eval_sample_weights: eval_blk.as_ref().and_then(|b| b.weights.as_deref()),
+        eval_groups: eval_blk.as_ref().and_then(|b| b.groups.as_deref()),
+        train_stride: lgbm_params.train_stride,
+    };
+    let fitted = fit_predict_research_ext(&lgbm_params, &fit_input).map_err(LabError::from)?;
 
     let mut out = vec![f64::NAN; n_live];
     for a in 0..n_live {

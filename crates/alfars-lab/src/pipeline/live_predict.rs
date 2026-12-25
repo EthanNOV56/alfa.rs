@@ -16,18 +16,18 @@ use alfars_book::prep::{
     min_feasible_turnover, pinned_disqualified_weight, prepare_section, transform_alpha,
 };
 use alfars_book::{
-    KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
-    solve_research_qp, solve_risk_budget,
+    KktSolveParams, ResearchQpMode, ResearchQpProblem, solve_kkt_section, solve_risk_budget,
 };
 use alfars_core::time::{Date, Timestamp, TradingDate};
-use alfars_risk::cov::masked::{
-    MaskedCovarianceEstimate, count_finite_returns_in_window, estimate_masked_covariance,
-    estimate_masked_covariance_factorized, expand_to_dense,
-};
+use alfars_risk::cov::masked::count_finite_returns_in_window;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LabError;
 use crate::execution::t2_weights::format_ymd;
+use crate::modeling::research_opt::cov_dispatch::{
+    OptCovEstimate, estimate_opt_covariance_for_date, expand_opt_cov_to_dense,
+    solve_qp_or_admm_section,
+};
 use crate::modeling::research_opt::{
     ResearchCovModel, ResearchOptSolver, ResearchOptSpec, RiskBudgetsSpec, is_rebalance_day,
     remap_canonical_1d, resolve_rebalance_anchor_from_dates,
@@ -374,31 +374,26 @@ pub fn solve_live_opt_step_with_extras(
                 eligible_mask: elig,
             });
         }
-        let Some(rets) = returns_history else {
-            return Ok(LiveOptOutcome {
-                weights: h_prev,
-                solver_status: "warmup_cov".to_string(),
-                is_rebalance_day: is_reb,
-                eligible_mask: elig,
-            });
-        };
-        let cov_out = match spec
-            .covariance
-            .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
-        {
-            None => MaskedCovarianceEstimate::Warmup("covariance model is none".into()),
-            Some(method) => estimate_masked_covariance(
-                method,
-                rets,
-                n,
-                cov_win_start..cov_win_end,
-                &elig_idx,
-                eff_min_obs,
-            )
-            .map_err(|e| LabError::Internal(format!("live ERC/RiskBudget cov: {e}")))?,
-        };
+        let group_elig: Option<Vec<i64>> = group_ids.map(|g| {
+            elig_idx
+                .iter()
+                .map(|&i| g.get(i).copied().unwrap_or(-1))
+                .collect()
+        });
+        let cov_out = estimate_opt_covariance_for_date(
+            spec,
+            returns_history,
+            n,
+            cov_win_start..cov_win_end,
+            &elig_idx,
+            eff_min_obs,
+            None,
+            0,
+            group_elig.as_deref(),
+            false,
+        )?;
         let cov_dense = match cov_out {
-            MaskedCovarianceEstimate::Warmup(_) => {
+            OptCovEstimate::Warmup(_) => {
                 return Ok(LiveOptOutcome {
                     weights: h_prev,
                     solver_status: "warmup_cov".to_string(),
@@ -406,8 +401,9 @@ pub fn solve_live_opt_step_with_extras(
                     eligible_mask: elig,
                 });
             }
-            est => expand_to_dense(est, n_elig)
-                .map_err(|e| LabError::Internal(format!("live ERC/RiskBudget cov expand: {e}")))?,
+            est => expand_opt_cov_to_dense(est, n_elig)?.ok_or_else(|| {
+                LabError::Internal("live ERC/RiskBudget covariance resolved to none".into())
+            })?,
         };
         let budgets: Vec<f64> = if spec.solver == ResearchOptSolver::Erc {
             vec![1.0 / (n_elig as f64); n_elig]
@@ -637,58 +633,7 @@ pub fn solve_live_opt_step_with_extras(
             })?;
             (w, "solved".to_string())
         }
-        ResearchOptSolver::Qp => {
-            let cov_est = match spec
-                .covariance
-                .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
-            {
-                None => None,
-                Some(method) => {
-                    let Some(rets) = returns_history else {
-                        return Ok(LiveOptOutcome {
-                            weights: h_prev,
-                            solver_status: "warmup_cov".to_string(),
-                            is_rebalance_day: is_reb,
-                            eligible_mask: elig,
-                        });
-                    };
-                    match estimate_masked_covariance_factorized(
-                        method,
-                        rets,
-                        n,
-                        cov_win_start..cov_win_end,
-                        &act_idx,
-                        eff_min_obs,
-                    )
-                    .map_err(|e| LabError::Internal(format!("live QP cov: {e}")))?
-                    {
-                        MaskedCovarianceEstimate::Warmup(_) => {
-                            return Ok(LiveOptOutcome {
-                                weights: h_prev,
-                                solver_status: "warmup_cov".to_string(),
-                                is_rebalance_day: is_reb,
-                                eligible_mask: elig,
-                            });
-                        }
-                        est => Some(est),
-                    }
-                }
-            };
-            let cov_arg = match cov_est.as_ref() {
-                Some(MaskedCovarianceEstimate::Dense(d)) => {
-                    ResearchQpCovariance::Dense(d.as_slice())
-                }
-                Some(MaskedCovarianceEstimate::Diagonal(v)) => {
-                    ResearchQpCovariance::Diagonal(v.as_slice())
-                }
-                Some(MaskedCovarianceEstimate::LowRank(lr)) => ResearchQpCovariance::LowRank {
-                    diag: lr.diag.as_slice(),
-                    factors_k_by_n: lr.factors_k_by_n.as_slice(),
-                    k: lr.n_factors,
-                },
-                Some(MaskedCovarianceEstimate::Warmup(_)) | None => ResearchQpCovariance::None,
-            };
-
+        ResearchOptSolver::Qp | ResearchOptSolver::Admm => {
             let n_styles = extras.n_styles;
             let styles_act: Option<Vec<f64>> = if n_styles > 0
                 && let Some(st) = extras.styles_row_major
@@ -705,6 +650,28 @@ pub fn solve_live_opt_step_with_extras(
             } else {
                 None
             };
+
+            let cov_est = estimate_opt_covariance_for_date(
+                spec,
+                returns_history,
+                n,
+                cov_win_start..cov_win_end,
+                &act_idx,
+                eff_min_obs,
+                styles_act.as_deref(),
+                n_styles,
+                group_act.as_deref(),
+                true,
+            )?;
+            if matches!(cov_est, OptCovEstimate::Warmup(_)) {
+                return Ok(LiveOptOutcome {
+                    weights: h_prev,
+                    solver_status: "warmup_cov".to_string(),
+                    is_rebalance_day: is_reb,
+                    eligible_mask: elig,
+                });
+            }
+            let cov_arg = cov_est.as_qp_covariance();
 
             // AF-128 parity: wire dynamic benchmark row, "equal_weight" sentinel, or static
             // benchmark_weights identically to `research_opt.rs`.
@@ -771,7 +738,7 @@ pub fn solve_live_opt_step_with_extras(
                     ResearchQpMode::MarketNeutral
                 }
             };
-            let sol = solve_research_qp(&ResearchQpProblem {
+            let prob = ResearchQpProblem {
                 mode: qp_mode,
                 alpha: &alpha_act,
                 h_prev: &hp_act,
@@ -789,7 +756,7 @@ pub fn solve_live_opt_step_with_extras(
                 group_ids: group_act.as_deref(),
                 group_neutral: spec.group_neutral,
                 max_group_weight: spec.max_group_weight,
-                group_active_bound: None,
+                group_active_bound: spec.group_active_bound,
                 styles: styles_act.as_deref(),
                 n_styles,
                 style_neutral: spec.style_neutral,
@@ -797,17 +764,15 @@ pub fn solve_live_opt_step_with_extras(
                 benchmark_weights: bench_act.as_deref(),
                 active_risk: eff_active_risk,
                 max_active_weight: spec.max_active_weight,
-                max_off_benchmark_weight: None,
-                max_ex_ante_te: None,
+                max_off_benchmark_weight: spec.max_off_benchmark_weight,
+                max_ex_ante_te: spec.max_ex_ante_te,
                 enforce_target_sum,
                 net_bounds: eff_net_bounds_sub,
                 solver_tol: spec.solver_tol,
                 solver_max_iter: spec.solver_max_iter,
-            })
-            .map_err(|e| {
-                LabError::Internal(format!("predict_live QP solve failed on {as_of_date}: {e}"))
-            })?;
-            (sol.weights, sol.status)
+            };
+            let (w, st, _res) = solve_qp_or_admm_section(&prob, spec, as_of_date, &act_idx, None)?;
+            (w, st)
         }
         ResearchOptSolver::Erc | ResearchOptSolver::RiskBudget => {
             return Err(LabError::Internal(

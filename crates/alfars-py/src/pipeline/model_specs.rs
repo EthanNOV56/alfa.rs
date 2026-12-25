@@ -208,6 +208,7 @@ impl PyLinearSpec {
             weights: extract_opt_f64_btreemap(weights, "LinearSpec.weights")?,
             min_feature_weight,
             max_feature_weight,
+            role: alfars_strat::ModelOutputRole::AlphaScore,
         };
         validate_linear_spec_enums(&inner)?;
         Ok(Self { inner })
@@ -612,6 +613,7 @@ impl PyLgbmSpec {
             label,
             mask,
             cadence_days,
+            refit_cadence: None,
             n_estimators,
             fit_mode: fit_mode.to_string(),
             rolling_window_days,
@@ -621,6 +623,12 @@ impl PyLgbmSpec {
             post_zscore,
             include_model_text,
             features: extract_opt_str_vec(features)?,
+            sample_weight_expr: None,
+            eval_frac: None,
+            early_stopping_rounds: None,
+            train_stride: 1,
+            ndcg_truncation: None,
+            role: alfars_strat::ModelOutputRole::AlphaScore,
         };
         validate_lgbm_spec_enums(&inner)?;
         Ok(Self { inner })

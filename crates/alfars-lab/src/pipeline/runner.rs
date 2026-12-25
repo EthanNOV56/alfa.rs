@@ -10,6 +10,7 @@ mod live;
 mod parity;
 mod pseudo_prod;
 mod pseudo_types;
+mod roles_exec;
 mod types;
 
 pub use batch::{

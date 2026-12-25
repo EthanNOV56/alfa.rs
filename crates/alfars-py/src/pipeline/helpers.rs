@@ -433,8 +433,10 @@ pub(super) fn expr_to_pipeline_spec(expr: String) -> PipelineSpec {
         universes: Vec::new(),
         factors: vec![("signal".to_string(), expr)],
         external_factor_hashes: BTreeMap::new(),
+        learned_features: None,
         models: None,
         blend: None,
+        direct_weights_guardrail: None,
         optimizer_json: None,
         execution: None,
     }

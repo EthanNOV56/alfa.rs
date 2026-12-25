@@ -604,6 +604,7 @@ fn pipeline_spec_fingerprint_and_runner_contract() {
             ("ext_b".into(), "bbb".into()),
             ("ext_a".into(), "aaa".into()),
         ]),
+        learned_features: None,
         models: Some(vec![(
             "ridge".into(),
             ModelSpec::Linear(LinearSpec {
@@ -616,6 +617,7 @@ fn pipeline_spec_fingerprint_and_runner_contract() {
         )]),
         blend: None,
         optimizer_json: None,
+        direct_weights_guardrail: None,
         execution: Some(ExecutionSpec {
             tier: "t2".into(),
             sizing: Some("nav".into()),
@@ -1257,9 +1259,11 @@ fn pipeline_batch_parity_and_truncation_for_lab_contract() {
         universes: Vec::new(),
         factors: vec![("rev5".into(), "neg(ts_delta(close, 5))".into())],
         external_factor_hashes: BTreeMap::new(),
+        learned_features: None,
         models: None,
         blend: None,
         optimizer_json: None,
+        direct_weights_guardrail: None,
         execution: Some(exec_spec.clone()),
     };
     let spec_b = PipelineSpec {
@@ -1271,6 +1275,7 @@ fn pipeline_batch_parity_and_truncation_for_lab_contract() {
             ("hl".into(), "div(sub(high, low), close)".into()),
         ],
         external_factor_hashes: BTreeMap::new(),
+        learned_features: None,
         models: Some(vec![(
             "ridge".into(),
             ModelSpec::Linear(LinearSpec {
@@ -1283,6 +1288,7 @@ fn pipeline_batch_parity_and_truncation_for_lab_contract() {
         )]),
         blend: None,
         optimizer_json: None,
+        direct_weights_guardrail: None,
         execution: Some(exec_spec),
     };
 

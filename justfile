@@ -5,7 +5,7 @@ uv := "uv run --project py-alfars --no-sync"
 rust_lib_crates := (
     "-p alfars-core -p alfars-contracts -p alfars-finmath"
     + " -p alfars-data -p alfars-persistence -p alfars-audit"
-    + " -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book"
+    + " -p alfars-learn -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book"
     + " -p alfars-portfolio -p alfars-executor -p alfars-diag"
     + " -p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed"
     + " -p alfars -p alfars-cli"
@@ -15,7 +15,7 @@ clippy_crates := rust_lib_crates + " -p alfars-py"
 
 rust_it_crates := (
     "-p alfars-data -p alfars-persistence"
-    + " -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book"
+    + " -p alfars-learn -p alfars-expr -p alfars-risk -p alfars-strat -p alfars-book"
     + " -p alfars-portfolio -p alfars-executor -p alfars-diag"
     + " -p alfars-audit -p alfars-warehouse -p alfars-mine -p alfars-lab -p alfars-distributed"
     + " -p alfars"
@@ -33,6 +33,16 @@ sync:
 build:
     rm -f py-alfars/alfars/_core.cpython-*.so py-alfars/alfars/_core.cp*.pyd
     cd py-alfars && uv run maturin develop --release
+
+# Compile release PyO3 extension with pure-Rust Burn neural backend (`nn`)
+build-nn:
+    rm -f py-alfars/alfars/_core.cpython-*.so py-alfars/alfars/_core.cp*.pyd
+    cd py-alfars && uv run maturin develop --release --features nn
+
+# Compile release PyO3 extension with Burn CUDA neural backend (`nn-cuda`)
+build-nn-cuda:
+    rm -f py-alfars/alfars/_core.cpython-*.so py-alfars/alfars/_core.cp*.pyd
+    cd py-alfars && uv run maturin develop --release --features nn-cuda
 
 # Compile debug PyO3 extension via maturin
 build-dev:
@@ -70,6 +80,11 @@ test-rust:
     cargo test {{ rust_lib_crates }} --lib
     cargo test {{ rust_it_crates }} --test '*'
     cargo test -p alfars-server -p alfars-cli --bins
+
+# Run offline Rust neural backend test suites (`--features nn`)
+test-rust-nn:
+    cargo test -p alfars-learn -p alfars-strat -p alfars-lab --features nn --lib
+    cargo test -p alfars-learn -p alfars-strat -p alfars-lab --features nn --test '*'
 
 # Run offline Python oracle, policy, surface-sync, and contract tests
 [positional-arguments]

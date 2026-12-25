@@ -582,6 +582,7 @@ impl PyStratNS {
             max_threads,
             feature_names,
             monotone_constraints: named_monotone_constraints,
+            ..alfars_lab::ResearchLgbmOptions::default()
         };
         let lab_ref = self.lab.borrow(py);
         let mut lab = checked_lab(&lab_ref.inner)?;

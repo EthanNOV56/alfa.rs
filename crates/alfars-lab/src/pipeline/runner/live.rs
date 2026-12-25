@@ -210,6 +210,15 @@ pub fn build_hoisted_live_context_pure(
     max_threads: Option<usize>,
 ) -> Result<HoistedLiveContext, LabError> {
     lab.ensure_open()?;
+    let eco_plan = crate::pipeline::neural_spec::validate_pipeline_ecological_roles(
+        spec,
+        optimizer.is_some(),
+    )?;
+    if eco_plan.has_learned_features || eco_plan.is_direct_weights {
+        return Err(invalid_arg(
+            "predict_live / run_pseudo_prod do not yet support learned_features or role='direct_weights'; use PipelineRunner::run",
+        ));
+    }
     let pipe_factors = effective_pipeline_factors(&spec.factors);
     let is_alpha_free = spec.factors.is_empty();
     let pipe_models = spec.models.clone();
@@ -481,7 +490,7 @@ pub fn build_hoisted_live_context_pure(
     if let Some(ref model_entries) = pipe_models {
         for (_, m_spec) in model_entries {
             let needs_fit = match m_spec {
-                ModelSpec::Lgbm(_) | ModelSpec::OnlineExpert(_) => true,
+                ModelSpec::Lgbm(_) | ModelSpec::OnlineExpert(_) | ModelSpec::Neural(_) => true,
                 ModelSpec::Linear(ls) => {
                     let kind = LinearModelKind::parse(&ls.model)
                         .map_err(|e| invalid_arg(format!("{e}")))?;
@@ -970,6 +979,9 @@ pub fn evaluate_live_step_from_hoisted(
                         rolling_window_days: lg
                             .rolling_window_days
                             .map(|v| usize::try_from(v).unwrap_or(0)),
+                        refit_cadence: crate::pipeline::neural_spec::parse_refit_cadence(
+                            lg.refit_cadence.as_deref(),
+                        )?,
                         purge_gap: lg.purge_gap.map(|v| usize::try_from(v).unwrap_or(0)),
                         lgbm_params,
                         feature_transform: parsed_transform,
@@ -978,6 +990,11 @@ pub fn evaluate_live_step_from_hoisted(
                         max_threads: ctx.max_threads,
                         feature_names: Some(feat_names.clone()),
                         monotone_constraints,
+                        sample_weight_expr: lg.sample_weight_expr.clone(),
+                        eval_frac: lg.eval_frac,
+                        early_stopping_rounds: lg.early_stopping_rounds,
+                        train_stride: lg.train_stride,
+                        ndcg_truncation: lg.ndcg_truncation,
                     };
                     let cap = lab
                         .budget_max_bytes()
@@ -1060,6 +1077,11 @@ pub fn evaluate_live_step_from_hoisted(
                         cap,
                     )?;
                     live_scores
+                }
+                ModelSpec::Neural(_) => {
+                    return Err(invalid_arg(
+                        "predict_live does not yet support NeuralSpec; use PipelineRunner::run for walk-forward neural evaluation",
+                    ));
                 }
             };
             model_scores.insert(m_name.clone(), scored.clone());

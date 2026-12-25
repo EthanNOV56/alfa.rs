@@ -374,6 +374,7 @@ pub fn default_online_expert_pipeline_spec() -> OnlineExpertPipelineSpec {
         feature_transform: "none".to_string(),
         post_zscore: false,
         features: None,
+        role: alfars_strat::roles::ModelOutputRole::AlphaScore,
     }
 }
 

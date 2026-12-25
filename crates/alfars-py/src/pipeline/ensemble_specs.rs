@@ -115,6 +115,7 @@ impl PyOnlineExpertSpec {
             feature_transform: feature_transform.to_string(),
             post_zscore,
             features: extract_opt_str_vec(features)?,
+            role: alfars_strat::ModelOutputRole::AlphaScore,
         };
         validate_online_expert_py(&inner)?;
         Ok(Self { inner })

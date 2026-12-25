@@ -13,15 +13,16 @@ use alfars_book::prep::{
     pinned_disqualified_weight, prepare_section, transform_alpha,
 };
 use alfars_book::{
-    KktSolveParams, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_kkt_section,
-    solve_research_qp, solve_risk_budget,
+    KktSolveParams, ResearchQpMode, ResearchQpProblem, solve_kkt_section, solve_risk_budget,
 };
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::{Date, DateRange, ResearchCtx, ResearchCutoff, Timestamp, TradingDate};
 use alfars_data::PanelPriceBasis;
-use alfars_risk::cov::masked::{
-    MaskedCovarianceEstimate, count_finite_returns_in_window, estimate_masked_covariance,
-    estimate_masked_covariance_factorized, expand_to_dense,
+use alfars_risk::cov::masked::count_finite_returns_in_window;
+
+use super::cov_dispatch::{
+    OptCovEstimate, SectionAdmmWarmStart, estimate_opt_covariance_for_date,
+    expand_opt_cov_to_dense, solve_qp_or_admm_section,
 };
 
 use super::spec::{
@@ -770,6 +771,7 @@ pub(super) fn solve_single_date(
     can_buy: Option<&[bool]>,
     can_sell: Option<&[bool]>,
     allow_cov_warmup: bool,
+    admm_warm_start: Option<&mut SectionAdmmWarmStart>,
 ) -> Result<SingleDateSolveOutput, LabError> {
     let n = signal.instruments.len();
     let row_off = t * n;
@@ -950,26 +952,35 @@ pub(super) fn solve_single_date(
                 eligible_mask: elig,
             });
         }
-        let rets = ctx.returns_plane.as_ref().ok_or_else(|| {
-            LabError::Internal("ERC/RiskBudget covariance requires returns plane".into())
-        })?;
-        let cov_out = match spec
-            .covariance
-            .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
-        {
-            None => MaskedCovarianceEstimate::Warmup("covariance model is none".into()),
-            Some(method) => estimate_masked_covariance(
-                method,
-                rets,
-                n,
-                cov_win_start..cov_win_end,
-                &elig_idx,
-                eff_min_obs,
+        let group_elig: Option<Vec<i64>> = if let Some(ref gs) = ctx.group_static {
+            Some(
+                elig_idx
+                    .iter()
+                    .map(|&i| gs.get(i).copied().unwrap_or(-1))
+                    .collect(),
             )
-            .map_err(|e| LabError::Internal(format!("ERC/RiskBudget cov: {e}")))?,
+        } else {
+            ctx.group_plane.as_ref().map(|gp| {
+                elig_idx
+                    .iter()
+                    .map(|&i| gp.get(row_off + i).copied().unwrap_or(-1))
+                    .collect()
+            })
         };
+        let cov_out = estimate_opt_covariance_for_date(
+            spec,
+            ctx.returns_plane.as_deref(),
+            n,
+            cov_win_start..cov_win_end,
+            &elig_idx,
+            eff_min_obs,
+            None,
+            0,
+            group_elig.as_deref(),
+            false,
+        )?;
         let cov_dense = match cov_out {
-            MaskedCovarianceEstimate::Warmup(msg) => {
+            OptCovEstimate::Warmup(msg) => {
                 if allow_cov_warmup {
                     return Ok(SingleDateSolveOutput {
                         weights: h_prev.to_vec(),
@@ -982,8 +993,11 @@ pub(super) fn solve_single_date(
                     "ERC/RiskBudget covariance on {date_label}: {msg}"
                 )));
             }
-            est => expand_to_dense(est, n_elig)
-                .map_err(|e| LabError::Internal(format!("ERC/RiskBudget cov expand: {e}")))?,
+            est => expand_opt_cov_to_dense(est, n_elig)?.ok_or_else(|| {
+                LabError::Internal(format!(
+                    "ERC/RiskBudget covariance on {date_label} resolved to none"
+                ))
+            })?,
         };
         let budgets: Vec<f64> = if spec.solver == ResearchOptSolver::Erc {
             vec![1.0 / (n_elig as f64); n_elig]
@@ -1183,61 +1197,7 @@ pub(super) fn solve_single_date(
             }
             (w, "solved".to_string(), res)
         }
-        ResearchOptSolver::Qp => {
-            // Assemble strictly prior trailing return matrix (rows < t, i.e., <= dates[t - 1]).
-            // Prefer exact low-rank factorization (`Sigma = diag(d) + B^T B`) when complete-case
-            // and `k < m / 2`, reducing Clarabel QDLDL KKT factorization from O(N^3) to O(N * K^2).
-            let cov_est = match spec
-                .covariance
-                .to_masked_method(spec.cov_halflife, spec.cov_diag_shrink)
-            {
-                None => None,
-                Some(method) => {
-                    let rets = ctx.returns_plane.as_ref().ok_or_else(|| {
-                        LabError::Internal("QP covariance requires returns plane".into())
-                    })?;
-                    match estimate_masked_covariance_factorized(
-                        method,
-                        rets,
-                        n,
-                        cov_win_start..cov_win_end,
-                        &act_idx,
-                        eff_min_obs,
-                    )
-                    .map_err(|e| LabError::Internal(format!("QP cov: {e}")))?
-                    {
-                        MaskedCovarianceEstimate::Warmup(msg) => {
-                            if allow_cov_warmup {
-                                return Ok(SingleDateSolveOutput {
-                                    weights: h_prev.to_vec(),
-                                    status: "warmup_cov".into(),
-                                    max_residual: 0.0,
-                                    eligible_mask: elig,
-                                });
-                            }
-                            return Err(LabError::Internal(format!(
-                                "QP covariance on {date_label}: {msg}"
-                            )));
-                        }
-                        est => Some(est),
-                    }
-                }
-            };
-            let cov_arg = match cov_est.as_ref() {
-                Some(MaskedCovarianceEstimate::Dense(d)) => {
-                    ResearchQpCovariance::Dense(d.as_slice())
-                }
-                Some(MaskedCovarianceEstimate::Diagonal(v)) => {
-                    ResearchQpCovariance::Diagonal(v.as_slice())
-                }
-                Some(MaskedCovarianceEstimate::LowRank(lr)) => ResearchQpCovariance::LowRank {
-                    diag: lr.diag.as_slice(),
-                    factors_k_by_n: lr.factors_k_by_n.as_slice(),
-                    k: lr.n_factors,
-                },
-                Some(MaskedCovarianceEstimate::Warmup(_)) | None => ResearchQpCovariance::None,
-            };
-
+        ResearchOptSolver::Qp | ResearchOptSolver::Admm => {
             let n_styles = ctx.style_planes.len();
             let styles_act: Option<Vec<f64>> = if n_styles > 0 {
                 let mut mat = Vec::with_capacity(m * n_styles);
@@ -1251,6 +1211,34 @@ pub(super) fn solve_single_date(
             } else {
                 None
             };
+
+            // Assemble strictly prior trailing return covariance (rows < t, i.e., <= dates[t - 1]).
+            let cov_est = estimate_opt_covariance_for_date(
+                spec,
+                ctx.returns_plane.as_deref(),
+                n,
+                cov_win_start..cov_win_end,
+                &act_idx,
+                eff_min_obs,
+                styles_act.as_deref(),
+                n_styles,
+                group_act.as_deref(),
+                true,
+            )?;
+            if let OptCovEstimate::Warmup(msg) = &cov_est {
+                if allow_cov_warmup {
+                    return Ok(SingleDateSolveOutput {
+                        weights: h_prev.to_vec(),
+                        status: "warmup_cov".into(),
+                        max_residual: 0.0,
+                        eligible_mask: elig,
+                    });
+                }
+                return Err(LabError::Internal(format!(
+                    "QP/ADMM covariance on {date_label}: {msg}"
+                )));
+            }
+            let cov_arg = cov_est.as_qp_covariance();
 
             let bench_act: Option<Vec<f64>> = if ctx.benchmark_equal_weight {
                 let n_elig = act_idx.iter().filter(|&&i| elig[i]).count();
@@ -1285,7 +1273,7 @@ pub(super) fn solve_single_date(
                 }
             };
 
-            let sol = solve_research_qp(&ResearchQpProblem {
+            let prob = ResearchQpProblem {
                 mode: qp_mode,
                 alpha: &alpha_act,
                 h_prev: &hp_act,
@@ -1303,7 +1291,7 @@ pub(super) fn solve_single_date(
                 group_ids: group_act.as_deref(),
                 group_neutral: spec.group_neutral,
                 max_group_weight: spec.max_group_weight,
-                group_active_bound: None,
+                group_active_bound: spec.group_active_bound,
                 styles: styles_act.as_deref(),
                 n_styles,
                 style_neutral: spec.style_neutral,
@@ -1311,16 +1299,14 @@ pub(super) fn solve_single_date(
                 benchmark_weights: bench_act.as_deref(),
                 active_risk: eff_active_risk,
                 max_active_weight: spec.max_active_weight,
-                max_off_benchmark_weight: None,
-                max_ex_ante_te: None,
+                max_off_benchmark_weight: spec.max_off_benchmark_weight,
+                max_ex_ante_te: spec.max_ex_ante_te,
                 enforce_target_sum,
                 net_bounds: eff_net_bounds_sub,
                 solver_tol: spec.solver_tol,
                 solver_max_iter: spec.solver_max_iter,
-            })
-            .map_err(|e| LabError::Internal(format!("QP solve failed on {date_label}: {e}")))?;
-
-            (sol.weights, sol.status, sol.max_constraint_residual)
+            };
+            solve_qp_or_admm_section(&prob, spec, date_label, &act_idx, admm_warm_start)?
         }
         ResearchOptSolver::Erc | ResearchOptSolver::RiskBudget => {
             return Err(LabError::Internal(

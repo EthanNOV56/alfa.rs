@@ -8,18 +8,18 @@ use alfars_book::heuristic::SignalAllocation;
 use alfars_core::ids::InstrumentId;
 use alfars_core::time::DateRange;
 use alfars_executor::MatrixCostDecl;
-use alfars_strat::{
-    FeatureTransformKind, FitMode, ImputePolicy, LinearModelKind, MissingPolicy,
-    OnlineExpertMethod, OnlineLossKind, PreviewMethod,
-};
+use alfars_strat::{MissingPolicy, PreviewMethod};
 
 use super::helpers::{
     FunnelRow, SYNTHETIC_ZERO_ALPHA_KEY, align_external_factor_matrix, default_fee_for_schedule,
     effective_pipeline_factors, eval_lagged_factors_batch, eval_universe_mask_raw,
-    format_trading_ymd, invalid_arg, lgbm_spec_to_options_params, naive_window_to_date_range,
-    parse_execution, parse_explicit_sizing, parse_fee_schedule, parse_limit_rule,
-    parse_lot_rounding, parse_slippage_model, parse_tier, register_pipeline_universes,
-    resolve_canonical_model_features, validate_online_expert_spec,
+    format_trading_ymd, invalid_arg, naive_window_to_date_range, parse_execution,
+    parse_explicit_sizing, parse_fee_schedule, parse_limit_rule, parse_lot_rounding,
+    parse_slippage_model, parse_tier, register_pipeline_universes,
+};
+use super::roles_exec::{
+    project_direct_weights_slot, resolve_model_date_ranges, run_learned_features_slot,
+    run_single_model_spec,
 };
 use super::types::{
     PipelineModelOutput, PipelineRunOptions, PipelineRunOutcome, PipelineSignalOutput,
@@ -35,14 +35,12 @@ use crate::execution::t2_weights::{
 use crate::factors::matrix::eval_raw_factor_matrix_many;
 use crate::factors::postprocess::resolve_strat_mask;
 use crate::governance::trial_ledger::{StrategyTrialRecord, TrialLedgerMode};
+use crate::modeling::preview_strat_ext;
 use crate::modeling::research_opt::{
     ResearchOptResult, run_closed_loop_opt_backtest, run_research_opt,
 };
-use crate::modeling::{
-    OnlineExpertResearchOptions, ResearchLgbmOptions, ResearchLinearOptions, preview_strat_ext,
-    research_lgbm_with_options, research_linear, research_online,
-};
-use crate::pipeline::spec::{ModelSpec, PipelineSpec, canonical_sha256_prefix16};
+use crate::pipeline::neural_spec::validate_pipeline_ecological_roles;
+use crate::pipeline::spec::{PipelineSpec, canonical_sha256_prefix16};
 use crate::session::AlfarsLab;
 
 /// Pure-Rust flagship pipeline orchestrator (`Universe -> Factor -> Model -> Blend -> Opt -> Backtest`,
@@ -59,6 +57,7 @@ impl PipelineRunner {
     ) -> Result<PipelineRunOutcome, LabError> {
         let t0 = Instant::now();
         lab.ensure_open()?;
+        let eco_plan = validate_pipeline_ecological_roles(spec, opts.optimizer.is_some())?;
 
         // 1. Register pipeline universes if any.
         if !spec.universes.is_empty() {
@@ -182,202 +181,50 @@ impl PipelineRunner {
             .unwrap_or(4 << 30);
         let eff_threads = opts.max_threads.or_else(|| lab.budget_max_threads());
 
-        // 4. Evaluate models (if declared).
+        // 3b. Slot 1 (`ModelOutputRole::Feature`): execute causal learned features strictly
+        // ahead of downstream models and register each lagged OOS record into `factors_*`.
+        let mut available_factor_keys = spec.factors.clone();
+        if eco_plan.has_learned_features {
+            run_learned_features_slot(
+                lab,
+                spec,
+                &mut factors_ordered,
+                &mut factors_lookup,
+                &mut available_factor_keys,
+                eff_mask.as_deref(),
+                opts.fit_window,
+                opts.inference_window,
+                eff_threads,
+                cap_usize,
+            )?;
+        }
+
+        // 4. Evaluate models (Slot 2 `AlphaScore` or Slot 3 `DirectWeights`).
         let mut models_ordered: Vec<(String, PipelineModelOutput)> = Vec::new();
         if let Some(ref model_entries) = spec.models
             && !model_entries.is_empty()
         {
-            let all_label_free = model_entries.iter().all(|(_, m)| match m {
-                ModelSpec::Linear(ls) => ls.model == "equal_weight" || ls.weights.is_some(),
-                ModelSpec::Lgbm(_) | ModelSpec::OnlineExpert(_) => false,
-            });
-            let eff_fit_win = match opts.fit_window {
-                Some(fw) => Some(fw),
-                None if all_label_free => opts.inference_window.map(|(inf_s, _)| {
-                    let prior = inf_s.pred_opt().unwrap_or(inf_s);
-                    (prior, prior)
-                }),
-                None => None,
-            };
-            let (Some(fw), Some(iw)) = (eff_fit_win, opts.inference_window) else {
-                return Err(invalid_arg(
-                    "Pipeline with models requires both fit_window= and inference_window=",
-                ));
-            };
-            let fit_dr = naive_window_to_date_range(fw, "fit_window")?;
-            let inf_dr = naive_window_to_date_range(iw, "inference_window")?;
+            let (fit_dr, inf_dr) = resolve_model_date_ranges(
+                model_entries,
+                opts.fit_window,
+                opts.inference_window,
+                "models",
+            )?;
 
             for (m_name, m_spec) in model_entries {
-                let feat_names = resolve_canonical_model_features(m_spec.features(), &spec.factors);
-                let mut missing = Vec::new();
-                let mut feat_recs: Vec<FactorValueRecord> = Vec::with_capacity(feat_names.len());
-                for f in &feat_names {
-                    if let Some(rec) = factors_lookup.get(f) {
-                        feat_recs.push(rec.clone());
-                    } else {
-                        missing.push(f.clone());
-                    }
-                }
-                if !missing.is_empty() {
-                    return Err(invalid_arg(format!(
-                        "model {m_name:?} references unknown pipeline factor(s): {missing:?}"
-                    )));
-                }
-                let feat_refs: Vec<&FactorValueRecord> = feat_recs.iter().collect();
-                let m_mask: Option<String> = m_spec
-                    .mask()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .or_else(|| eff_mask.clone());
-
-                let out = match m_spec {
-                    ModelSpec::Linear(ls) => {
-                        let parsed_model = LinearModelKind::parse(&ls.model)
-                            .map_err(|e| invalid_arg(format!("{e}")))?;
-                        let parsed_fit_mode =
-                            FitMode::parse(&ls.fit_mode).map_err(LabError::from)?;
-                        let parsed_transform = FeatureTransformKind::parse(&ls.feature_transform)
-                            .map_err(|e| invalid_arg(format!("{e}")))?;
-                        let parsed_impute = ImputePolicy::parse(&ls.impute)
-                            .map_err(|e| invalid_arg(format!("{e}")))?;
-                        let cadence = usize::try_from(ls.cadence_days).map_err(|_| {
-                            invalid_arg(format!(
-                                "LinearSpec.cadence_days must be positive (got {})",
-                                ls.cadence_days
-                            ))
-                        })?;
-                        let fixed_weights: Option<Vec<f64>> = match &ls.weights {
-                            Some(wmap) => {
-                                let mut wv = Vec::with_capacity(feat_names.len());
-                                for fnm in &feat_names {
-                                    let w = wmap.get(fnm).copied().ok_or_else(|| {
-                                        invalid_arg(format!(
-                                            "LinearSpec.weights missing feature {fnm:?}"
-                                        ))
-                                    })?;
-                                    wv.push(w);
-                                }
-                                Some(wv)
-                            }
-                            None => None,
-                        };
-                        let lin_opts = ResearchLinearOptions {
-                            model: parsed_model,
-                            label: ls.label.clone(),
-                            mask_expr: m_mask,
-                            fit_mode: parsed_fit_mode,
-                            rolling_window_days: ls
-                                .rolling_window_days
-                                .map(|v| usize::try_from(v).unwrap_or(0)),
-                            purge_gap: ls.purge_gap.map(|v| usize::try_from(v).unwrap_or(0)),
-                            alpha: ls.alpha,
-                            alphas: ls.alphas.clone(),
-                            l1_ratio: ls.l1_ratio,
-                            cv_folds: ls.cv_folds.max(2) as usize,
-                            positive: ls.positive,
-                            fit_intercept: ls.fit_intercept,
-                            l1_normalize: ls.l1_normalize,
-                            feature_transform: parsed_transform,
-                            impute: parsed_impute,
-                            post_zscore: ls.post_zscore,
-                            max_threads: eff_threads,
-                            feature_names: Some(feat_names),
-                            fixed_weights,
-                            min_feature_weight: ls.min_feature_weight,
-                            max_feature_weight: ls.max_feature_weight,
-                        };
-                        let res = research_linear(
-                            lab, &feat_refs, None, fit_dr, inf_dr, cadence, lin_opts, cap_usize,
-                        )?;
-                        PipelineModelOutput::Linear(Box::new(res))
-                    }
-                    ModelSpec::Lgbm(lg) => {
-                        let parsed_fit_mode =
-                            FitMode::parse(&lg.fit_mode).map_err(LabError::from)?;
-                        let parsed_transform = FeatureTransformKind::parse(&lg.feature_transform)
-                            .map_err(|e| invalid_arg(format!("{e}")))?;
-                        let cadence = usize::try_from(lg.cadence_days).map_err(|_| {
-                            invalid_arg(format!(
-                                "LgbmSpec.cadence_days must be positive (got {})",
-                                lg.cadence_days
-                            ))
-                        })?;
-                        let n_est = usize::try_from(lg.n_estimators).map_err(|_| {
-                            invalid_arg(format!(
-                                "LgbmSpec.n_estimators must be positive (got {})",
-                                lg.n_estimators
-                            ))
-                        })?;
-                        let (lgbm_params, monotone_constraints) = lgbm_spec_to_options_params(
-                            lg,
-                            &feat_names,
-                            &format!("Pipeline models[{m_name:?}]"),
-                        )?;
-                        let lg_opts = ResearchLgbmOptions {
-                            label: lg.label.clone(),
-                            mask_expr: m_mask,
-                            fit_mode: parsed_fit_mode,
-                            rolling_window_days: lg
-                                .rolling_window_days
-                                .map(|v| usize::try_from(v).unwrap_or(0)),
-                            purge_gap: lg.purge_gap.map(|v| usize::try_from(v).unwrap_or(0)),
-                            lgbm_params,
-                            feature_transform: parsed_transform,
-                            post_zscore: lg.post_zscore,
-                            include_model_text: lg.include_model_text,
-                            max_threads: eff_threads,
-                            feature_names: Some(feat_names),
-                            monotone_constraints,
-                        };
-                        let res = research_lgbm_with_options(
-                            lab, &feat_refs, None, fit_dr, inf_dr, cadence, n_est, lg_opts,
-                            cap_usize,
-                        )?;
-                        PipelineModelOutput::Lgbm(Box::new(res))
-                    }
-                    ModelSpec::OnlineExpert(oe) => {
-                        validate_online_expert_spec(oe)?;
-                        let parsed_method =
-                            OnlineExpertMethod::parse(&oe.method).map_err(LabError::Strat)?;
-                        let parsed_loss =
-                            OnlineLossKind::parse(&oe.loss).map_err(LabError::Strat)?;
-                        let parsed_transform = FeatureTransformKind::parse(&oe.feature_transform)
-                            .map_err(|e| invalid_arg(format!("{e}")))?;
-                        let pg_opt: Option<usize> = match oe.purge_gap {
-                            Some(pg) => Some(usize::try_from(pg).map_err(|_| {
-                                invalid_arg(format!(
-                                    "OnlineExpertSpec.purge_gap must be >= 1 (got {pg})"
-                                ))
-                            })?),
-                            None => None,
-                        };
-                        let oe_opts = OnlineExpertResearchOptions {
-                            method: parsed_method,
-                            eta: oe.eta,
-                            alpha_share: oe.alpha_share,
-                            discount: oe.discount,
-                            loss: parsed_loss,
-                            purge_gap: pg_opt,
-                            min_obs: oe.min_obs,
-                            label: oe.label.clone(),
-                            mask_expr: m_mask,
-                            feature_transform: parsed_transform,
-                            post_zscore: oe.post_zscore,
-                            max_threads: eff_threads,
-                            feature_names: Some(feat_names),
-                        };
-                        let res = research_online(
-                            lab,
-                            &feat_refs,
-                            None,
-                            fit_dr,
-                            Some(inf_dr),
-                            oe_opts,
-                            cap_usize,
-                        )?;
-                        PipelineModelOutput::OnlineExpert(Box::new(res))
-                    }
-                };
+                let out = run_single_model_spec(
+                    lab,
+                    m_name,
+                    m_spec,
+                    &available_factor_keys,
+                    &factors_lookup,
+                    eff_mask.as_deref(),
+                    fit_dr,
+                    inf_dr,
+                    eff_threads,
+                    cap_usize,
+                    "Pipeline models",
+                )?;
                 models_ordered.push((m_name.clone(), out));
             }
         }
@@ -389,9 +236,9 @@ impl PipelineRunner {
                     .first()
                     .ok_or_else(|| LabError::Internal("empty models list".into()))?;
                 match m_out {
-                    PipelineModelOutput::Linear(_) | PipelineModelOutput::Lgbm(_) => {
-                        PipelineSignalOutput::SingleModel(0)
-                    }
+                    PipelineModelOutput::Linear(_)
+                    | PipelineModelOutput::Lgbm(_)
+                    | PipelineModelOutput::Neural(_) => PipelineSignalOutput::SingleModel(0),
                     PipelineModelOutput::OnlineExpert(r) => {
                         PipelineSignalOutput::Factor(Box::new(r.to_factor_record(Some(m_name))?))
                     }
@@ -519,8 +366,20 @@ impl PipelineRunner {
             None => None,
         };
 
-        // 6. Optimizer stage (standalone decoupled optimization unless closed-loop backtest).
-        let opt_res: Option<ResearchOptResult> = if let Some(ref book_cfg) = opts.optimizer
+        // 6. Optimizer or Slot 3 (`DirectWeights`) projection stage.
+        let opt_res: Option<ResearchOptResult> = if eco_plan.is_direct_weights {
+            Some(project_direct_weights_slot(
+                lab,
+                spec,
+                &signal,
+                &signal_record,
+                &models_ordered,
+                eff_mask.as_deref(),
+                opts.inference_window,
+                eff_bytes,
+                eff_threads,
+            )?)
+        } else if let Some(ref book_cfg) = opts.optimizer
             && !(opts.run_backtest && opts.closed_loop_backtest && spec.execution.is_some())
         {
             let eff_book = if !book_cfg.has_mask() && eff_mask.is_some() {

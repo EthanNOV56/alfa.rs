@@ -26,7 +26,10 @@ pub use alfars_executor::{
 pub use crate::data::data_env::{date_to_ymd_i64, format_ymd};
 pub use crate::session::{CachedMarket, SessionCachedMarket, resolve_symbols};
 
-pub use explicit::{run_explicit_weights, run_signal_backtest, summarize_backtest};
+pub use explicit::{
+    normalize_weighted_benchmark_matrix, run_explicit_weights, run_signal_backtest,
+    run_weighted_benchmark, summarize_backtest,
+};
 pub use market::load_market_panel;
 pub(crate) use market::{
     decode_states, load_optional_adv_plane, load_or_build_market, resolve_market_dataset,

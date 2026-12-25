@@ -1,7 +1,7 @@
 //! `alfars` — pure-Rust facade for the `alfa.rs` point-in-time quantitative research,
 //! portfolio optimization, execution simulation, and diagnostics workspace.
 //!
-//! This crate re-exports all 17 `L0`–`L3` domain crates behind a single `#![forbid(unsafe_code)]`
+//! This crate re-exports all 18 `L0`–`L3` domain crates behind a single `#![forbid(unsafe_code)]`
 //! entry point with zero Python/PyO3 dependencies. Python bindings (`pip install alfars`) live in
 //! the sibling `crates/alfars-py` crate.
 //!
@@ -32,7 +32,8 @@
 //! | **L1** | [`data`] | Read-only Arrow/Parquet 60.2 columnar scans, AkShare/Tushare/ClickHouse sources, PIT joins, panels & feeds |
 //! | **L1** | [`persistence`] | OS atomic FS, exclusive file locks, `lz4` compression, SHA-256 CAS blobs, checkpoints & hash-chained WAL |
 //! | **L2** | [`expr`] | Checked AST/DAG expression compiler, cross-factor CSE, high-precision TS/CS kernels & 450-factor Alpha Zoo ([`alpha158_catalog`], [`alpha101_catalog`], [`alpha191_catalog`]) |
-//! | **L2** | [`strat`] | Purged walk-forward linear models, causal online experts, parallel signal blending & native LightGBM C-API |
+//! | **L2a** | [`learn`] | Pure numerical & tensor causal ML/DL engine: walk-forward schedulers, linear models, pure-Rust ArborSum GBDT, cross-impact & optional Burn neural backend |
+//! | **L2** | [`strat`] | Financial domain modeling workflows, causal online experts, parallel signal blending & direct-weight guardrails |
 //! | **L2** | [`risk`] | Blocked/SPD & low-rank Ledoit-Wolf / EWMA covariance, PSD conditioning, attribution & cross-sectional styles |
 //! | **L2** | [`book`] | Heuristic Top-K, exact KKT simplex, linearly constrained dense/low-rank Clarabel QP & Spinu ERC risk budgeting |
 //! | **L2** | [`portfolio`] | Multi-sleeve causal blending, MTM valuation, deadzone filtering, canonical lot rounding & rebalance planning |
@@ -142,6 +143,7 @@ pub use alfars_expr::catalog::{
 };
 pub use alfars_finmath as finmath;
 pub use alfars_lab as lab;
+pub use alfars_learn as learn;
 pub use alfars_mine as mine;
 pub use alfars_persistence as persistence;
 pub use alfars_portfolio as portfolio;
@@ -149,7 +151,12 @@ pub use alfars_risk as risk;
 pub use alfars_strat as strat;
 pub use alfars_warehouse as warehouse;
 
-pub use lab::ResearchBundleError;
+pub use lab::{
+    BatchOrthIcReport, BatchOrthIcRequest, BatchOrthIcRow, CrossImpactResearchReport,
+    IntradayDayOfiReport, IntradayResearchLab, IntradaySymbolOfiReport, ResearchBundleError,
+    compiled_features, evaluate_batch_orthogonal_ic, normalize_weighted_benchmark_matrix,
+    run_weighted_benchmark,
+};
 pub use persistence::{
     PersistenceLimits, ResearchLocalPersistenceConfig, ResearchLocalPersistenceStore,
 };
@@ -184,7 +191,8 @@ mod facade_surface_tests {
         let _cfg_type = TypeId::of::<crate::ResearchLocalPersistenceConfig>();
         let _store_type = TypeId::of::<crate::ResearchLocalPersistenceStore>();
 
-        // L2 (`expr`, `risk`, `strat`, `book`, `portfolio`, `executor`, `diag`)
+        // L2 (`learn`, `expr`, `risk`, `strat`, `book`, `portfolio`, `executor`, `diag`)
+        assert_eq!(crate::learn::nn_feature_enabled(), cfg!(feature = "nn"));
         let registry = crate::expr::OperatorRegistry::platform();
         assert!(!registry.list().is_empty());
         assert_eq!(crate::alpha158_catalog().len(), 158);
@@ -202,6 +210,8 @@ mod facade_surface_tests {
         let _role = crate::warehouse::FactorRole::Alpha;
         assert!(crate::mine::MAX_MINE_EXPR_DEPTH > 0);
         let _gate = crate::lab::GateKind::PreFlight;
+        let feats = crate::lab::compiled_features();
+        assert_eq!(feats.get("nn").copied(), Some(cfg!(feature = "nn")));
         let _err_type = TypeId::of::<crate::ResearchBundleError>();
         let _dist_state = crate::distributed::MiningWaveState::Draft;
     }
