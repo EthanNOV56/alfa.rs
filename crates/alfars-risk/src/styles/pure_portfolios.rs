@@ -144,7 +144,8 @@ fn solve_weights(x: &Mat<f64>, q: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64
             "insufficient assets for the full industry/style basis",
         ));
     }
-    if !x.as_ref().is_all_finite() || q.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+    let all_x_finite = (0..n).all(|i| (0..p).all(|j| x[(i, j)].is_finite()));
+    if !all_x_finite || q.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return Err(invalid("nonfinite basis or nonpositive regression weight"));
     }
     let b = Mat::from_fn(n, p, |i, j| q[i].sqrt() * x[(i, j)]);
