@@ -53,16 +53,16 @@ pub struct FactorAttributionReport {
     pub factors: Vec<FactorAttributionTerm>,
 }
 
-fn guard_t_p_ols(coef: f64, se: f64, t_val: f64, p_val: f64) -> (f64, f64) {
-    if !se.is_finite() || se <= 1e-15 * coef.abs().max(1.0) {
+fn guard_t_p_ols(coef: f64, se: f64, param_scale: f64, t_val: f64, p_val: f64) -> (f64, f64) {
+    if !se.is_finite() || se <= 1e-15 * coef.abs().max(param_scale) {
         (0.0, 1.0)
     } else {
         (t_val, p_val)
     }
 }
 
-fn guard_t_p_hac(coef: f64, se: f64) -> (f64, f64) {
-    if !se.is_finite() || se <= 1e-15 * coef.abs().max(1.0) {
+fn guard_t_p_hac(coef: f64, se: f64, param_scale: f64) -> (f64, f64) {
+    if !se.is_finite() || se <= 1e-15 * coef.abs().max(param_scale) {
         (0.0, 1.0)
     } else {
         let t = coef / se;
@@ -192,19 +192,26 @@ pub fn evaluate_factor_attribution(
 
     // Small-sample correction sqrt(n_obs / df_resid) matching statsmodels `use_correction=True`.
     let hac_ssc = ((n_obs as f64) / ols_fit.df_resid).sqrt();
+    let y_scale = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let y_first = y[0];
+    let y_max_diff = y
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max((v - y_first).abs()));
+    let has_y_spread = y_max_diff > 16.0 * f64::EPSILON * y_scale;
 
     let alpha = ols_fit.coefficients[0];
     let alpha_se_ols = ols_fit.std_errors[0];
     let (alpha_t_stat_ols, alpha_p_value_ols) = guard_t_p_ols(
         alpha,
         alpha_se_ols,
+        y_scale,
         ols_fit.t_values[0],
         ols_fit.p_values[0],
     );
     let alpha_se_hac = hac_fit.std_errors[0] * hac_ssc;
-    let (alpha_t_stat_hac, alpha_p_value_hac) = guard_t_p_hac(alpha, alpha_se_hac);
+    let (alpha_t_stat_hac, alpha_p_value_hac) = guard_t_p_hac(alpha, alpha_se_hac, y_scale);
 
-    let r_squared = if ols_fit.tss > 1e-30 && ols_fit.r_squared.is_finite() {
+    let r_squared = if has_y_spread && ols_fit.tss > 0.0 && ols_fit.r_squared.is_finite() {
         ols_fit.r_squared
     } else {
         0.0
@@ -214,12 +221,23 @@ pub fn evaluate_factor_attribution(
     let mut factors = Vec::with_capacity(k_factors);
     for (j, name) in factor_names.iter().enumerate() {
         let idx = j + 1;
+        let x_col_scale = (0..n_obs).fold(0.0_f64, |acc, r| acc.max(x[(r, idx)].abs()));
+        let beta_scale = if x_col_scale > 0.0 {
+            y_scale / x_col_scale
+        } else {
+            y_scale
+        };
         let beta = ols_fit.coefficients[idx];
         let se_ols = ols_fit.std_errors[idx];
-        let (t_stat_ols, p_value_ols) =
-            guard_t_p_ols(beta, se_ols, ols_fit.t_values[idx], ols_fit.p_values[idx]);
+        let (t_stat_ols, p_value_ols) = guard_t_p_ols(
+            beta,
+            se_ols,
+            beta_scale,
+            ols_fit.t_values[idx],
+            ols_fit.p_values[idx],
+        );
         let se_hac = hac_fit.std_errors[idx] * hac_ssc;
-        let (t_stat_hac, p_value_hac) = guard_t_p_hac(beta, se_hac);
+        let (t_stat_hac, p_value_hac) = guard_t_p_hac(beta, se_hac, beta_scale);
         factors.push(FactorAttributionTerm {
             name: name.clone(),
             beta,
@@ -378,46 +396,84 @@ pub fn within_group_fe_ols(
         )));
     }
 
-    // Build compact deterministic sample ordered by (group_id, original_row_index) and guard
-    // degenerate within-group x variance cleanly before invoking `FeOlsModel::fit`.
-    let mut x_vec = Vec::with_capacity(n_obs);
-    let mut y_vec = Vec::with_capacity(n_obs);
+    // Per-group anchor-shifting by `(first_x, first_y)` is FWL-invariant under `FeOlsModel::fit`,
+    // preserves exact FE shift invariance (`x_{g,i} -> x_{g,i} + c_g` even at `c_g ~ 1e13`),
+    // eliminates single-pass `hdfe` rounding dust on constant groups (e.g. `[0.7, 0.7, 0.7]`),
+    // and enables scale-free within-group identifiability checking.
+    let mut x_shifted = Vec::with_capacity(n_obs);
+    let mut y_shifted = Vec::with_capacity(n_obs);
     let mut compact_groups = Vec::with_capacity(n_obs);
     let mut s_xx = 0.0_f64;
     let mut s_yy = 0.0_f64;
-    let mut max_x2 = 0.0_f64;
+    let mut max_abs_tx = 0.0_f64;
+    let mut max_abs_ty = 0.0_f64;
+    let mut has_identifiable_x = false;
+    let mut has_y_spread = false;
 
     for (gid_compact, rows) in grouped.values().enumerate() {
         let ng = rows.len() as f64;
-        let x_bar = rows.iter().map(|&i| x[i]).sum::<f64>() / ng;
-        let y_bar = rows.iter().map(|&i| y[i]).sum::<f64>() / ng;
+        let first_x = x[rows[0]];
+        let first_y = y[rows[0]];
+        let mut group_max_abs_x = 0.0_f64;
+        let mut group_max_diff_x = 0.0_f64;
+        let mut group_max_abs_y = 0.0_f64;
+        let mut group_max_diff_y = 0.0_f64;
+
+        let start = x_shifted.len();
+        let mut sum_dx0 = 0.0_f64;
+        let mut sum_dy0 = 0.0_f64;
         for &i in rows {
             let xi = x[i];
             let yi = y[i];
-            let dx = xi - x_bar;
-            let dy = yi - y_bar;
-            s_xx += dx * dx;
-            s_yy += dy * dy;
-            max_x2 = max_x2.max(xi * xi);
-            x_vec.push(xi);
-            y_vec.push(yi);
+            let dx0 = xi - first_x;
+            let dy0 = yi - first_y;
+            group_max_abs_x = group_max_abs_x.max(xi.abs());
+            group_max_diff_x = group_max_diff_x.max(dx0.abs());
+            group_max_abs_y = group_max_abs_y.max(yi.abs());
+            group_max_diff_y = group_max_diff_y.max(dy0.abs());
+            sum_dx0 += dx0;
+            sum_dy0 += dy0;
+            x_shifted.push(dx0);
+            y_shifted.push(dy0);
             compact_groups.push(gid_compact);
+        }
+
+        if group_max_diff_x > 16.0 * f64::EPSILON * group_max_abs_x {
+            has_identifiable_x = true;
+        }
+        if group_max_diff_y > 16.0 * f64::EPSILON * group_max_abs_y {
+            has_y_spread = true;
+        }
+
+        let dx_slice = &x_shifted[start..];
+        let dy_slice = &y_shifted[start..];
+        let mx0 = sum_dx0 / ng;
+        let mx = mx0 + dx_slice.iter().map(|&v| v - mx0).sum::<f64>() / ng;
+        let my0 = sum_dy0 / ng;
+        let my = my0 + dy_slice.iter().map(|&v| v - my0).sum::<f64>() / ng;
+        for (&dx0, &dy0) in dx_slice.iter().zip(dy_slice.iter()) {
+            let tx = dx0 - mx;
+            let ty = dy0 - my;
+            max_abs_tx = max_abs_tx.max(tx.abs());
+            max_abs_ty = max_abs_ty.max(ty.abs());
+            s_xx += tx * tx;
+            s_yy += ty * ty;
         }
     }
 
-    if !s_xx.is_finite() || s_xx <= 1e-24 * max_x2.max(1.0) {
+    if !has_identifiable_x || !s_xx.is_finite() || s_xx <= 0.0 {
         return Err(DiagError::InvalidParameter(
             "degenerate zero within-group x variance in within_group_fe_ols".into(),
         ));
     }
 
-    let x_mat = Mat::from_fn(n_obs, 1, |i, _| x_vec[i]);
+    let x_mat = Mat::from_fn(n_obs, 1, |i, _| x_shifted[i]);
     let cfg = FeOlsConfig {
         drop_singletons: false,
         ..Default::default()
     };
     let fe_fit =
-        FeOlsModel::fit(&y_vec, x_mat.as_ref(), &[&compact_groups], &cfg).map_err(|err| {
+        FeOlsModel::fit(&y_shifted, x_mat.as_ref(), &[&compact_groups], &cfg).map_err(|err| {
             DiagError::InvalidParameter(format!(
                 "within_group_fe_ols FeOlsModel::fit failed: {err}"
             ))
@@ -430,8 +486,15 @@ pub fn within_group_fe_ols(
 
     let beta = fe_fit.coefficients[0];
     let se = fe_fit.std_errors[0];
-    let (t_stat, p_value) = guard_t_p_ols(beta, se, fe_fit.t_values[0], fe_fit.p_values[0]);
-    let r2_within = if s_yy > 1e-30 && fe_fit.within_r2.is_finite() {
+    let param_scale = max_abs_ty / max_abs_tx.max(f64::MIN_POSITIVE);
+    let (t_stat, p_value) = guard_t_p_ols(
+        beta,
+        se,
+        param_scale,
+        fe_fit.t_values[0],
+        fe_fit.p_values[0],
+    );
+    let r2_within = if has_y_spread && s_yy > 0.0 && fe_fit.within_r2.is_finite() {
         fe_fit.within_r2
     } else {
         0.0
@@ -922,7 +985,7 @@ mod tests {
         let s_yy = 2.5_f64.powi(2) * 12.0 + 0.36;
         assert!((rep.r2_within - (1.0 - 0.36 / s_yy)).abs() < 1e-13);
 
-        // Zero within-group x variance fails closed.
+        // Zero within-group x variance fails closed (including `[0.7, 0.7, 0.7]` rounding-dust trap).
         assert!(matches!(
             within_group_fe_ols(
                 &[1.0, 1.0, 2.0, 2.0],
@@ -932,6 +995,44 @@ mod tests {
             ),
             Err(DiagError::InvalidParameter(_))
         ));
+        assert!(matches!(
+            within_group_fe_ols(
+                &[0.7, 0.7, 0.7, 0.3, 0.3, 0.3],
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                &[1, 1, 1, 2, 2, 2],
+                2
+            ),
+            Err(DiagError::InvalidParameter(_))
+        ));
+
+        // FE shift invariance under large per-group constants c_g = {+1e13, +2e13, -1e13}.
+        let mut x_shifted = x;
+        for (idx, &gid) in group_ids.iter().enumerate() {
+            x_shifted[idx] += match gid {
+                10 => 1.0e13,
+                20 => 2.0e13,
+                30 => -1.0e13,
+                _ => 0.0,
+            };
+        }
+        let rep_shift = within_group_fe_ols(&x_shifted, &y, &group_ids, 2)
+            .expect("within FE OLS large group shift invariance");
+        assert!((rep_shift.beta - rep.beta).abs() < 1e-12);
+        assert!((rep_shift.se - rep.se).abs() < 1e-12);
+        assert!((rep_shift.t_stat - rep.t_stat).abs() < 1e-11);
+        assert!((rep_shift.p_value - rep.p_value).abs() < 1e-12);
+        assert!((rep_shift.r2_within - rep.r2_within).abs() < 1e-12);
+
+        // Scale equivariance at 1e-13 scale (no hardcoded 1.0 floor in identifiability or t-guard).
+        let x_tiny: Vec<f64> = x.iter().map(|&v| v * 1e-13).collect();
+        let y_tiny: Vec<f64> = y.iter().map(|&v| v * 1e-13).collect();
+        let rep_tiny = within_group_fe_ols(&x_tiny, &y_tiny, &group_ids, 2)
+            .expect("within FE OLS 1e-13 scale equivariance");
+        assert!((rep_tiny.beta - rep.beta).abs() < 1e-12);
+        assert!((rep_tiny.se - rep.se).abs() < 1e-12);
+        assert!((rep_tiny.t_stat - rep.t_stat).abs() < 1e-11);
+        assert!((rep_tiny.p_value - rep.p_value).abs() < 1e-12);
+        assert!((rep_tiny.r2_within - rep.r2_within).abs() < 1e-12);
     }
 
     #[test]
@@ -1127,6 +1228,40 @@ mod tests {
             1e-10,
             "sigma",
         );
+
+        // Scale invariance of OLS/HAC t-stats, p-values, and R^2 under tiny y -> 1e-16 * y.
+        let y_tiny: Vec<f64> = y.iter().map(|&v| v * 1e-16).collect();
+        let rep_tiny = evaluate_factor_attribution(&y_tiny, &f_ret, &names, 4, 252.0)
+            .expect("tiny-y scale invariance");
+        assert_close(
+            rep_tiny.alpha_t_stat_ols,
+            rep.alpha_t_stat_ols,
+            1e-10,
+            1e-10,
+            "tiny alpha_t_ols",
+        );
+        assert_close(
+            rep_tiny.alpha_p_value_ols,
+            rep.alpha_p_value_ols,
+            0.0,
+            1e-10,
+            "tiny alpha_p_ols",
+        );
+        assert_close(
+            rep_tiny.alpha_t_stat_hac,
+            rep.alpha_t_stat_hac,
+            1e-10,
+            1e-10,
+            "tiny alpha_t_hac",
+        );
+        assert_close(
+            rep_tiny.alpha_p_value_hac,
+            rep.alpha_p_value_hac,
+            0.0,
+            1e-10,
+            "tiny alpha_p_hac",
+        );
+        assert_close(rep_tiny.r_squared, rep.r_squared, 1e-11, 1e-10, "tiny r2");
 
         for j in 0..3 {
             let term = &rep.factors[j];

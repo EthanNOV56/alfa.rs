@@ -4,7 +4,7 @@
 //! `so-linalg` (`SvdSolver`). Depends strictly on `crate::error::RiskError`, `so-linalg`,
 //! and `so-multivar`.
 
-use so_linalg::{Mat, Par, SvdSolver};
+use so_linalg::{Mat, Par, SvdSolver, exact_pow2_scale};
 use so_multivar::Pca;
 
 use crate::error::RiskError;
@@ -18,25 +18,23 @@ fn canonicalize_zero(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-#[inline]
-fn exact_pow2_scale(v: f64) -> f64 {
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let highest_bit = 63 - v.to_bits().leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
-
-/// Overflow-safe arithmetic mean of a non-empty slice of finite values.
+/// Overflow-safe two-pass compensated arithmetic mean of a non-empty finite iterator,
+/// preserving full 53-bit precision on large-offset columns (e.g. `1e14 + O(1)`).
 fn safe_column_mean(values: impl Iterator<Item = f64> + Clone, count: usize) -> f64 {
     let n = count as f64;
     let sum: f64 = values.clone().sum();
-    if sum.is_finite() {
-        canonicalize_zero(sum / n)
+    let m0 = if sum.is_finite() {
+        sum / n
     } else {
-        canonicalize_zero(values.map(|v| v / n).sum())
-    }
+        values.clone().map(|v| v / n).sum()
+    };
+    let corr_sum: f64 = values.clone().map(|v| v - m0).sum();
+    let corr = if corr_sum.is_finite() {
+        corr_sum / n
+    } else {
+        values.map(|v| (v - m0) / n).sum()
+    };
+    canonicalize_zero(m0 + corr)
 }
 
 /// Apply deterministic sign anchoring to a single loading vector in place:
@@ -556,18 +554,41 @@ pub fn rolling_pca_residuals(
             }
             let mean_i = if is_const {
                 canonicalize_zero(first)
-            } else if sum.is_finite() {
-                canonicalize_zero(sum / (cnt as f64))
             } else {
-                let mut acc = 0.0_f64;
                 let cnt_f = cnt as f64;
+                let m0 = if sum.is_finite() {
+                    sum / cnt_f
+                } else {
+                    let mut acc = 0.0_f64;
+                    for s in w_start..t {
+                        let v = returns[s * n_assets + i];
+                        if v.is_finite() {
+                            acc += v / cnt_f;
+                        }
+                    }
+                    acc
+                };
+                // Second pass compensates rounding loss on large-offset series (`1e14 + O(1)`).
+                let mut corr_sum = 0.0_f64;
                 for s in w_start..t {
                     let v = returns[s * n_assets + i];
                     if v.is_finite() {
-                        acc += v / cnt_f;
+                        corr_sum += v - m0;
                     }
                 }
-                canonicalize_zero(acc)
+                let corr = if corr_sum.is_finite() {
+                    corr_sum / cnt_f
+                } else {
+                    let mut acc = 0.0_f64;
+                    for s in w_start..t {
+                        let v = returns[s * n_assets + i];
+                        if v.is_finite() {
+                            acc += (v - m0) / cnt_f;
+                        }
+                    }
+                    acc
+                };
+                canonicalize_zero(m0 + corr)
             };
             active_meta.push((i, mean_i, is_const));
         }
@@ -1253,5 +1274,45 @@ mod tests {
             rolling_pca_residuals(&[0.01, f64::INFINITY, 0.02, 0.03], None, 2, 2, 2, 1, 2),
             Err(RiskError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn two_pass_mean_preserves_precision_on_large_offset_windows() {
+        // 100-row window with 1e14 offset + O(1) alternating signal: two-pass mean recovers
+        // exact offset + 0.0 without catastrophic cancellation.
+        let n_obs = 100_usize;
+        let offset = 1.0e14_f64;
+        let mut x = vec![0.0_f64; n_obs * 2];
+        for t in 0..n_obs {
+            let sig = if t % 2 == 0 { 1.0 } else { -1.0 };
+            x[t * 2] = offset + sig;
+            x[t * 2 + 1] = -offset + 2.0 * sig;
+        }
+        let fit = fit_pca_top_k(
+            &x,
+            n_obs,
+            2,
+            &PcaConfig {
+                n_components: 1,
+                center: true,
+                l1_normalize: false,
+                anchor_col0_positive: true,
+            },
+        )
+        .expect("large offset PCA");
+        assert!((fit.mean[0] - offset).abs() <= 1e-2);
+        assert!((fit.mean[1] + offset).abs() <= 1e-2);
+        assert!((fit.components[0] - 1.0 / 5.0_f64.sqrt()).abs() < 1e-11);
+        assert!((fit.components[1] - 2.0 / 5.0_f64.sqrt()).abs() < 1e-11);
+
+        // Rolling PCA over window = 100 on the same large-offset 2-asset panel:
+        // date 100 has exact rank-1 basis [1, 2]/sqrt(5) matching unshifted basis.
+        let mut r = x;
+        r.extend_from_slice(&[1.0, 2.0]);
+        let roll = rolling_pca_residuals(&r, None, n_obs + 1, 2, n_obs, 1, n_obs)
+            .expect("large offset rolling PCA");
+        assert_eq!(roll.basis_ranks[n_obs], 1);
+        assert!(roll.residuals[n_obs * 2].abs() < 1e-11);
+        assert!(roll.residuals[n_obs * 2 + 1].abs() < 1e-11);
     }
 }
