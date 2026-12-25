@@ -35,6 +35,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cap-fs-ext.workspace = true

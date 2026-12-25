@@ -16,7 +16,7 @@ use crate::panel::dataspec::dsl_parse::{DslAst, ast_referenced_cols, parse_dsl};
 use crate::panel::dataspec::table::{ColumnData, DataTable};
 
 #[inline]
-pub(super) fn valid_f64(vals: &[f64], mask: &[u8], i: usize) -> Option<f64> {
+pub(crate) fn valid_f64(vals: &[f64], mask: &[u8], i: usize) -> Option<f64> {
     if mask.get(i).copied().unwrap_or(0) != 0 {
         vals.get(i).copied().filter(|v| v.is_finite())
     } else {
@@ -292,7 +292,7 @@ pub(super) fn map_event_date_to_cal_pos(all_cal: &[i32], ed: i32) -> Option<i64>
     Some(all_cal.partition_point(|&c| c < ed) as i64)
 }
 
-pub(super) fn resolve_sym_col(table: &DataTable, preferred: &str) -> String {
+pub(crate) fn resolve_sym_col(table: &DataTable, preferred: &str) -> String {
     if table.has_column(preferred) {
         return preferred.to_string();
     }
@@ -360,10 +360,10 @@ pub(super) fn merge_sorted_unique(a: &[i32], b: &[i32]) -> Vec<i32> {
 }
 
 // ---------------------------------------------------------------------------
-// Intraday Rollup Aggregators
+// Intraday Rollup Aggregators (including conditional *_if time-slice aggs)
 // ---------------------------------------------------------------------------
 
-pub(super) enum ParsedRollupAgg {
+pub(crate) enum RollupAggKind {
     Sum(DslAst),
     Mean(DslAst),
     Std(DslAst),
@@ -379,38 +379,46 @@ pub(super) enum ParsedRollupAgg {
     Corr(DslAst, DslAst),
 }
 
+pub(crate) struct ParsedRollupAgg {
+    pub(crate) kind: RollupAggKind,
+    pub(crate) cond: Option<DslAst>,
+}
+
 impl ParsedRollupAgg {
-    pub(super) fn is_count(&self) -> bool {
-        matches!(self, Self::Count(_))
+    pub(crate) fn is_count(&self) -> bool {
+        matches!(self.kind, RollupAggKind::Count(_))
     }
 
-    pub(super) fn referenced_cols(&self, out: &mut HashSet<String>) {
-        match self {
-            Self::Sum(a)
-            | Self::Mean(a)
-            | Self::Std(a)
-            | Self::Skew(a)
-            | Self::Kurt(a)
-            | Self::Quantile(a, _)
-            | Self::First(a)
-            | Self::Last(a)
-            | Self::Min(a)
-            | Self::Max(a) => {
+    pub(crate) fn referenced_cols(&self, out: &mut HashSet<String>) {
+        match &self.kind {
+            RollupAggKind::Sum(a)
+            | RollupAggKind::Mean(a)
+            | RollupAggKind::Std(a)
+            | RollupAggKind::Skew(a)
+            | RollupAggKind::Kurt(a)
+            | RollupAggKind::Quantile(a, _)
+            | RollupAggKind::First(a)
+            | RollupAggKind::Last(a)
+            | RollupAggKind::Min(a)
+            | RollupAggKind::Max(a) => {
                 out.extend(ast_referenced_cols(a));
             }
-            Self::Count(Some(a)) => {
+            RollupAggKind::Count(Some(a)) => {
                 out.extend(ast_referenced_cols(a));
             }
-            Self::Count(None) => {}
-            Self::Cov(a, b) | Self::Corr(a, b) => {
+            RollupAggKind::Count(None) => {}
+            RollupAggKind::Cov(a, b) | RollupAggKind::Corr(a, b) => {
                 out.extend(ast_referenced_cols(a));
                 out.extend(ast_referenced_cols(b));
             }
         }
+        if let Some(ref c) = self.cond {
+            out.extend(ast_referenced_cols(c));
+        }
     }
 }
 
-pub(super) fn parse_rollup_agg(expr: &str) -> Result<ParsedRollupAgg, DataError> {
+pub(crate) fn parse_rollup_agg(expr: &str) -> Result<ParsedRollupAgg, DataError> {
     let ast = parse_dsl(expr)?;
     let DslAst::Call { name, args } = ast else {
         return Err(DataError::Contract {
@@ -418,87 +426,170 @@ pub(super) fn parse_rollup_agg(expr: &str) -> Result<ParsedRollupAgg, DataError>
         });
     };
     let mut it = args.into_iter();
-    match name.as_str() {
-        "sum" => Ok(ParsedRollupAgg::Sum(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("sum() requires 1 argument in {expr:?}"),
+    let req = |it: &mut std::vec::IntoIter<DslAst>, op: &str, expected: &str| {
+        it.next().ok_or_else(|| DataError::Contract {
+            detail: format!("{op}() requires {expected} in {expr:?}"),
+        })
+    };
+    let ensure_done = |it: &mut std::vec::IntoIter<DslAst>, op: &str| {
+        if it.next().is_some() {
+            return Err(DataError::Contract {
+                detail: format!("{op}() received too many arguments in {expr:?}"),
+            });
+        }
+        Ok(())
+    };
+
+    let (kind, cond) = match name.as_str() {
+        "sum" => {
+            let a = req(&mut it, "sum", "1 argument")?;
+            ensure_done(&mut it, "sum")?;
+            (RollupAggKind::Sum(a), None)
+        }
+        "sum_if" => {
+            let a = req(&mut it, "sum_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "sum_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "sum_if")?;
+            (RollupAggKind::Sum(a), Some(c))
+        }
+        "mean" => {
+            let a = req(&mut it, "mean", "1 argument")?;
+            ensure_done(&mut it, "mean")?;
+            (RollupAggKind::Mean(a), None)
+        }
+        "mean_if" => {
+            let a = req(&mut it, "mean_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "mean_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "mean_if")?;
+            (RollupAggKind::Mean(a), Some(c))
+        }
+        "std" => {
+            let a = req(&mut it, "std", "1 argument")?;
+            ensure_done(&mut it, "std")?;
+            (RollupAggKind::Std(a), None)
+        }
+        "std_if" => {
+            let a = req(&mut it, "std_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "std_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "std_if")?;
+            (RollupAggKind::Std(a), Some(c))
+        }
+        "skew" => {
+            let a = req(&mut it, "skew", "1 argument")?;
+            ensure_done(&mut it, "skew")?;
+            (RollupAggKind::Skew(a), None)
+        }
+        "skew_if" => {
+            let a = req(&mut it, "skew_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "skew_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "skew_if")?;
+            (RollupAggKind::Skew(a), Some(c))
+        }
+        "kurt" => {
+            let a = req(&mut it, "kurt", "1 argument")?;
+            ensure_done(&mut it, "kurt")?;
+            (RollupAggKind::Kurt(a), None)
+        }
+        "kurt_if" => {
+            let a = req(&mut it, "kurt_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "kurt_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "kurt_if")?;
+            (RollupAggKind::Kurt(a), Some(c))
+        }
+        "first" => {
+            let a = req(&mut it, "first", "1 argument")?;
+            ensure_done(&mut it, "first")?;
+            (RollupAggKind::First(a), None)
+        }
+        "first_if" => {
+            let a = req(&mut it, "first_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "first_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "first_if")?;
+            (RollupAggKind::First(a), Some(c))
+        }
+        "last" => {
+            let a = req(&mut it, "last", "1 argument")?;
+            ensure_done(&mut it, "last")?;
+            (RollupAggKind::Last(a), None)
+        }
+        "last_if" => {
+            let a = req(&mut it, "last_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "last_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "last_if")?;
+            (RollupAggKind::Last(a), Some(c))
+        }
+        "min" => {
+            let a = req(&mut it, "min", "1 argument")?;
+            ensure_done(&mut it, "min")?;
+            (RollupAggKind::Min(a), None)
+        }
+        "min_if" => {
+            let a = req(&mut it, "min_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "min_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "min_if")?;
+            (RollupAggKind::Min(a), Some(c))
+        }
+        "max" => {
+            let a = req(&mut it, "max", "1 argument")?;
+            ensure_done(&mut it, "max")?;
+            (RollupAggKind::Max(a), None)
+        }
+        "max_if" => {
+            let a = req(&mut it, "max_if", "2 arguments (expr, cond)")?;
+            let c = req(&mut it, "max_if", "2 arguments (expr, cond)")?;
+            ensure_done(&mut it, "max_if")?;
+            (RollupAggKind::Max(a), Some(c))
+        }
+        "count" => {
+            let first = it.next();
+            ensure_done(&mut it, "count")?;
+            (RollupAggKind::Count(first), None)
+        }
+        "count_if" => {
+            let first = req(&mut it, "count_if", "1 or 2 arguments")?;
+            match it.next() {
+                Some(cond) => {
+                    ensure_done(&mut it, "count_if")?;
+                    (RollupAggKind::Count(Some(first)), Some(cond))
+                }
+                None => (RollupAggKind::Count(None), Some(first)),
             }
-        })?)),
-        "mean" => Ok(ParsedRollupAgg::Mean(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("mean() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "std" => Ok(ParsedRollupAgg::Std(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("std() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "skew" => Ok(ParsedRollupAgg::Skew(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("skew() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "kurt" => Ok(ParsedRollupAgg::Kurt(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("kurt() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "first" => Ok(ParsedRollupAgg::First(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("first() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "last" => Ok(ParsedRollupAgg::Last(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("last() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "min" => Ok(ParsedRollupAgg::Min(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("min() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "max" => Ok(ParsedRollupAgg::Max(it.next().ok_or_else(|| {
-            DataError::Contract {
-                detail: format!("max() requires 1 argument in {expr:?}"),
-            }
-        })?)),
-        "count" => Ok(ParsedRollupAgg::Count(it.next())),
+        }
         "quantile" => {
-            let inner = it.next().ok_or_else(|| DataError::Contract {
-                detail: format!("quantile() requires 2 arguments in {expr:?}"),
-            })?;
-            let q_node = it.next().ok_or_else(|| DataError::Contract {
-                detail: format!("quantile() requires 2 arguments in {expr:?}"),
-            })?;
+            let inner = req(&mut it, "quantile", "2 arguments")?;
+            let q_node = req(&mut it, "quantile", "2 arguments")?;
+            ensure_done(&mut it, "quantile")?;
             let q = extract_const_num(&q_node).ok_or_else(|| DataError::Contract {
                 detail: format!("quantile() second argument must be numeric literal in {expr:?}"),
             })?;
-            Ok(ParsedRollupAgg::Quantile(inner, q))
+            (RollupAggKind::Quantile(inner, q), None)
         }
         "cov" => {
-            let y = it.next().ok_or_else(|| DataError::Contract {
-                detail: format!("cov() requires 2 arguments in {expr:?}"),
-            })?;
-            let x = it.next().ok_or_else(|| DataError::Contract {
-                detail: format!("cov() requires 2 arguments in {expr:?}"),
-            })?;
-            Ok(ParsedRollupAgg::Cov(y, x))
+            let y = req(&mut it, "cov", "2 arguments")?;
+            let x = req(&mut it, "cov", "2 arguments")?;
+            ensure_done(&mut it, "cov")?;
+            (RollupAggKind::Cov(y, x), None)
         }
         "corr" => {
-            let y = it.next().ok_or_else(|| DataError::Contract {
-                detail: format!("corr() requires 2 arguments in {expr:?}"),
-            })?;
-            let x = it.next().ok_or_else(|| DataError::Contract {
-                detail: format!("corr() requires 2 arguments in {expr:?}"),
-            })?;
-            Ok(ParsedRollupAgg::Corr(y, x))
+            let y = req(&mut it, "corr", "2 arguments")?;
+            let x = req(&mut it, "corr", "2 arguments")?;
+            ensure_done(&mut it, "corr")?;
+            (RollupAggKind::Corr(y, x), None)
         }
-        other => Err(DataError::Contract {
-            detail: format!("unsupported IntradayRollupJoin aggregation {other:?} in {expr:?}"),
-        }),
-    }
+        "corr_if" => {
+            let y = req(&mut it, "corr_if", "3 arguments (y, x, cond)")?;
+            let x = req(&mut it, "corr_if", "3 arguments (y, x, cond)")?;
+            let c = req(&mut it, "corr_if", "3 arguments (y, x, cond)")?;
+            ensure_done(&mut it, "corr_if")?;
+            (RollupAggKind::Corr(y, x), Some(c))
+        }
+        other => {
+            return Err(DataError::Contract {
+                detail: format!("unsupported IntradayRollupJoin aggregation {other:?} in {expr:?}"),
+            });
+        }
+    };
+    Ok(ParsedRollupAgg { kind, cond })
 }
 
 pub(super) fn agg_slice_unary(
@@ -506,10 +597,10 @@ pub(super) fn agg_slice_unary(
     mask: &[u8],
     start: usize,
     end: usize,
-    kind: &ParsedRollupAgg,
+    kind: &RollupAggKind,
 ) -> Option<f64> {
     match kind {
-        ParsedRollupAgg::Sum(_) => {
+        RollupAggKind::Sum(_) => {
             let mut sum = 0.0;
             let mut any = false;
             for r in start..end {
@@ -520,7 +611,7 @@ pub(super) fn agg_slice_unary(
             }
             any.then_some(sum)
         }
-        ParsedRollupAgg::Mean(_) => {
+        RollupAggKind::Mean(_) => {
             let mut sum = 0.0;
             let mut cnt = 0usize;
             for r in start..end {
@@ -531,7 +622,7 @@ pub(super) fn agg_slice_unary(
             }
             (cnt > 0).then(|| sum / cnt as f64)
         }
-        ParsedRollupAgg::First(_) => {
+        RollupAggKind::First(_) => {
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
                     return Some(v);
@@ -539,7 +630,7 @@ pub(super) fn agg_slice_unary(
             }
             None
         }
-        ParsedRollupAgg::Last(_) => {
+        RollupAggKind::Last(_) => {
             for r in (start..end).rev() {
                 if let Some(v) = valid_f64(vals, mask, r) {
                     return Some(v);
@@ -547,7 +638,7 @@ pub(super) fn agg_slice_unary(
             }
             None
         }
-        ParsedRollupAgg::Min(_) => {
+        RollupAggKind::Min(_) => {
             let mut best: Option<f64> = None;
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
@@ -556,7 +647,7 @@ pub(super) fn agg_slice_unary(
             }
             best
         }
-        ParsedRollupAgg::Max(_) => {
+        RollupAggKind::Max(_) => {
             let mut best: Option<f64> = None;
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
@@ -565,7 +656,7 @@ pub(super) fn agg_slice_unary(
             }
             best
         }
-        ParsedRollupAgg::Std(_) => {
+        RollupAggKind::Std(_) => {
             let mut buf = Vec::new();
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
@@ -581,7 +672,7 @@ pub(super) fn agg_slice_unary(
             let s = (ss / (nf - 1.0)).sqrt();
             s.is_finite().then_some(s)
         }
-        ParsedRollupAgg::Skew(_) => {
+        RollupAggKind::Skew(_) => {
             let mut buf = Vec::new();
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
@@ -609,7 +700,7 @@ pub(super) fn agg_slice_unary(
             let sk = m3 / m2.powf(1.5);
             sk.is_finite().then_some(sk)
         }
-        ParsedRollupAgg::Kurt(_) => {
+        RollupAggKind::Kurt(_) => {
             let mut buf = Vec::new();
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
@@ -637,7 +728,7 @@ pub(super) fn agg_slice_unary(
             let ku = m4 / (m2 * m2) - 3.0;
             ku.is_finite().then_some(ku)
         }
-        ParsedRollupAgg::Quantile(_, q) => {
+        RollupAggKind::Quantile(_, q) => {
             let mut buf = Vec::new();
             for r in start..end {
                 if let Some(v) = valid_f64(vals, mask, r) {
@@ -656,9 +747,7 @@ pub(super) fn agg_slice_unary(
             let v_hi = buf.get(hi).copied()?;
             Some(v_lo + frac * (v_hi - v_lo))
         }
-        ParsedRollupAgg::Count(_) | ParsedRollupAgg::Cov(_, _) | ParsedRollupAgg::Corr(_, _) => {
-            None
-        }
+        RollupAggKind::Count(_) | RollupAggKind::Cov(_, _) | RollupAggKind::Corr(_, _) => None,
     }
 }
 

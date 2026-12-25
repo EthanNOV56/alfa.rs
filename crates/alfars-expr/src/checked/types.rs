@@ -457,6 +457,7 @@ pub(crate) fn compute_node_supports(
                 | "cs_winsorize_sigma"
                 | "cs_demean"
                 | "cs_neutralize"
+                | "cs_orth"
                 | "cs_mean"
                 | "cs_sum"
                 | "cs_max"

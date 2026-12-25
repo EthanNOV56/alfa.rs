@@ -978,6 +978,19 @@ pub fn load_table_raw(
             cutoff,
             min_date,
         )?,
+        SourceRef::Path(path) if super::sources::zip_parquet::is_zip_parquet_source(path) => {
+            super::sources::zip_parquet::load_zip_parquet_table(
+                path,
+                &super::sources::zip_parquet::ZipLimits {
+                    allow_nested_paths: true,
+                    ..super::sources::zip_parquet::ZipLimits::default()
+                },
+                cutoff,
+                min_date,
+                eff_date_col,
+                select_cols,
+            )?
+        }
         SourceRef::Path(_) | SourceRef::Files(_) => {
             let resolved = resolve_table_source_files(
                 source,
@@ -1235,6 +1248,22 @@ pub fn fingerprint_source(
 ) -> Result<Value, DataError> {
     let eff_pkeys = partition_keys_override.or(source.partition_keys.as_deref());
     match &source.source {
+        SourceRef::Path(path) if super::sources::zip_parquet::is_zip_parquet_source(path) => {
+            let archives =
+                super::sources::zip_parquet::resolve_zip_archives(path, cutoff, min_date)?;
+            let mut entries = Vec::with_capacity(archives.len());
+            for archive in &archives {
+                let (size, mtime_ns) = stat_file_entry(archive)?;
+                entries.push(json!([path_to_posix(archive), size, mtime_ns]));
+            }
+            Ok(json!({
+                "files": entries,
+                "glob": source.glob,
+                "hive": false,
+                "kind": "zip_parquet",
+                "root": path_to_posix(path),
+            }))
+        }
         SourceRef::Path(_) | SourceRef::Files(_) => {
             let resolved = resolve_table_source_files(
                 source,

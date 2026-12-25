@@ -11,6 +11,7 @@ keywords = ["quantitative-finance", "cli", "market-data", "parquet", "ingestion"
 categories = ["finance", "command-line-utilities"]
 
 [dependencies]
+alfars-contracts.workspace = true
 alfars-core.workspace = true
 alfars-data.workspace = true
 alfars-distributed.workspace = true
@@ -29,9 +30,9 @@ toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
-zip.workspace = true
 
 [dev-dependencies]
+alfars-data = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [[bin]]

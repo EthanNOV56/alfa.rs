@@ -4,7 +4,7 @@
 //! Single-panel completed-period calendar resampling (`1D -> 1W/1M/1Q`) belongs
 //! exclusively to L2 `alfars-expr::calendar_resample` (ADR-008).
 
-mod common;
+pub(crate) mod common;
 pub mod joins;
 mod joins_dense;
 mod joins_event;

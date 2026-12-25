@@ -509,6 +509,62 @@ pub(crate) fn cs_neutralize_f64(y: &[f64], xs: &[&[f64]]) -> Vec<f64> {
     out
 }
 
+/// Per-date cross-sectional Frisch-Waugh-Lovell (FWL) orthogonalization of `y` against
+/// categorical `group_key` indicators and arbitrary continuous covariates `xs` (`cs_orth`).
+///
+/// Reuses [`FwlRowBasis`] (exact two-pass weighted Modified Gram-Schmidt after within-group
+/// demeaning), gracefully skipping zero-variance/collinear covariates and mapping assets with
+/// non-finite `y`, `group_key`, or any covariate to `NaN`.
+pub(crate) fn cs_orth_f64(y: &[f64], group_key: &[f64], covariates: &[&[f64]]) -> Vec<f64> {
+    let n = y.len();
+    let mut out = vec![f64::NAN; n];
+    if n == 0 || group_key.len() != n || covariates.iter().any(|c| c.len() != n) {
+        return out;
+    }
+
+    let mut active_idx: Vec<usize> = Vec::with_capacity(n);
+    let mut active_vals: Vec<f64> = Vec::with_capacity(n);
+    let mut group_map: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+    let mut group_ids: Vec<Option<usize>> = vec![None; n];
+
+    for i in 0..n {
+        let yi = y[i];
+        if !yi.is_finite() {
+            continue;
+        }
+        active_idx.push(i);
+        active_vals.push(yi);
+        let gi = group_key[i];
+        if gi.is_finite() {
+            // Canonicalize -0.0 -> +0.0 before bucketing by exact IEEE-754 bits.
+            let bits = (if gi == 0.0 { 0.0_f64 } else { gi }).to_bits();
+            let next_id = group_map.len();
+            let bucket = *group_map.entry(bits).or_insert(next_id);
+            group_ids[i] = Some(bucket);
+        }
+    }
+
+    if active_idx.is_empty() || group_map.is_empty() {
+        return out;
+    }
+
+    let basis = FwlRowBasis::build(
+        &active_idx,
+        Some(&group_ids),
+        group_map.len(),
+        false,
+        None,
+        covariates,
+    );
+    let (residuals, _) = basis.project(&active_vals);
+    for (&asset_i, &res) in basis.reg_assets().iter().zip(residuals.iter()) {
+        if res.is_finite() {
+            out[asset_i] = res;
+        }
+    }
+    out
+}
+
 /// Row-major log-cap cross-sectional OLS neutralization `x ~ 1 + ln(cap)`.
 pub(crate) fn panel_cs_cap_neu(x: ArrayView2<'_, f64>, cap: ArrayView2<'_, f64>) -> Array2<f64> {
     let (n_rows, n_instr) = x.dim();

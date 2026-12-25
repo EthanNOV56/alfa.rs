@@ -67,7 +67,7 @@ winsafe = ["alfars-persistence"]
 zeroize = ["alfars-persistence"]
 tracing-appender = ["alfars-cli"]
 time = ["alfars-cli"]
-zip = ["alfars-cli"]
+zip = ["alfars-data"]
 
 [unsafe_audit]
 forbid_crates = [

@@ -20,7 +20,7 @@ pub(crate) use group_agg::{
 };
 pub use neutralize::FwlRowBasis;
 pub(crate) use neutralize::{
-    CsOlsOutput, cs_neutralize_f64, cs_paired_ols, cs_regresi_f64, panel_cs_cap_neu,
+    CsOlsOutput, cs_neutralize_f64, cs_orth_f64, cs_paired_ols, cs_regresi_f64, panel_cs_cap_neu,
 };
 pub use transform::{
     CsStandardizeMode, CsWinsorizeMode, MAD_NORMAL_SCALE, sorted_quantile,

@@ -9,20 +9,17 @@
 //! stream to disk, copies stream, and verification compares record batches
 //! in lockstep — no full-table materialization anywhere (OOM discipline).
 
+use alfars_data::storage::sources::zip_parquet::{ZipLimits, stream_zip_parquet_entries};
 use alfars_persistence::PersistenceError;
 use alfars_persistence::atomic::{AtomicWriteOptions, write_with_atomic};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Maximum number of archive entries allowed in one yearly zip archive.
-pub const MAX_ZIP_ENTRIES: usize = 1_024;
-/// Maximum uncompressed size allowed for a single day parquet entry (512 MiB).
-pub const MAX_ZIP_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-/// Maximum cumulative uncompressed bytes extracted from one yearly zip (8 GiB).
-pub const MAX_ZIP_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub use alfars_data::storage::sources::zip_parquet::{
+    MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES,
+};
 
 const ATOMIC_MIGRATE_OPTS: AtomicWriteOptions = AtomicWriteOptions {
     create_parents: true,
@@ -150,72 +147,33 @@ fn extract_zip_with_limits(
     max_entry_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<(), MigrateError> {
-    let file = std::fs::File::open(zip_path).map_err(io_err(zip_path))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| MigrateError::Zip {
-        path: zip_path.to_path_buf(),
-        reason: e.to_string(),
-    })?;
-    if archive.len() > max_entries {
-        return Err(MigrateError::Zip {
-            path: zip_path.to_path_buf(),
-            reason: format!(
-                "zip archive has {} entries (limit {max_entries})",
-                archive.len()
-            ),
-        });
-    }
+    let limits = ZipLimits {
+        max_entries,
+        max_entry_bytes,
+        max_total_bytes,
+        allow_nested_paths: false,
+    };
     std::fs::create_dir_all(staging).map_err(io_err(staging))?;
-    let mut total_extracted = 0u64;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| MigrateError::Zip {
-            path: zip_path.to_path_buf(),
-            reason: e.to_string(),
-        })?;
-        let name = entry
-            .name()
-            .map_err(|e| MigrateError::Zip {
-                path: zip_path.to_path_buf(),
-                reason: e.to_string(),
-            })?
-            .into_owned();
-        if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
-            return Err(MigrateError::Zip {
-                path: zip_path.to_path_buf(),
-                reason: format!("unsafe zip entry path {name:?}"),
-            });
-        }
-        let Some(day) = day_of_file(&name) else {
-            continue; // archives may carry non-day payloads; skip, don't fail
+    stream_zip_parquet_entries(zip_path, &limits, None, None, |entry, reader| {
+        let Some(day) = day_of_file(&entry.entry_name) else {
+            return Ok(());
         };
-        let remaining = max_total_bytes.saturating_sub(total_extracted);
-        let entry_cap = max_entry_bytes.min(remaining);
         let target = staging.join(format!("{day}.parquet"));
-        let mut copied = 0u64;
         write_with_atomic(&target, &ATOMIC_MIGRATE_OPTS, |out| {
-            let mut limited = (&mut entry).take(entry_cap.saturating_add(1));
-            let n = std::io::copy(&mut limited, out)
+            std::io::copy(reader, out)
                 .map_err(|e| PersistenceError::Io(format!("zip extract write failed: {e}")))?;
-            if n > entry_cap {
-                return Err(PersistenceError::LimitExceeded(
-                    "zip extraction exceeded byte cap".to_string(),
-                ));
-            }
-            copied = n;
             Ok(())
         })
-        .map_err(|err| match err {
-            PersistenceError::LimitExceeded(reason) => MigrateError::Zip {
-                path: zip_path.to_path_buf(),
-                reason,
-            },
-            other => MigrateError::Io {
-                path: target.clone(),
-                reason: other.to_string(),
-            },
+        .map_err(|err| alfars_data::DataError::Storage {
+            stage: "migrate.extract_zip".into(),
+            reason: err.to_string(),
         })?;
-        total_extracted = total_extracted.saturating_add(copied);
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(|err| MigrateError::Zip {
+        path: zip_path.to_path_buf(),
+        reason: err.to_string(),
+    })
 }
 
 /// Row count from parquet footer metadata alone (no data pages read).
@@ -448,7 +406,6 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;
-    use std::io::Write;
     use std::sync::Arc;
 
     /// Deterministic synthetic day Parquet fixture (explicitly labeled synthetic
@@ -494,19 +451,9 @@ mod tests {
         lake
     }
 
-    /// Zip synthetic day parquet files into a `{year}.zip` sample archive.
+    /// Zip synthetic day parquet files into a `{year}.zip` sample archive via `alfars-data::testkit`.
     fn write_sample_zip(zip_path: &Path, files: &[PathBuf]) {
-        let file = std::fs::File::create(zip_path).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for src in files {
-            let name = src.file_name().unwrap().to_string_lossy().to_string();
-            writer.start_file(name, options).unwrap();
-            let mut input = std::fs::File::open(src).unwrap();
-            std::io::copy(&mut input, &mut writer).unwrap();
-        }
-        writer.finish().unwrap();
+        alfars_data::testkit::write_test_zip_files(zip_path, files).unwrap();
     }
 
     /// Migration anchor: a synthetic sample zip migrates into the hive layout
@@ -630,15 +577,11 @@ mod tests {
 
         // 1. Single entry exceeds byte cap (highly compressible zero payload).
         let bomb_zip = tmp.path().join("bomb.zip");
-        {
-            let file = std::fs::File::create(&bomb_zip).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            writer.start_file("20110104.parquet", options).unwrap();
-            writer.write_all(&vec![0u8; 8192]).unwrap();
-            writer.finish().unwrap();
-        }
+        alfars_data::testkit::write_test_zip_archive(
+            &bomb_zip,
+            &[("20110104.parquet", &vec![0u8; 8192])],
+        )
+        .unwrap();
         let err = extract_zip_with_limits(&bomb_zip, &staging, 16, 4096, 65536).unwrap_err();
         assert!(
             matches!(err, MigrateError::Zip { ref reason, .. } if reason.contains("byte cap")),
@@ -648,17 +591,14 @@ mod tests {
 
         // 2. Cumulative total bytes across multiple entries exceeds total cap.
         let total_zip = tmp.path().join("total.zip");
-        {
-            let file = std::fs::File::create(&total_zip).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated);
-            writer.start_file("20110104.parquet", options).unwrap();
-            writer.write_all(&vec![1u8; 3000]).unwrap();
-            writer.start_file("20110105.parquet", options).unwrap();
-            writer.write_all(&vec![2u8; 3000]).unwrap();
-            writer.finish().unwrap();
-        }
+        alfars_data::testkit::write_test_zip_archive(
+            &total_zip,
+            &[
+                ("20110104.parquet", &vec![1u8; 3000]),
+                ("20110105.parquet", &vec![2u8; 3000]),
+            ],
+        )
+        .unwrap();
         let staging2 = tmp.path().join("staging2");
         let err2 = extract_zip_with_limits(&total_zip, &staging2, 16, 4096, 4096).unwrap_err();
         assert!(
@@ -677,15 +617,11 @@ mod tests {
 
         // 4. Path-traversal entry name rejected before any write.
         let trav_zip = tmp.path().join("traversal.zip");
-        {
-            let file = std::fs::File::create(&trav_zip).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            writer.start_file("../20110104.parquet", options).unwrap();
-            writer.write_all(b"evil").unwrap();
-            writer.finish().unwrap();
-        }
+        alfars_data::testkit::write_test_zip_archive(
+            &trav_zip,
+            &[("../20110104.parquet", b"evil")],
+        )
+        .unwrap();
         let staging4 = tmp.path().join("staging4");
         let err4 = extract_zip_with_limits(&trav_zip, &staging4, 16, 4096, 65536).unwrap_err();
         assert!(

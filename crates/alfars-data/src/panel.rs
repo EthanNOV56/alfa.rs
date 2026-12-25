@@ -6,6 +6,7 @@ pub mod align;
 pub mod core;
 pub mod dataspec;
 pub mod dense;
+pub mod intraday_panel;
 
 pub use core::{
     PANEL_CALENDAR_RULE_SCHEMA, PANEL_LAYOUT, PANEL_WIRE_MAX_SCALAR_WRITE_BYTES, PANEL_WIRE_SCHEMA,
@@ -14,3 +15,6 @@ pub use core::{
     required_physical_input_fields,
 };
 pub use dense::{EphemeralChannel, EphemeralPanelBuild, build_ephemeral_panel};
+pub use intraday_panel::{
+    IntradayBarPanel, IntradayBarPanelBuffers, META_BAR_INTERVAL_MS, META_SESSION_SEGMENTS,
+};

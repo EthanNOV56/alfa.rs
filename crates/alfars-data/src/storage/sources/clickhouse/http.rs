@@ -20,7 +20,7 @@ use super::spec::{
     validate_ch_table_ident, validate_ch_where_clause,
 };
 
-const MAX_CLICKHOUSE_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_CLICKHOUSE_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CH_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_CH_CONNECT_TIMEOUT_SECS: u64 = 30;
 
@@ -312,7 +312,7 @@ where
     }
 }
 
-fn execute_http_post(
+pub(super) fn execute_http_post(
     endpoint: String,
     sql: String,
     user: Option<String>,
@@ -412,7 +412,7 @@ fn execute_http_post(
     })
 }
 
-fn probe_date_column_format(
+pub(super) fn probe_date_column_format(
     endpoint: &str,
     qualified_table: &str,
     date_col: &str,
@@ -451,7 +451,7 @@ fn probe_date_column_format(
     })
 }
 
-fn extract_host_secret(raw_url: &str) -> Option<String> {
+pub(super) fn extract_host_secret(raw_url: &str) -> Option<String> {
     let after_scheme = raw_url
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -465,7 +465,10 @@ fn extract_host_secret(raw_url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-fn resolve_cache_dir_with_env<F>(spec: &ClickHouseTableSpec, env_lookup: &F) -> Option<PathBuf>
+pub(super) fn resolve_cache_dir_with_env<F>(
+    spec: &ClickHouseTableSpec,
+    env_lookup: &F,
+) -> Option<PathBuf>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -477,7 +480,11 @@ where
     })
 }
 
-fn write_cache_bytes_atomic(cache_dir: &std::path::Path, cache_key: &str, payload: &[u8]) {
+pub(super) fn write_cache_bytes_atomic(
+    cache_dir: &std::path::Path,
+    cache_key: &str,
+    payload: &[u8],
+) {
     if payload.is_empty() {
         return;
     }
@@ -494,7 +501,7 @@ fn write_cache_bytes_atomic(cache_dir: &std::path::Path, cache_key: &str, payloa
 ///
 /// Fails closed with [`DataError::VisibilityBreach`] if the table is non-empty and either lacks
 /// `date_col` or contains any valid date strictly greater than `cutoff`.
-fn verify_table_cutoff_strict(
+pub(super) fn verify_table_cutoff_strict(
     table: &DataTable,
     date_col: &str,
     cutoff: NaiveDate,

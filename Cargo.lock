@@ -138,6 +138,7 @@ dependencies = [
 name = "alfars-cli"
 version = "0.6.0"
 dependencies = [
+ "alfars-contracts",
  "alfars-core",
  "alfars-data",
  "alfars-distributed",
@@ -157,7 +158,6 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "zip 9.9.0",
 ]
 
 [[package]]
@@ -208,6 +208,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "zip 9.9.0",
 ]
 
 [[package]]

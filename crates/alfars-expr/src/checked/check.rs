@@ -559,6 +559,7 @@ fn validate_node(
                     "cs_regresi"
                         | "cs_regresi_min"
                         | "cs_neutralize"
+                        | "cs_orth"
                         | "coalesce"
                         | "in_str"
                         | "interp_curve"

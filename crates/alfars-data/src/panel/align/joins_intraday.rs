@@ -13,17 +13,27 @@ use chrono::NaiveDate;
 use crate::DataError;
 
 use super::common::{
-    ParsedRollupAgg, agg_slice_pair, agg_slice_unary, apply_join_filter, parse_rollup_agg,
-    resolve_sym_col, valid_f64,
+    ParsedRollupAgg, RollupAggKind, agg_slice_pair, agg_slice_unary, apply_join_filter,
+    parse_rollup_agg, resolve_sym_col, valid_f64,
 };
 use crate::panel::dataspec::dsl::{
     DslEvalContext, DslValueKind, EvalVal, Evaluator, IntradayBarContext,
     eval_dsl_ast_with_intraday, extract_const_num,
 };
-use crate::panel::dataspec::dsl_parse::{DslAst, LitVal, ast_referenced_cols, parse_dsl};
-use crate::panel::dataspec::spec::{IntradayRollupJoinSpec, SessionClock, parse_hms_strict};
-use crate::panel::dataspec::table::{ColumnData, ColumnKind, DataTable, naive_date_to_epoch_days};
+use crate::panel::dataspec::dsl_parse::{
+    DslAst, LitVal, ast_called_ops, ast_referenced_cols, parse_dsl,
+};
+use crate::panel::dataspec::spec::{
+    IntradayRollupJoinSpec, SessionClock, SourceRef, parse_hms_strict,
+};
+use crate::panel::dataspec::table::{
+    ColumnData, ColumnKind, DataTable, epoch_days_to_naive_date, naive_date_to_epoch_days,
+};
 use crate::storage::io::{column_time_of_day_secs, load_table_raw};
+use crate::storage::sources::clickhouse::rollup::{
+    scatter_clickhouse_rollup_onto_primary, split_date_range_by_year,
+    try_load_clickhouse_rollup_with_env,
+};
 
 #[inline]
 fn next_trading_day(day: i32, full_cal_i32: &[i32]) -> i32 {
@@ -694,6 +704,96 @@ impl<'a> Evaluator<'a> {
             if any_null { Some(out_m) } else { None },
         ))
     }
+
+    /// `time_between(lo, hi)` or `time_between(time_col, lo, hi)`: inclusive time-of-day
+    /// slice predicate (`"HH:MM:SS"` strings or `HHMMSS` integers, `0 <= lo <= hi < 86400`).
+    pub(in crate::panel) fn eval_intraday_time_between(
+        &self,
+        args: &[DslAst],
+    ) -> Result<EvalVal, DataError> {
+        let parse_bound = |node: &DslAst| -> Result<i32, DataError> {
+            match node {
+                DslAst::Lit(LitVal::Str(s)) => {
+                    parse_hms_strict(s).ok_or_else(|| DataError::Contract {
+                        detail: format!(
+                            "time_between() invalid time literal {s:?} (expected HH:MM:SS)"
+                        ),
+                    })
+                }
+                _ => {
+                    let v = extract_const_num(node).ok_or_else(|| DataError::Contract {
+                        detail:
+                            "time_between() bounds must be 'HH:MM:SS' strings or HHMMSS integers"
+                                .into(),
+                    })?;
+                    if !v.is_finite() || v.fract() != 0.0 || !(0.0..=235_959.0).contains(&v) {
+                        return Err(DataError::Contract {
+                            detail: format!("time_between() invalid HHMMSS integer bound {v}"),
+                        });
+                    }
+                    let iv = v as i64;
+                    let h = (iv / 10_000) as i32;
+                    let m = ((iv / 100) % 100) as i32;
+                    let s = (iv % 100) as i32;
+                    if (0..=23).contains(&h) && (0..=59).contains(&m) && (0..=59).contains(&s) {
+                        Ok(h * 3600 + m * 60 + s)
+                    } else {
+                        Err(DataError::Contract {
+                            detail: format!("time_between() invalid HHMMSS integer bound {iv}"),
+                        })
+                    }
+                }
+            }
+        };
+
+        let n = self.n();
+        let (secs_owned, lo_node, hi_node): (Option<Vec<Option<i32>>>, &DslAst, &DslAst) =
+            match args {
+                [lo, hi] => {
+                    let _ = self.require_intraday("time_between")?;
+                    (None, lo, hi)
+                }
+                [DslAst::Col(col_name), lo, hi] => {
+                    let col = self
+                        .table
+                        .column(col_name)
+                        .ok_or_else(|| DataError::Contract {
+                            detail: format!("time_between() unknown time column {col_name:?}"),
+                        })?;
+                    (Some(column_time_of_day_secs(col)), lo, hi)
+                }
+                _ => {
+                    return Err(DataError::Contract {
+                        detail: format!(
+                            "time_between() expects 2 or 3 arguments ((lo, hi) or (time_col, lo, hi)), got {}",
+                            args.len()
+                        ),
+                    });
+                }
+            };
+
+        let lo_sec = parse_bound(lo_node)?;
+        let hi_sec = parse_bound(hi_node)?;
+        if lo_sec > hi_sec {
+            return Err(DataError::Contract {
+                detail: format!("time_between() requires lo <= hi (got {lo_sec} > {hi_sec})"),
+            });
+        }
+        let secs: &[Option<i32>] = match &secs_owned {
+            Some(v) => v.as_slice(),
+            None => self.require_intraday("time_between")?.bar_secs,
+        };
+        let mut out = Vec::with_capacity(n);
+        for row in 0..n {
+            let ok = secs
+                .get(row)
+                .copied()
+                .flatten()
+                .is_some_and(|s| s >= lo_sec && s <= hi_sec);
+            out.push(u8::from(ok));
+        }
+        Ok(EvalVal::ColBool(out))
+    }
 }
 
 pub(super) fn exec_intraday_rollup_join(
@@ -713,12 +813,96 @@ pub(super) fn exec_intraday_rollup_join(
     let effective_clock: Option<&SessionClock> =
         j.session_clock.as_ref().or(j.source.session_clock.as_ref());
 
+    // Fast path 1: Declarative ClickHouse `GROUP BY` year-chunked pushdown (clean fallback on None).
+    if let SourceRef::ClickHouse(ref ch_spec) = j.source.source {
+        let (p_days, p_valid) = primary_dates;
+        let min_p_date = p_days
+            .iter()
+            .zip(p_valid.iter())
+            .filter_map(|(&d, &m)| (m != 0).then_some(d))
+            .min()
+            .and_then(epoch_days_to_naive_date);
+        let max_p_date = p_days
+            .iter()
+            .zip(p_valid.iter())
+            .filter_map(|(&d, &m)| (m != 0).then_some(d))
+            .max()
+            .and_then(epoch_days_to_naive_date);
+        let eff_hi = match (max_p_date, cutoff) {
+            (Some(m), Some(c)) => Some(m.min(c)),
+            (Some(m), None) => Some(m),
+            (None, c) => c,
+        };
+        if let Some(rolled_tbl) =
+            try_load_clickhouse_rollup_with_env(j, ch_spec, min_p_date, eff_hi, |k| {
+                std::env::var(k).ok()
+            })?
+        {
+            return scatter_clickhouse_rollup_onto_primary(
+                table,
+                &rolled_tbl,
+                j,
+                key_col,
+                primary_dates,
+                &parsed_aggs,
+            );
+        }
+    }
+
     // Build source with effective clock so load_table_raw also honors night-session rollover
     let mut eff_source = j.source.clone();
     if eff_source.session_clock.is_none()
         && let Some(clk) = effective_clock
     {
         eff_source.session_clock = Some(clk.clone());
+    }
+
+    // Fast path 2: Local year-streaming Parquet rollup when multi-year file-backed source has
+    // no cross-day `intraday_same_slot_agg` and no night-session rollover clock.
+    let uses_cross_day_slot = j.bar_derived.iter().any(|(_, expr)| {
+        parse_dsl(expr)
+            .ok()
+            .is_some_and(|ast| ast_called_ops(&ast).contains("intraday_same_slot_agg"))
+    }) || parsed_aggs.iter().any(|(_, expr, _)| {
+        parse_dsl(expr)
+            .ok()
+            .is_some_and(|ast| ast_called_ops(&ast).contains("intraday_same_slot_agg"))
+    });
+    if eff_source.source.is_file_backed()
+        && !uses_cross_day_slot
+        && effective_clock.is_none_or(|c| c.night_rollover_sec().is_none())
+    {
+        let (p_days, p_valid) = primary_dates;
+        let min_p = p_days
+            .iter()
+            .zip(p_valid.iter())
+            .filter_map(|(&d, &m)| (m != 0).then_some(d))
+            .min()
+            .and_then(epoch_days_to_naive_date);
+        let max_p = p_days
+            .iter()
+            .zip(p_valid.iter())
+            .filter_map(|(&d, &m)| (m != 0).then_some(d))
+            .max()
+            .and_then(epoch_days_to_naive_date);
+        if let (Some(lo_dt), Some(hi_dt)) = (min_p, max_p) {
+            let eff_hi = cutoff.map_or(hi_dt, |c| hi_dt.min(c));
+            let year_chunks = split_date_range_by_year(lo_dt, eff_hi);
+            if year_chunks.len() > 1 {
+                return exec_intraday_rollup_year_streaming(
+                    table,
+                    j,
+                    &eff_source,
+                    effective_clock,
+                    key_col,
+                    primary_dates,
+                    cutoff,
+                    full_cal_i32,
+                    &parsed_aggs,
+                    &year_chunks,
+                );
+            }
+        }
     }
 
     let src_raw = load_table_raw(
@@ -729,6 +913,139 @@ pub(super) fn exec_intraday_rollup_join(
         None,
         None,
     )?;
+    exec_intraday_rollup_on_raw(
+        table,
+        src_raw,
+        j,
+        &eff_source,
+        effective_clock,
+        key_col,
+        primary_dates,
+        cutoff,
+        full_cal_i32,
+        &parsed_aggs,
+        None,
+    )
+}
+
+type RollupChunkAcc = AHashMap<(String, i32), Vec<Option<f64>>>;
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "year-streaming intraday rollup coordinator sharing primary table state"
+)]
+fn exec_intraday_rollup_year_streaming(
+    table: &mut DataTable,
+    j: &IntradayRollupJoinSpec,
+    eff_source: &crate::panel::dataspec::spec::TableSource,
+    effective_clock: Option<&SessionClock>,
+    key_col: &str,
+    primary_dates: &(Vec<i32>, Vec<u8>),
+    cutoff: Option<NaiveDate>,
+    full_cal_i32: &[i32],
+    parsed_aggs: &[(String, String, ParsedRollupAgg)],
+    year_chunks: &[(i32, NaiveDate, NaiveDate)],
+) -> Result<(), DataError> {
+    let mut accumulated: RollupChunkAcc = AHashMap::new();
+    for &(_, yr_lo, yr_hi) in year_chunks {
+        let src_raw = load_table_raw(
+            eff_source,
+            Some(yr_hi),
+            Some(yr_lo),
+            Some(eff_source.date_col.as_str()),
+            None,
+            None,
+        )?;
+        exec_intraday_rollup_on_raw(
+            table,
+            src_raw,
+            j,
+            eff_source,
+            effective_clock,
+            key_col,
+            primary_dates,
+            cutoff,
+            full_cal_i32,
+            parsed_aggs,
+            Some(&mut accumulated),
+        )?;
+    }
+
+    let n_primary = table.num_rows();
+    let left_key = if table.has_column(&j.left_key) {
+        j.left_key.as_str()
+    } else {
+        key_col
+    };
+    let left_sym_arr = table
+        .column(left_key)
+        .ok_or_else(|| DataError::Contract {
+            detail: format!("IntradayRollupJoin missing primary left_key column {left_key:?}"),
+        })?
+        .to_str_array();
+    let (p_days, p_valid) = primary_dates;
+
+    let mut agg_outputs: Vec<(String, ColumnData)> = Vec::with_capacity(parsed_aggs.len());
+    for (agg_idx, (out_col, _, parsed)) in parsed_aggs.iter().enumerate() {
+        let is_count = parsed.is_count();
+        let mut out_v = Vec::with_capacity(n_primary);
+        let mut out_m = Vec::with_capacity(n_primary);
+        let mut any_null = false;
+        for (row, (&d, &m)) in p_days.iter().zip(p_valid.iter()).enumerate() {
+            let matched = if !left_sym_arr.is_null(row) && m != 0 {
+                accumulated
+                    .get(&(left_sym_arr.value(row).to_string(), d))
+                    .and_then(|vals| vals.get(agg_idx).copied().flatten())
+            } else {
+                None
+            };
+            match matched {
+                Some(v) if v.is_finite() => {
+                    out_v.push(v);
+                    out_m.push(1u8);
+                }
+                _ if is_count => {
+                    out_v.push(0.0);
+                    out_m.push(1u8);
+                }
+                _ => {
+                    out_v.push(f64::NAN);
+                    out_m.push(0u8);
+                    any_null = true;
+                }
+            }
+        }
+        agg_outputs.push((
+            out_col.clone(),
+            ColumnData::F64 {
+                values: out_v,
+                valid: if any_null { Some(out_m) } else { None },
+            },
+        ));
+    }
+    for (out_col, col_data) in agg_outputs {
+        table.set_column(out_col, col_data)?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared single-pass and year-chunked intraday rollup core"
+)]
+fn exec_intraday_rollup_on_raw(
+    table: &mut DataTable,
+    src_raw: DataTable,
+    j: &IntradayRollupJoinSpec,
+    eff_source: &crate::panel::dataspec::spec::TableSource,
+    effective_clock: Option<&SessionClock>,
+    key_col: &str,
+    primary_dates: &(Vec<i32>, Vec<u8>),
+    cutoff: Option<NaiveDate>,
+    full_cal_i32: &[i32],
+    parsed_aggs: &[(String, String, ParsedRollupAgg)],
+    mut chunk_acc: Option<&mut RollupChunkAcc>,
+) -> Result<(), DataError> {
     let src_filtered = apply_join_filter(src_raw, j.filter.as_deref())?;
 
     // Midday lookahead guard when bar_cutoff_time is set: reject referencing any column that
@@ -754,7 +1071,7 @@ pub(super) fn exec_intraday_rollup_join(
             }
             avail_bar_cols.insert(col_name.clone());
         }
-        for (out_col, _, parsed) in &parsed_aggs {
+        for (out_col, _, parsed) in parsed_aggs {
             let mut refs = HashSet::new();
             parsed.referenced_cols(&mut refs);
             for ref_col in refs {
@@ -771,13 +1088,15 @@ pub(super) fn exec_intraday_rollup_join(
 
     let n_primary = table.num_rows();
     if src_filtered.is_empty() {
-        for (out_col, _, parsed) in &parsed_aggs {
-            let col = if parsed.is_count() {
-                ColumnData::f64_non_null(vec![0.0; n_primary])
-            } else {
-                ColumnData::full_null(ColumnKind::F64, n_primary)
-            };
-            table.set_column(out_col.clone(), col)?;
+        if chunk_acc.is_none() {
+            for (out_col, _, parsed) in parsed_aggs {
+                let col = if parsed.is_count() {
+                    ColumnData::f64_non_null(vec![0.0; n_primary])
+                } else {
+                    ColumnData::full_null(ColumnKind::F64, n_primary)
+                };
+                table.set_column(out_col.clone(), col)?;
+            }
         }
         return Ok(());
     }
@@ -876,7 +1195,7 @@ pub(super) fn exec_intraday_rollup_join(
 
     // Physically prune rows outside trading_day <= cutoff and bar_cutoff_time, then sort
     // deterministically by (symbol, trading_day, sort_sec, orig_row).
-    let mut kept_meta: Vec<(usize, String, i32, i32, i32)> = Vec::with_capacity(n_src);
+    let mut kept_meta: Vec<(usize, String, i32, i32, i32, Option<i32>)> = Vec::with_capacity(n_src);
     for (row, (td_opt, sec_opt)) in trading_days_raw.iter().zip(bar_secs.iter()).enumerate() {
         let Some(td) = *td_opt else {
             continue;
@@ -905,17 +1224,20 @@ pub(super) fn exec_intraday_rollup_join(
             td,
             sort_sec,
             sess_id,
+            *sec_opt,
         ));
     }
 
     if kept_meta.is_empty() {
-        for (out_col, _, parsed) in &parsed_aggs {
-            let col = if parsed.is_count() {
-                ColumnData::f64_non_null(vec![0.0; n_primary])
-            } else {
-                ColumnData::full_null(ColumnKind::F64, n_primary)
-            };
-            table.set_column(out_col.clone(), col)?;
+        if chunk_acc.is_none() {
+            for (out_col, _, parsed) in parsed_aggs {
+                let col = if parsed.is_count() {
+                    ColumnData::f64_non_null(vec![0.0; n_primary])
+                } else {
+                    ColumnData::full_null(ColumnKind::F64, n_primary)
+                };
+                table.set_column(out_col.clone(), col)?;
+            }
         }
         return Ok(());
     }
@@ -932,10 +1254,12 @@ pub(super) fn exec_intraday_rollup_join(
     let symbols: Vec<String> = kept_meta.iter().map(|m| m.1.clone()).collect();
     let trading_days: Vec<i32> = kept_meta.iter().map(|m| m.2).collect();
     let session_ids: Vec<i32> = kept_meta.iter().map(|m| m.4).collect();
+    let kept_bar_secs: Vec<Option<i32>> = kept_meta.iter().map(|m| m.5).collect();
 
     // Build contiguous session ranges & (symbol, trading_day) -> session index map
     let n_bars = bar_table.num_rows();
     let mut session_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut session_keys: Vec<(String, i32)> = Vec::new();
     let mut session_map: AHashMap<(&str, i32), usize> = AHashMap::new();
     let mut i = 0usize;
     while i < n_bars {
@@ -951,6 +1275,7 @@ pub(super) fn exec_intraday_rollup_join(
         }
         let s_idx = session_ranges.len();
         session_ranges.push((start, i));
+        session_keys.push((sym.to_string(), td));
         session_map.insert((sym, td), s_idx);
     }
 
@@ -967,6 +1292,7 @@ pub(super) fn exec_intraday_rollup_join(
         symbols: &symbols,
         trading_days: &trading_days,
         session_ids: &session_ids,
+        bar_secs: &kept_bar_secs,
     };
 
     // Evaluate bar_derived sequentially in declaration order
@@ -996,22 +1322,47 @@ pub(super) fn exec_intraday_rollup_join(
     let (p_days, p_valid) = primary_dates;
 
     let n_sessions = session_ranges.len();
-    let mut agg_outputs: Vec<(String, ColumnData)> = Vec::with_capacity(parsed_aggs.len());
+    let mut all_sess_vals: Vec<Vec<Option<f64>>> = Vec::with_capacity(parsed_aggs.len());
 
-    for (out_col, expr_str, parsed) in &parsed_aggs {
+    for (_, expr_str, parsed) in parsed_aggs {
+        let cond_mask_opt: Option<Vec<u8>> = match &parsed.cond {
+            Some(c_ast) => {
+                let c_res =
+                    eval_dsl_ast_with_intraday(expr_str, c_ast, &bar_table, &dsl_ctx, &intra_ctx)?;
+                let (cv, cm) = c_res.data.to_f64_with_valid();
+                Some(
+                    cv.iter()
+                        .zip(cm.iter())
+                        .map(|(&v, &m)| u8::from(m != 0 && v.is_finite() && v != 0.0))
+                        .collect(),
+                )
+            }
+            None => None,
+        };
         let mut sess_vals: Vec<Option<f64>> = vec![None; n_sessions];
-        match parsed {
-            ParsedRollupAgg::Count(None) => {
+        match &parsed.kind {
+            RollupAggKind::Count(None) => {
                 for (s_idx, &(start, end)) in session_ranges.iter().enumerate() {
+                    let cnt = match &cond_mask_opt {
+                        Some(cm) => (start..end)
+                            .filter(|&r| cm.get(r).copied().unwrap_or(0) != 0)
+                            .count(),
+                        None => end.saturating_sub(start),
+                    };
                     if let Some(slot) = sess_vals.get_mut(s_idx) {
-                        *slot = Some((end.saturating_sub(start)) as f64);
+                        *slot = Some(cnt as f64);
                     }
                 }
             }
-            ParsedRollupAgg::Count(Some(inner)) => {
+            RollupAggKind::Count(Some(inner)) => {
                 let res =
                     eval_dsl_ast_with_intraday(expr_str, inner, &bar_table, &dsl_ctx, &intra_ctx)?;
-                let (vals, mask) = res.data.to_f64_with_valid();
+                let (vals, mut mask) = res.data.to_f64_with_valid();
+                if let Some(ref cm) = cond_mask_opt {
+                    for (m, &c) in mask.iter_mut().zip(cm.iter()) {
+                        *m &= c;
+                    }
+                }
                 for (s_idx, &(start, end)) in session_ranges.iter().enumerate() {
                     let mut cnt = 0usize;
                     for r in start..end {
@@ -1024,41 +1375,69 @@ pub(super) fn exec_intraday_rollup_join(
                     }
                 }
             }
-            ParsedRollupAgg::Cov(y_ast, x_ast) | ParsedRollupAgg::Corr(y_ast, x_ast) => {
-                let is_corr = matches!(parsed, ParsedRollupAgg::Corr(_, _));
+            RollupAggKind::Cov(y_ast, x_ast) | RollupAggKind::Corr(y_ast, x_ast) => {
+                let is_corr = matches!(parsed.kind, RollupAggKind::Corr(_, _));
                 let y_res =
                     eval_dsl_ast_with_intraday(expr_str, y_ast, &bar_table, &dsl_ctx, &intra_ctx)?;
                 let x_res =
                     eval_dsl_ast_with_intraday(expr_str, x_ast, &bar_table, &dsl_ctx, &intra_ctx)?;
-                let (yv, ym) = y_res.data.to_f64_with_valid();
-                let (xv, xm) = x_res.data.to_f64_with_valid();
+                let (yv, mut ym) = y_res.data.to_f64_with_valid();
+                let (xv, mut xm) = x_res.data.to_f64_with_valid();
+                if let Some(ref cm) = cond_mask_opt {
+                    for (m, &c) in ym.iter_mut().zip(cm.iter()) {
+                        *m &= c;
+                    }
+                    for (m, &c) in xm.iter_mut().zip(cm.iter()) {
+                        *m &= c;
+                    }
+                }
                 for (s_idx, &(start, end)) in session_ranges.iter().enumerate() {
                     if let Some(slot) = sess_vals.get_mut(s_idx) {
                         *slot = agg_slice_pair(&yv, &ym, &xv, &xm, start, end, is_corr);
                     }
                 }
             }
-            ParsedRollupAgg::Sum(inner)
-            | ParsedRollupAgg::Mean(inner)
-            | ParsedRollupAgg::Std(inner)
-            | ParsedRollupAgg::Skew(inner)
-            | ParsedRollupAgg::Kurt(inner)
-            | ParsedRollupAgg::Quantile(inner, _)
-            | ParsedRollupAgg::First(inner)
-            | ParsedRollupAgg::Last(inner)
-            | ParsedRollupAgg::Min(inner)
-            | ParsedRollupAgg::Max(inner) => {
+            RollupAggKind::Sum(inner)
+            | RollupAggKind::Mean(inner)
+            | RollupAggKind::Std(inner)
+            | RollupAggKind::Skew(inner)
+            | RollupAggKind::Kurt(inner)
+            | RollupAggKind::Quantile(inner, _)
+            | RollupAggKind::First(inner)
+            | RollupAggKind::Last(inner)
+            | RollupAggKind::Min(inner)
+            | RollupAggKind::Max(inner) => {
                 let res =
                     eval_dsl_ast_with_intraday(expr_str, inner, &bar_table, &dsl_ctx, &intra_ctx)?;
-                let (vals, mask) = res.data.to_f64_with_valid();
+                let (vals, mut mask) = res.data.to_f64_with_valid();
+                if let Some(ref cm) = cond_mask_opt {
+                    for (m, &c) in mask.iter_mut().zip(cm.iter()) {
+                        *m &= c;
+                    }
+                }
                 for (s_idx, &(start, end)) in session_ranges.iter().enumerate() {
                     if let Some(slot) = sess_vals.get_mut(s_idx) {
-                        *slot = agg_slice_unary(&vals, &mask, start, end, parsed);
+                        *slot = agg_slice_unary(&vals, &mask, start, end, &parsed.kind);
                     }
                 }
             }
         }
+        all_sess_vals.push(sess_vals);
+    }
 
+    if let Some(ref mut acc) = chunk_acc {
+        for (s_idx, key) in session_keys.into_iter().enumerate() {
+            let row_vals: Vec<Option<f64>> = all_sess_vals
+                .iter()
+                .map(|v| v.get(s_idx).copied().flatten())
+                .collect();
+            acc.insert(key, row_vals);
+        }
+        return Ok(());
+    }
+
+    let mut agg_outputs: Vec<(String, ColumnData)> = Vec::with_capacity(parsed_aggs.len());
+    for ((out_col, _, parsed), sess_vals) in parsed_aggs.iter().zip(all_sess_vals.iter()) {
         // Scatter-gather rolled-up session values onto primary (left_key, primary_dates) grid
         let mut out_v = Vec::with_capacity(n_primary);
         let mut out_m = Vec::with_capacity(n_primary);

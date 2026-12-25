@@ -13,6 +13,7 @@ use std::cell::Cell;
 use ndarray::ArrayView2;
 
 pub mod cs;
+pub mod lob_ofi;
 
 pub(crate) mod calendar;
 pub(crate) mod ewm;

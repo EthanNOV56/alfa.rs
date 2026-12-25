@@ -148,6 +148,37 @@ impl IntradayRollupJoinSpec {
                         });
                     }
                 }
+                "count_if" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(DataError::Contract {
+                            detail: format!(
+                                "IntradayRollupJoin agg count_if() expects 1 or 2 arguments, got {}",
+                                args.len()
+                            ),
+                        });
+                    }
+                }
+                "sum_if" | "mean_if" | "std_if" | "skew_if" | "kurt_if" | "first_if"
+                | "last_if" | "min_if" | "max_if" => {
+                    if args.len() != 2 {
+                        return Err(DataError::Contract {
+                            detail: format!(
+                                "IntradayRollupJoin agg {name}() expects 2 arguments (expr, cond), got {}",
+                                args.len()
+                            ),
+                        });
+                    }
+                }
+                "corr_if" => {
+                    if args.len() != 3 {
+                        return Err(DataError::Contract {
+                            detail: format!(
+                                "IntradayRollupJoin agg corr_if() expects 3 arguments (y, x, cond), got {}",
+                                args.len()
+                            ),
+                        });
+                    }
+                }
                 "quantile" | "cov" | "corr" => {
                     if args.len() != 2 {
                         return Err(DataError::Contract {

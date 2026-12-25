@@ -8,6 +8,7 @@ pub mod config;
 pub(crate) mod fs_read;
 pub mod io;
 pub mod parquet_filter;
+pub mod parquet_rg;
 pub mod sources;
 pub mod store;
 
@@ -24,6 +25,11 @@ pub use io::{
 pub use parquet_filter::{
     filter_calendar_parquet_physically, filter_parquet_physically,
     filter_parquet_physically_with_options,
+};
+pub use parquet_rg::{
+    KeyedParquetRowGroupWriter, ParquetRowGroupKeyInfo, ParquetRowGroupWriteStats,
+    ParquetRowGroupWriterConfig, inspect_parquet_row_group_keys, read_parquet_file_metadata_kv,
+    read_parquet_row_groups_by_keys,
 };
 pub use sources::tushare::CodeChangeCatalog;
 pub use store::Store;

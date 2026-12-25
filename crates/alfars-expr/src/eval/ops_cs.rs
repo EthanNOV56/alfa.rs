@@ -209,6 +209,49 @@ pub(super) fn try_eval_cs_op(
             }
             mask_nonmembers(panel, ctx);
         }
+        "cs_orth" => {
+            let mut resolved = Vec::with_capacity(arg_panels.len());
+            for idx in 0..arg_panels.len() {
+                resolved.push(arg_panel(arg_panels, idx, name, n_rows, n_instr)?);
+            }
+            let views: Vec<_> = resolved.iter().map(|p| p.view()).collect();
+            let masked = mask_cs_args(&views, ctx, valid_from)?;
+            let response = masked[0].view();
+            let group_key = masked[1].view();
+            let covariates: Vec<_> = masked[2..].iter().map(|m| m.view()).collect();
+            if ctx.has_participation() && ctx.min_participation_count() > 0 {
+                let min_count = ctx.min_participation_count();
+                for r in 0..n_rows {
+                    let valid = (0..n_instr)
+                        .filter(|&i| {
+                            ctx.is_member(r, i)
+                                && response[[r, i]].is_finite()
+                                && group_key[[r, i]].is_finite()
+                                && covariates.iter().all(|c| c[[r, i]].is_finite())
+                        })
+                        .count();
+                    if r >= valid_from && valid < min_count {
+                        return Err(FactorError::ContractViolation {
+                            detail: format!(
+                                "participation floor: row {} has {valid} valid members, min {}",
+                                ctx.row_offset + r,
+                                min_count
+                            ),
+                        });
+                    }
+                }
+            }
+            for r in 0..n_rows {
+                let y_row = response.row(r).to_vec();
+                let g_row = group_key.row(r).to_vec();
+                let cov_rows: Vec<Vec<f64>> =
+                    covariates.iter().map(|c| c.row(r).to_vec()).collect();
+                let cov_views: Vec<&[f64]> = cov_rows.iter().map(Vec::as_slice).collect();
+                let output = cs::cs_orth_f64(&y_row, &g_row, &cov_views);
+                write_panel_row(panel, r, &output);
+            }
+            mask_nonmembers(panel, ctx);
+        }
         "cs_regresi_w" | "cs_regresi2" | "cs_regresi3" | "cs_regresi4" => {
             let regressors = match name {
                 "cs_regresi_w" => 1,

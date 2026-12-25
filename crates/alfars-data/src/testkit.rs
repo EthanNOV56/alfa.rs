@@ -110,6 +110,61 @@ fn testkit_err(detail: impl Into<String>) -> DataError {
     }
 }
 
+/// Write a synthetic zip archive from in-memory `(entry_name, bytes)` pairs (test-support only,
+/// keeps `zip` ownership strictly inside `alfars-data` so `alfars-cli` tests need zero `zip` dep).
+pub fn write_test_zip_archive(
+    zip_path: &std::path::Path,
+    entries: &[(&str, &[u8])],
+) -> Result<(), DataError> {
+    use std::io::Write;
+    let file = std::fs::File::create(zip_path)
+        .map_err(|e| testkit_err(format!("create test zip {}: {e}", zip_path.display())))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for &(name, bytes) in entries {
+        writer
+            .start_file(name, options)
+            .map_err(|e| testkit_err(format!("start zip entry {name:?}: {e}")))?;
+        writer
+            .write_all(bytes)
+            .map_err(|e| testkit_err(format!("write zip entry {name:?}: {e}")))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| testkit_err(format!("finish test zip {}: {e}", zip_path.display())))?;
+    Ok(())
+}
+
+/// Write a synthetic zip archive from existing files on disk (test-support only).
+pub fn write_test_zip_files(
+    zip_path: &std::path::Path,
+    files: &[std::path::PathBuf],
+) -> Result<(), DataError> {
+    let file = std::fs::File::create(zip_path)
+        .map_err(|e| testkit_err(format!("create test zip {}: {e}", zip_path.display())))?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for src in files {
+        let name = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| testkit_err(format!("non-UTF-8 file name {}", src.display())))?;
+        writer
+            .start_file(name, options)
+            .map_err(|e| testkit_err(format!("start zip entry {name:?}: {e}")))?;
+        let mut input = std::fs::File::open(src)
+            .map_err(|e| testkit_err(format!("open {} for zip: {e}", src.display())))?;
+        std::io::copy(&mut input, &mut writer)
+            .map_err(|e| testkit_err(format!("copy {} into zip: {e}", src.display())))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| testkit_err(format!("finish test zip {}: {e}", zip_path.display())))?;
+    Ok(())
+}
+
 pub fn tick_feed(root: &str, symbol: &str) -> Result<TickFeedFixture, DataError> {
     let store = Store::new();
     let archive = Archive::new(&store);

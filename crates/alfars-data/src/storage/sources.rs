@@ -4,19 +4,29 @@
 mod akshare;
 pub mod clickhouse;
 mod clickhouse_batch;
-mod csv;
+pub mod csv;
 mod parquet_columnar;
 mod parquet_layout;
 mod parquet_scan;
 pub mod tushare;
+pub mod zip_parquet;
 
 pub use crate::schema::master::{
     lookup_category_label, lookup_instrument_symbol, stable_category_hash_i64, stable_instrument_id,
 };
 pub use akshare::{AkShareHiveSource, AkShareProduct};
 pub use clickhouse_batch::ClickHouseBatchSource;
-pub use csv::{CsvFileSource, raw_batch_to_quote_events, raw_batch_to_trade_events};
+pub use csv::{
+    CharsetDecodedReader, CsvFileSource, DecodedCsvConfig, raw_batch_to_quote_events,
+    raw_batch_to_trade_events, resolve_encoding, stream_decoded_csv_file,
+    stream_decoded_csv_reader,
+};
 pub use parquet_layout::{FileLayout, ParquetFileSource, validate_file_layout};
+pub use zip_parquet::{
+    MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES, ZipLimits, ZipParquetEntry,
+    is_zip_parquet_source, list_zip_parquet_entries, load_zip_parquet_table, resolve_zip_archives,
+    stream_zip_parquet_entries,
+};
 
 #[cfg(test)]
 use crate::schema::types::*;

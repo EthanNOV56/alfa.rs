@@ -35,6 +35,11 @@ pub use eval::{
     CheckedInputRequirement, EvalEngine, ExprInput, FactorValue, PreparedEvalRequest,
     lag_factor_panel_once,
 };
+pub use kernels::lob_ofi::{
+    LobOfiConfig, LobOfiOutput, TradeImbalanceOutput, TradeSide, compute_mlofi_normalized,
+    compute_multilevel_ofi_from_view, compute_multilevel_ofi_session,
+    compute_trade_imbalance_session,
+};
 pub use operator::{
     AllMissing, ArgSpec, BoundarySemantics, ConstructionArg, ConstructionArgRole,
     ConstructionDomain, DomainSemantics, EmptyInput, NegativeValue, OperatorCapability,

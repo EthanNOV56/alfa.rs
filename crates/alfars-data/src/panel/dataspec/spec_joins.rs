@@ -378,6 +378,7 @@ impl EventAggJoin {
             right_on: None,
             event_date: "ann_date".into(),
             window_days: None,
+            window_offset_days: None,
             aggs: BTreeMap::new(),
             filter: None,
             freshness_days: None,
@@ -398,7 +399,7 @@ impl EventAggJoin {
     }
 
     pub fn to_json_value(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "aggs": self.aggs,
             "by": self.by,
             "dedup_by": self.dedup_by,
@@ -413,7 +414,13 @@ impl EventAggJoin {
             "target_date": self.target_date,
             "target_window_days": self.target_window_days.map(|(lo, hi)| vec![lo, hi]),
             "window_days": self.window_days,
-        })
+        });
+        if let Some((lo, hi)) = self.window_offset_days
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert("window_offset_days".into(), json!([lo, hi]));
+        }
+        obj
     }
 }
 

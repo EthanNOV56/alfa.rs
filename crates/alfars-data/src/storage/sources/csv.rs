@@ -1,4 +1,8 @@
-//! Read-only CSV file source adapter and raw-batch tick/quote event decoders (L1).
+//! Read-only CSV file source adapter, streaming charset-decoded CSV reader helpers,
+//! and raw-batch tick/quote event decoders (L1).
+
+use std::io::{self, Read};
+use std::path::Path;
 
 use crate::schema::master::stable_instrument_id;
 use crate::schema::types::*;
@@ -7,6 +11,192 @@ use alfars_core::time::{DateRange, Timestamp};
 use super::parquet_layout::validate_file_layout;
 
 const MAX_CSV_SOURCE_BYTES: usize = 512 * 1024 * 1024;
+const STREAM_RAW_BUF_BYTES: usize = 64 * 1024;
+
+/// Configuration for streaming charset-decoded CSV ingestion (L1 reusable helper).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedCsvConfig {
+    /// Character encoding label understood by `encoding_rs` (e.g. `"utf-8"`, `"gb18030"`, `"gbk"`).
+    pub charset: String,
+    /// Single-byte field delimiter (default `b','`).
+    pub delimiter: u8,
+    /// Whether the first record is a header row.
+    pub has_headers: bool,
+    /// Allow variable column counts across rows.
+    pub flexible: bool,
+}
+
+impl Default for DecodedCsvConfig {
+    fn default() -> Self {
+        Self {
+            charset: "utf-8".to_string(),
+            delimiter: b',',
+            has_headers: true,
+            flexible: true,
+        }
+    }
+}
+
+/// Resolve an `encoding_rs` charset label fail-closed.
+pub fn resolve_encoding(charset: &str) -> Result<&'static encoding_rs::Encoding, DataError> {
+    encoding_rs::Encoding::for_label(charset.trim().as_bytes()).ok_or_else(|| DataError::Contract {
+        detail: format!("unsupported CSV charset label {charset:?}"),
+    })
+}
+
+/// Constant-memory streaming `std::io::Read` adapter decoding an arbitrary `encoding_rs` charset
+/// (e.g. `GB18030`, `GBK`, `UTF-8`, `Windows-1252`) into valid UTF-8, stripping any leading BOM.
+pub struct CharsetDecodedReader<R: Read> {
+    inner: R,
+    decoder: encoding_rs::Decoder,
+    raw_buf: Vec<u8>,
+    raw_pos: usize,
+    raw_len: usize,
+    eof: bool,
+    utf8_buf: Vec<u8>,
+    utf8_pos: usize,
+    utf8_len: usize,
+    strip_bom: bool,
+}
+
+impl<R: Read> CharsetDecodedReader<R> {
+    /// Create a streaming decoder for `charset` (e.g. `"gb18030"`, `"utf-8"`).
+    pub fn new(reader: R, charset: &str) -> Result<Self, DataError> {
+        let encoding = resolve_encoding(charset)?;
+        Ok(Self::from_encoding(reader, encoding))
+    }
+
+    /// Create a streaming decoder from a resolved [`encoding_rs::Encoding`].
+    fn from_encoding(reader: R, encoding: &'static encoding_rs::Encoding) -> Self {
+        Self {
+            inner: reader,
+            decoder: encoding.new_decoder(),
+            raw_buf: vec![0u8; STREAM_RAW_BUF_BYTES],
+            raw_pos: 0,
+            raw_len: 0,
+            eof: false,
+            utf8_buf: vec![0u8; STREAM_RAW_BUF_BYTES * 4],
+            utf8_pos: 0,
+            utf8_len: 0,
+            strip_bom: true,
+        }
+    }
+
+    fn refill_utf8(&mut self) -> io::Result<()> {
+        self.utf8_pos = 0;
+        self.utf8_len = 0;
+        loop {
+            if self.raw_pos >= self.raw_len && !self.eof {
+                let n = self.inner.read(&mut self.raw_buf)?;
+                self.raw_pos = 0;
+                self.raw_len = n;
+                if n == 0 {
+                    self.eof = true;
+                }
+            }
+            let src = &self.raw_buf[self.raw_pos..self.raw_len];
+            let (_res, read, written, _had_errors) =
+                self.decoder
+                    .decode_to_utf8(src, &mut self.utf8_buf, self.eof);
+            self.raw_pos += read;
+            self.utf8_len = written;
+            if self.strip_bom && self.utf8_len > 0 {
+                self.strip_bom = false;
+                if self.utf8_buf[..self.utf8_len].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    self.utf8_pos = 3;
+                }
+            }
+            if self.utf8_pos < self.utf8_len || (self.eof && read == 0 && written == 0) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for CharsetDecodedReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.utf8_pos >= self.utf8_len {
+            self.refill_utf8()?;
+            if self.utf8_pos >= self.utf8_len {
+                return Ok(0);
+            }
+        }
+        let avail = self.utf8_len - self.utf8_pos;
+        let take = avail.min(out.len());
+        out[..take].copy_from_slice(&self.utf8_buf[self.utf8_pos..self.utf8_pos + take]);
+        self.utf8_pos += take;
+        Ok(take)
+    }
+}
+
+/// Stream a charset-decoded CSV stream row-by-row with zero full-file buffering and zero
+/// `csv`-crate leakage to upper layers (`on_row` receives `(&[String] headers, &[&str] fields)`).
+/// Returns the number of data rows processed.
+pub fn stream_decoded_csv_reader<R, F>(
+    reader: R,
+    cfg: &DecodedCsvConfig,
+    mut on_row: F,
+) -> Result<usize, DataError>
+where
+    R: Read,
+    F: FnMut(&[String], &[&str]) -> Result<(), DataError>,
+{
+    let decoded = CharsetDecodedReader::new(reader, &cfg.charset)?;
+    let mut csv_rdr = csv::ReaderBuilder::new()
+        .delimiter(cfg.delimiter)
+        .has_headers(cfg.has_headers)
+        .flexible(cfg.flexible)
+        .from_reader(decoded);
+
+    let headers: Vec<String> = if cfg.has_headers {
+        csv_rdr
+            .headers()
+            .map_err(|e| DataError::Storage {
+                stage: "csv_stream".into(),
+                reason: format!("failed to read CSV headers: {e}"),
+            })?
+            .iter()
+            .map(|h| h.trim().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut record = csv::StringRecord::new();
+    let mut count = 0usize;
+    loop {
+        let has_next = csv_rdr
+            .read_record(&mut record)
+            .map_err(|e| DataError::Storage {
+                stage: "csv_stream".into(),
+                reason: format!("failed to parse CSV record at row {count}: {e}"),
+            })?;
+        if !has_next {
+            break;
+        }
+        let fields: Vec<&str> = record.iter().collect();
+        on_row(&headers, &fields)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Stream a regular CSV file at `path` (opened with `O_NOFOLLOW | O_NONBLOCK`) through
+/// [`stream_decoded_csv_reader`], decoding `cfg.charset` on the fly in constant memory.
+pub fn stream_decoded_csv_file<F>(
+    path: &Path,
+    cfg: &DecodedCsvConfig,
+    on_row: F,
+) -> Result<usize, DataError>
+where
+    F: FnMut(&[String], &[&str]) -> Result<(), DataError>,
+{
+    let file = crate::storage::fs_read::open_regular_nofollow(path)?;
+    stream_decoded_csv_reader(file, cfg, on_row)
+}
 
 pub struct CsvFileSource {
     id: SourceId,

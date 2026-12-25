@@ -180,6 +180,80 @@ pub(crate) fn read_regular_nofollow_opt(
     Ok(Some(bytes))
 }
 
+/// Open an existing regular file at `path` for streaming reads without following a trailing
+/// symlink (`O_NOFOLLOW | O_NONBLOCK` on Unix; `FollowSymlinks::No` on Windows), failing closed
+/// if missing, non-regular, or a symlink.
+#[cfg(not(windows))]
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, DataError> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+
+    let fd = openat(
+        rustix::fs::CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| fs_read_error(format!("open {} failed: {error}", path.display())))?;
+    let stat = fstat(&fd)
+        .map_err(|error| fs_read_error(format!("stat {} failed: {error}", path.display())))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(fs_read_error(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(File::from(fd))
+}
+
+/// Open an existing regular file at `path` for streaming reads without following a trailing
+/// symlink (`FollowSymlinks::No` via `cap-std`/`cap-fs-ext`), failing closed if missing or non-regular.
+#[cfg(windows)]
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, DataError> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+    use cap_std::{
+        ambient_authority,
+        fs::{Dir, OpenOptions as CapOpenOptions},
+    };
+    use std::path::Component;
+
+    let Some(Component::Normal(file_name)) = path.components().next_back() else {
+        return Err(fs_read_error(format!(
+            "{} must end in a normal file name",
+            path.display()
+        )));
+    };
+    let name = file_name
+        .to_str()
+        .ok_or_else(|| fs_read_error("non-UTF-8 file name"))?;
+    if name.contains(':') {
+        return Err(fs_read_error(
+            "file name must not reference a Windows alternate data stream",
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = Dir::open_ambient_dir(parent, ambient_authority()).map_err(|error| {
+        fs_read_error(format!("parent open {} failed: {error}", parent.display()))
+    })?;
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = dir
+        .open_with(name, &options)
+        .map_err(|error| fs_read_error(format!("open {} failed: {error}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| fs_read_error(format!("stat {} failed: {error}", path.display())))?;
+    if !meta.is_file() {
+        return Err(fs_read_error(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(file.into_std())
+}
+
 /// Read an existing regular file at `path` without following a trailing symlink, failing closed
 /// if missing, non-regular, symlink, or exceeding `max_bytes`.
 pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DataError> {

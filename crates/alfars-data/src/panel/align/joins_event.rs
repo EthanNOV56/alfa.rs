@@ -428,6 +428,20 @@ pub(super) fn exec_event_agg_join(
             detail: "EventAggJoin.aggs must be non-empty".into(),
         });
     }
+    if j.window_days.is_some() && j.window_offset_days.is_some() {
+        return Err(DataError::Contract {
+            detail: "EventAggJoin.window_days and window_offset_days are mutually exclusive".into(),
+        });
+    }
+    if let Some((lo, hi)) = j.window_offset_days
+        && lo > hi
+    {
+        return Err(DataError::Contract {
+            detail: format!(
+                "EventAggJoin.window_offset_days requires 0 <= lo <= hi (got ({lo}, {hi}))"
+            ),
+        });
+    }
     if j.target_date.is_some() != j.target_window_days.is_some() {
         return Err(DataError::Contract {
             detail: "EventAggJoin.target_date and target_window_days must be set together".into(),
@@ -462,6 +476,8 @@ pub(super) fn exec_event_agg_join(
     // observations or when target_date gates rows independently of event_date recency.
     let ev_min_date = if has_revision || j.target_date.is_some() {
         None
+    } else if let Some((_, hi)) = j.window_offset_days {
+        primary_min_dt.map(|d| d - Duration::days(i64::from(hi) + 30))
     } else {
         j.window_days
             .and_then(|w| primary_min_dt.map(|d| d - Duration::days(i64::from(w) + 30)))
@@ -718,13 +734,24 @@ pub(super) fn exec_event_agg_join(
         let mut dedup_latest: AHashMap<&[&str], usize> = AHashMap::new();
 
         for &(t, p_row) in p_rows {
-            while r < evs.len() && evs[r].0 <= t {
-                r += 1;
-            }
-            if let Some(w) = j.window_days {
-                let min_ev = i64::from(t) - i64::from(w);
+            if let Some((lo, hi)) = j.window_offset_days {
+                let max_ev = i64::from(t) - i64::from(lo);
+                let min_ev = i64::from(t) - i64::from(hi);
+                while r < evs.len() && i64::from(evs[r].0) <= max_ev {
+                    r += 1;
+                }
                 while l < r && i64::from(evs[l].0) < min_ev {
                     l += 1;
+                }
+            } else {
+                while r < evs.len() && evs[r].0 <= t {
+                    r += 1;
+                }
+                if let Some(w) = j.window_days {
+                    let min_ev = i64::from(t) - i64::from(w);
+                    while l < r && i64::from(evs[l].0) < min_ev {
+                        l += 1;
+                    }
                 }
             }
             if l == r {

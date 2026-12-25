@@ -727,6 +727,7 @@ impl PyEventAggJoin {
             right_on: eff_right,
             event_date: event_date.to_string(),
             window_days: win_u32,
+            window_offset_days: None,
             aggs: aggs_map,
             filter,
             freshness_days: fresh_u32,

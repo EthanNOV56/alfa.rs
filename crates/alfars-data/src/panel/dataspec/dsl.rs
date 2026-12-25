@@ -209,6 +209,7 @@ pub(in crate::panel) struct IntradayBarContext<'a> {
     pub symbols: &'a [String],
     pub trading_days: &'a [i32],
     pub session_ids: &'a [i32],
+    pub bar_secs: &'a [Option<i32>],
 }
 
 pub(in crate::panel) struct Evaluator<'a> {
@@ -628,6 +629,7 @@ impl<'a> Evaluator<'a> {
             "vol_topq_mask" => self.eval_intraday_cumfrac_mask(args, true),
             "intraday_same_slot_agg" => self.eval_intraday_same_slot_agg(args),
             "lob_ofi" => self.eval_intraday_lob_ofi(args),
+            "time_between" => self.eval_intraday_time_between(args),
             _ => Err(DataError::Contract {
                 detail: format!(
                     "unsupported operator {op:?} in Stage-1 DataSpec DSL {:?}",

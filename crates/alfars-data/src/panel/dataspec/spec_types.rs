@@ -800,6 +800,9 @@ pub struct EventAggJoin {
     pub right_on: Option<String>,
     pub event_date: String,
     pub window_days: Option<u32>,
+    /// Optional inclusive lagged calendar-day window `(lo, hi)` selecting events in
+    /// `[t - hi, t - lo]` (`0 <= lo <= hi`). Mutually exclusive with `window_days`.
+    pub window_offset_days: Option<(u32, u32)>,
     pub aggs: BTreeMap<String, String>,
     pub filter: Option<String>,
     pub freshness_days: Option<u32>,

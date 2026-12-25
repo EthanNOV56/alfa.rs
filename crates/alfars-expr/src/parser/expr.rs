@@ -504,9 +504,10 @@ impl<'a> Parser<'a> {
                     )?);
                 }
                 Task::ParseCallArg { name, args } => {
-                    if (matches!(name.as_str(), "cs_regresi" | "cs_neutralize")
+                    if (((matches!(name.as_str(), "cs_regresi" | "cs_neutralize")
                         || is_multi_reg_op(&name))
-                        && args.len() == 1
+                        && args.len() == 1)
+                        || (name == "cs_orth" && args.len() == 2))
                         && self.peek() == &Tok::LBracket
                     {
                         self.next();

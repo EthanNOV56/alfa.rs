@@ -295,6 +295,20 @@ pub(super) fn register_cs_transforms_and_group(registry: &mut OperatorRegistry) 
         d_general.clone(),
         r_avg.clone(),
     );
+    add(
+        "cs_orth",
+        &[],
+        &[
+            ("y", Scalar, false, false),
+            ("group_key", Scalar, false, false),
+            ("x1", Scalar, false, true),
+        ],
+        Scalar,
+        Numeric,
+        b_partial(3),
+        d_general.clone(),
+        r_avg.clone(),
+    );
     // v0.7.0 (AF-031): zero-glue raw data derivation primitives — NaN-safe
     // conditionals/coalesce, ts_median, cs_rank_pct, string metadata
     // predicates/str_slice, and piecewise-linear curve interpolation.

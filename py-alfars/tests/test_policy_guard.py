@@ -137,7 +137,7 @@ def test_repo_policy_covers_all_21_crates_and_zero_legacy() -> None:
     assert heavy["cudarc"] == ["alfars-executor"]
     assert heavy["tracing-appender"] == ["alfars-cli"]
     assert heavy["time"] == ["alfars-cli"]
-    assert heavy["zip"] == ["alfars-cli"]
+    assert heavy["zip"] == ["alfars-data"]
 
     # ADR-024 Stage 2 milestone: 21/21 crates are permanently zero-legacy.
     for table in ("legacy_quarantine", "legacy_internal_seams", "legacy_forbid_inherent_impls"):
