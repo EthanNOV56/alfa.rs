@@ -18,6 +18,9 @@ serde.workspace = true
 serde_json.workspace = true
 so-core.workspace = true
 so-infer.workspace = true
+so-linalg.workspace = true
+so-panel.workspace = true
+so-reg.workspace = true
 so-special.workspace = true
 so-stats.workspace = true
 

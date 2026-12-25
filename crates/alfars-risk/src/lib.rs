@@ -1,8 +1,9 @@
 //! L2 pure-compute ex-ante risk modeling plane (`alfars-risk`, ADR-012).
 //!
 //! Stateless ex-ante covariance estimation, symmetric spectral conditioning, ex-ante portfolio
-//! risk attribution, and configurable cross-sectional style-factor modeling. Strictly acyclic
-//! Rust 2024 layout (`error` <- `{spectral, attribution, styles}`; `{error, spectral}` <- `cov`),
+//! risk attribution, PCA / causal rolling PCA residual projection, and configurable
+//! cross-sectional style-factor modeling. Strictly acyclic Rust 2024 layout
+//! (`error` <- `{spectral, attribution, pca, styles}`; `{error, spectral}` <- `cov`),
 //! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, zero L1 dependencies, and 100% legacy-free.
 
 #![forbid(unsafe_code)]
@@ -23,6 +24,7 @@
 pub mod attribution;
 pub mod cov;
 pub mod error;
+pub mod pca;
 pub mod spectral;
 pub mod styles;
 
@@ -38,6 +40,7 @@ pub use cov::{
     ledoit_wolf_from_view, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
 };
 pub use error::RiskError;
+pub use pca::{PcaConfig, PcaFit, RollingPcaResiduals, fit_pca_top_k, rolling_pca_residuals};
 pub use spectral::{
     condition_number, effective_rank_eigen, project_psd_in_place, shrink_off_diagonal,
 };

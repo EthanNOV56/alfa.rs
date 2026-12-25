@@ -1,13 +1,14 @@
 //! L2 pure-compute ex-post diagnostics plane (`alfars-diag`, ADR-016).
 //!
 //! Stateless, read-only ex-post statistical inference, multiple testing, performance KPIs,
-//! PM tearsheet metrics, Newey-West HAC, streaming Rank IC, quantile/MR diagnostics, and
-//! pure-slice neutrality/benchmark verification. Strictly acyclic Rust 2024 core DAG
-//! (`error` & `stats` pure leaves; `multiple_testing` -> `stats`; `performance` -> L0;
-//! `tearsheet_metrics` -> `stats`; `ic` -> `{stats, multiple_testing}`; `quantile` ->
-//! `{error, stats}`; `verify` -> `{error, stats}`; `performance ⊥ ic ⊥ quantile`),
-//! `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet, zero `statrs` workspace-wide,
-//! and zero L1 / sibling L2 dependencies.
+//! PM tearsheet metrics, Newey-West HAC, streaming Rank IC, econometric factor attribution &
+//! panel/power-law regression, quantile/MR diagnostics, and pure-slice neutrality/benchmark
+//! verification. Strictly acyclic Rust 2024 core DAG (`error` & `stats` pure leaves;
+//! `multiple_testing` -> `stats`; `performance` -> L0; `tearsheet_metrics` -> `stats`;
+//! `ic` -> `{stats, multiple_testing}`; `quantile` -> `{error, stats}`;
+//! `regression` -> `{error, stats, multiple_testing}`; `verify` -> `{error, stats}`;
+//! `performance ⊥ ic ⊥ quantile`), `#![forbid(unsafe_code)]`, 7/7 strict lint ratchet,
+//! zero `statrs` workspace-wide, and zero L1 / sibling L2 dependencies.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub, unused_crate_dependencies)]
@@ -29,6 +30,7 @@ pub mod ic;
 pub mod multiple_testing;
 pub mod performance;
 pub mod quantile;
+pub mod regression;
 pub mod stats;
 pub mod tearsheet_metrics;
 pub mod verify;
@@ -53,6 +55,11 @@ pub use quantile::{
     QuantileCoverage, QuantileMinObsPolicy, QuantileSliceSummary, RoleThresholds,
     build_long_only_excess, build_quantile_assignment, classify_decile_role,
     compute_decile_geometry, compute_mr_stationary_bootstrap,
+};
+pub use regression::{
+    BinnedPowerLawReport, FactorAttributionReport, FactorAttributionTerm, LongShortDecomposition,
+    WithinFeOlsReport, binned_power_law_fit, decompose_long_short_legs,
+    evaluate_factor_attribution, r2_oos, within_group_fe_ols,
 };
 pub use stats::{
     average_ranks, linear_quantile_sorted, ols_slope, pearson_corr, pearson_corr_opt, rank_ic,

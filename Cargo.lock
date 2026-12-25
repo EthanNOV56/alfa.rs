@@ -221,6 +221,9 @@ dependencies = [
  "serde_json",
  "so-core",
  "so-infer",
+ "so-linalg",
+ "so-panel",
+ "so-reg",
  "so-special",
  "so-stats",
 ]
@@ -7492,6 +7495,23 @@ dependencies = [
  "serde",
  "so-core",
  "so-linalg",
+]
+
+[[package]]
+name = "so-panel"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b382e4a169625f0207c4df7e5f45d78deb3e42b50f91545ab8056e1ec229da7"
+dependencies = [
+ "rayon",
+ "serde",
+ "so-core",
+ "so-dist",
+ "so-formula",
+ "so-infer",
+ "so-linalg",
+ "so-optim",
+ "so-reg",
 ]
 
 [[package]]
