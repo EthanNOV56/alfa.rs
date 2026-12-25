@@ -4,11 +4,16 @@
 //! Strictly zero Arrow, zero Parquet, zero `alfars-data`, zero `std::fs`, zero `unsafe`,
 //! and zero production panics/unwraps.
 
+pub mod exec_skew;
 mod index;
 mod lob;
 mod replay;
 mod types;
 
+pub use exec_skew::{
+    IntradayTakerConfig, IntradayTakerResult, PassiveExecSkewConfig, PassiveExecSkewResult,
+    simulate_intraday_taker_bars, simulate_passive_exec_skew,
+};
 pub use index::{
     BookSide, IntradayMatchIndex, IntradayMatchMode, MboEvent, MboEventType, PriceLevel,
     SnapshotBookEvent,

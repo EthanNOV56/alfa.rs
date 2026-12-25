@@ -1,8 +1,9 @@
-//! Shared linearly constrained convex QP layer (`clarabel`) and Research QP solver (ADR-013).
+//! Shared convex conic QP layer (`clarabel`) and Research QP solver (ADR-013 / ADR-026).
 //!
 //! Sole workspace integration point for `clarabel` interior-point settings and solves.
-//! Every formulation uses strictly `ZeroConeT` (equalities) and `NonnegativeConeT`
-//! (inequalities) — zero `SecondOrderConeT` cones.
+//! Linear QPs use strictly `ZeroConeT` (equalities) and `NonnegativeConeT` (inequalities);
+//! `SecondOrderConeT` is emitted strictly when `ResearchQpProblem::max_ex_ante_te` is `Some`
+//! (delegated to `crate::qp_socp`, keeping the linear-cone path `0`-ULP unchanged).
 //!
 //! Research QP objective convention (exact 1/2 scaling, matching KKT when `covariance=None`):
 //! ```text
@@ -204,7 +205,7 @@ pub enum ResearchQpMode {
     MarketNeutral,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResearchQpCovariance<'a> {
     None,
     /// Per-asset variances (length `n`).
@@ -221,6 +222,7 @@ pub enum ResearchQpCovariance<'a> {
 }
 
 /// Complete single-section QP specification.
+#[derive(Debug, Clone)]
 pub struct ResearchQpProblem<'a> {
     pub mode: ResearchQpMode,
     pub alpha: &'a [f64],
@@ -253,6 +255,14 @@ pub struct ResearchQpProblem<'a> {
     pub active_risk: bool,
     /// Optional per-asset active weight deviation cap `|w_i - w_{b,i}| <= delta` (AF-128).
     pub max_active_weight: Option<f64>,
+    /// Optional symmetric active group weight deviation cap `|sum_{i in g} (w_i - w_{b,i})| <= delta`
+    /// enforced in both `LongOnly` and `MarketNeutral` when `!group_neutral`.
+    pub group_active_bound: Option<f64>,
+    /// Optional cap on total weight allocated to off-benchmark assets (`w_{b,i} <= 1e-12`).
+    pub max_off_benchmark_weight: Option<f64>,
+    /// Optional hard ex-ante tracking-error (or volatility) ceiling `||(Sigma)^{1/2}(w - w_ref)||_2 <= te_max`
+    /// enforced via Clarabel `SecondOrderConeT` (strictly gated on `is_some()`).
+    pub max_ex_ante_te: Option<f64>,
     /// Whether to enforce the equality `sum(w) == target_sum` (default `true`).
     /// When `false` (directional `Signed` mode, AF-129), `net_bounds` optionally bounds
     /// `lo <= sum(w) <= hi` instead.
@@ -290,6 +300,9 @@ impl Default for ResearchQpProblem<'_> {
             benchmark_weights: None,
             active_risk: false,
             max_active_weight: None,
+            group_active_bound: None,
+            max_off_benchmark_weight: None,
+            max_ex_ante_te: None,
             enforce_target_sum: true,
             net_bounds: None,
             solver_tol: 1e-8,
@@ -307,7 +320,7 @@ pub struct ResearchQpSolution {
     pub max_constraint_residual: f64,
 }
 
-fn compute_qp_max_residual(
+pub(crate) fn compute_qp_max_residual(
     prob: &ResearchQpProblem<'_>,
     eff_lb: &[f64],
     eff_ub_safe: &[f64],
@@ -396,7 +409,12 @@ fn compute_qp_max_residual(
         let gross: f64 = weights.iter().map(|w| w.abs()).sum();
         max_res = max_res.max((gross - gl).max(0.0));
     }
-    max_res
+    max_res.max(crate::qp_socp::extended_qp_max_residual(
+        prob,
+        eff_lb,
+        group_members,
+        weights,
+    ))
 }
 
 fn solve_research_qp_once(
@@ -447,7 +465,10 @@ fn solve_research_qp_once(
                     reason: "QP low-rank covariance contains non-finite entries".into(),
                 });
             }
-            if prob.risk_aversion > 0.0 && k > 0 && k.saturating_mul(2) < n {
+            if k > 0
+                && ((prob.risk_aversion > 0.0 && k.saturating_mul(2) < n)
+                    || prob.max_ex_ante_te.is_some())
+            {
                 Some((diag, factors_k_by_n, k))
             } else {
                 None
@@ -462,8 +483,10 @@ fn solve_research_qp_once(
     //   [v_off..v_off+n)   : v >= |w|           (if gross_limit.is_some() and (MarketNeutral or !enforce_target_sum))
     //   [y_off..y_off+k)   : y = B (w - w_b)    (if low_rank_aux is Some)
     let need_u = prob.turnover_l1 > 0.0 || prob.max_turnover_1way.is_some();
-    let need_v = prob.gross_limit.is_some()
+    let need_v_gross = prob.gross_limit.is_some()
         && (prob.mode == ResearchQpMode::MarketNeutral || !prob.enforce_target_sum);
+    let need_v_off = crate::qp_socp::needs_signed_off_benchmark_epigraph(prob, cur_lb);
+    let need_v = need_v_gross || need_v_off;
     let u_off = n;
     let v_off = if need_u { 2 * n } else { n };
     let y_off = v_off + if need_v { n } else { 0 };
@@ -723,6 +746,9 @@ fn solve_research_qp_once(
             b.push(rhs);
         }
     }
+    if prob.max_ex_ante_te == Some(0.0) {
+        crate::qp_socp::append_zero_te_equalities(prob, y_off, k_aux, &mut a_cols, &mut b)?;
+    }
     let eq_rows = b.len();
 
     // --- Inequality constraints (NonnegativeConeT: A z <= b) ---
@@ -856,7 +882,7 @@ fn solve_research_qp_once(
     }
 
     // 8. Gross limit for market-neutral: w_i - v_i <= 0, -w_i - v_i <= 0, sum v_i <= gross_limit
-    if need_v && let Some(gross_lim) = prob.gross_limit {
+    if need_v_gross && let Some(gross_lim) = prob.gross_limit {
         for i in 0..n {
             let r1 = b.len();
             if let Some(col) = a_cols.get_mut(i) {
@@ -885,11 +911,41 @@ fn solve_research_qp_once(
         b.push(gross_lim);
     }
 
+    // 8b. Extended active group bands & off-benchmark weight caps (no-op when both are None).
+    if prob.group_active_bound.is_some() || prob.max_off_benchmark_weight.is_some() {
+        crate::qp_socp::append_extended_linear_inequalities(
+            prob,
+            cur_lb,
+            group_members,
+            enforce_group_neutral,
+            v_off,
+            need_v_gross,
+            &mut a_cols,
+            &mut b,
+        );
+    }
+
     let ineq_rows = b.len() - eq_rows;
+
+    // 9. Optional SecondOrderConeT hard ex-ante TE bound (strictly gated on max_ex_ante_te > 0;
+    //    te_max == 0.0 is handled exactly in ZeroConeT above).
+    let soc_dim = if prob.max_ex_ante_te.is_some_and(|te| te > 0.0) {
+        crate::qp_socp::append_te_soc_cone(prob, y_off, k_aux, &mut a_cols, &mut b)?
+    } else {
+        None
+    };
+
     let total_rows = b.len();
     let a_mat = build_csc(total_rows, n_vars, a_cols);
-    let cones = build_linear_cones(eq_rows, ineq_rows);
-    let settings = LinearQpSettings::standard(prob.solver_tol, prob.solver_max_iter).build()?;
+    let (cones, eff_tol) = if soc_dim.is_some() {
+        (
+            crate::qp_socp::build_cones_with_soc(eq_rows, ineq_rows, soc_dim),
+            prob.solver_tol.min(1e-9),
+        )
+    } else {
+        (build_linear_cones(eq_rows, ineq_rows), prob.solver_tol)
+    };
+    let settings = LinearQpSettings::standard(eff_tol, prob.solver_max_iter).build()?;
 
     let solved = solve_linear_qp(&p_mat, &q, &a_mat, &b, &cones, settings, None)?;
     let status = solved.status;
@@ -1013,6 +1069,7 @@ pub fn solve_research_qp(
             reason: "QP style_bounds length must match n_styles".into(),
         });
     }
+    crate::qp_socp::validate_extended_qp_params(prob)?;
 
     let mut eff_lb = Vec::with_capacity(n);
     let mut ub_safe = Vec::with_capacity(n);
@@ -1064,6 +1121,7 @@ pub fn solve_research_qp(
             *ub_i = hi.max(lo);
         }
     }
+    crate::qp_socp::tighten_zero_off_benchmark_bounds(prob, &mut eff_lb, &mut ub_safe)?;
 
     let all_lb_zero = eff_lb.iter().all(|v| v.abs() <= 1e-12);
     let all_ub_nonneg = ub_safe.iter().all(|v| *v >= -1e-12);
@@ -1101,6 +1159,7 @@ pub fn solve_research_qp(
         && all_ub_nonneg
         && !(prob.group_neutral && !group_members.is_empty())
         && !(prob.style_neutral && prob.n_styles > 0)
+        && !crate::qp_socp::has_extended_constraints(prob)
     {
         return Ok(ResearchQpSolution {
             weights: vec![0.0; n],
@@ -1194,6 +1253,12 @@ pub fn solve_research_qp(
 
     // AF-116: Clamp negative epsilon interior-point dust when eff_lb[i] >= 0.0 and
     // re-project onto the bounded simplex when sum(w) == target_sum is active.
+    // When extended constraints (SOCP TE, group_active_bound, max_off_benchmark_weight) are
+    // present, retain pre-projection weights if simplex re-projection would degrade feasibility.
+    let pre_af116_snapshot = crate::qp_socp::has_extended_constraints(prob).then(|| {
+        let res = compute_qp_max_residual(prob, &eff_lb, &ub_safe, &group_members, &weights);
+        (weights.clone(), res)
+    });
     let mut clamped_neg = false;
     for (wi, &lbi) in weights.iter_mut().zip(&eff_lb) {
         if lbi >= 0.0 && *wi < 0.0 && *wi >= -clamp_tol {
@@ -1249,6 +1314,14 @@ pub fn solve_research_qp(
             }
         } else {
             project_box_simplex(&mut weights, &eff_lb, &proj_ub, prob.target_sum);
+        }
+    }
+    if let Some((pre_w, pre_res)) = pre_af116_snapshot
+        && clamped_neg
+    {
+        let post_res = compute_qp_max_residual(prob, &eff_lb, &ub_safe, &group_members, &weights);
+        if post_res > pre_res.max(clamp_tol) {
+            weights = pre_w;
         }
     }
 

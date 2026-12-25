@@ -24,6 +24,7 @@
 pub mod attribution;
 pub mod cov;
 pub mod error;
+pub mod factor_model;
 pub mod pca;
 pub mod spectral;
 pub mod styles;
@@ -40,6 +41,9 @@ pub use cov::{
     ledoit_wolf_from_view, ledoit_wolf_pairwise_psd, sample_covariance_complete_case,
 };
 pub use error::RiskError;
+pub use factor_model::{
+    StructuralFactorRiskConfig, StructuralFactorRiskEstimate, estimate_structural_factor_risk,
+};
 pub use pca::{PcaConfig, PcaFit, RollingPcaResiduals, fit_pca_top_k, rolling_pca_residuals};
 pub use spectral::{
     condition_number, effective_rank_eigen, project_psd_in_place, shrink_off_diagonal,

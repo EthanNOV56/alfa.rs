@@ -44,9 +44,11 @@ pub use error::ExecError;
 pub use intraday::{
     BookSide, IntradayDayExecutionRequest, IntradayDayExecutionResult,
     IntradayExecutionAttribution, IntradayMatchIndex, IntradayMatchMode, IntradayReplayConfig,
-    IntradayReplayResult, IntradayStepOptions, MboEvent, MboEventType, PriceLevel,
-    SnapshotBookEvent, execute_intraday_rebalance_step,
-    execute_intraday_rebalance_step_with_options, merge_attribution, run_intraday_replay,
+    IntradayReplayResult, IntradayStepOptions, IntradayTakerConfig, IntradayTakerResult, MboEvent,
+    MboEventType, PassiveExecSkewConfig, PassiveExecSkewResult, PriceLevel, SnapshotBookEvent,
+    execute_intraday_rebalance_step, execute_intraday_rebalance_step_with_options,
+    merge_attribution, run_intraday_replay, simulate_intraday_taker_bars,
+    simulate_passive_exec_skew,
 };
 pub use nav_account::{
     ContinuousSettlement, FixedBooksizeAdditive, LotRoundingPolicy, LotSettlement,

@@ -1,7 +1,8 @@
 use alfars_book::{
-    FeasibilityError, ResearchQpCovariance, ResearchQpMode, ResearchQpProblem, solve_research_qp,
-    solve_risk_budget,
+    AdmmConfig, AdmmWarmStart, FeasibilityError, ResearchQpCovariance, ResearchQpMode,
+    ResearchQpProblem, solve_admm_qp, solve_research_qp, solve_risk_budget,
 };
+use alfars_risk::{StructuralFactorRiskConfig, estimate_structural_factor_risk};
 
 fn make_correlated_cov(n: usize) -> Vec<f64> {
     let mut cov = vec![0.0_f64; n * n];
@@ -314,4 +315,99 @@ fn af127_erc_and_risk_budgeting_oracles() {
     assert!((s5.risk_contributions[0] - 0.6).abs() < 1e-7);
     assert!((s5.risk_contributions[3] - 0.4).abs() < 1e-7);
     assert!((s5.weights.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn structural_factor_risk_to_socp_and_woodbury_admm_end_to_end_pipeline() {
+    let t_rows = 50_usize;
+    let n_assets = 30_usize;
+    let n_styles = 3_usize;
+    let mut state = 0xFA07_AD44_u64;
+    let mut next_u = || -> f64 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 11) as f64) / ((1_u64 << 53) as f64) - 0.5
+    };
+
+    let styles: Vec<f64> = (0..(n_assets * n_styles)).map(|_| next_u() * 2.0).collect();
+    let groups: Vec<i64> = (0..n_assets).map(|i| (i % 5) as i64).collect();
+    let returns: Vec<f64> = (0..(t_rows * n_assets)).map(|_| next_u() * 0.035).collect();
+
+    let risk_est = estimate_structural_factor_risk(
+        &returns,
+        t_rows,
+        n_assets,
+        Some(&styles),
+        n_styles,
+        Some(&groups),
+        None,
+        &StructuralFactorRiskConfig::default(),
+    )
+    .unwrap();
+    let dense_cov = risk_est.low_rank.to_dense().unwrap();
+
+    let alpha: Vec<f64> = (0..n_assets).map(|_| next_u() * 0.10).collect();
+    let mut wb = vec![0.0_f64; n_assets];
+    for wbi in wb.iter_mut().take(20) {
+        *wbi = 0.05;
+    }
+    let lb = vec![0.0_f64; n_assets];
+    let ub = vec![0.10_f64; n_assets];
+    let style_bounds = [0.15_f64, 0.15, 0.15];
+
+    let prob_lr = ResearchQpProblem {
+        mode: ResearchQpMode::LongOnly,
+        alpha: &alpha,
+        h_prev: &wb,
+        lb: &lb,
+        ub: &ub,
+        covariance: ResearchQpCovariance::LowRank {
+            diag: &risk_est.low_rank.diag,
+            factors_k_by_n: &risk_est.low_rank.factors_k_by_n,
+            k: risk_est.low_rank.n_factors,
+        },
+        risk_aversion: 8.0,
+        turnover_l1: 0.003,
+        group_ids: Some(&groups),
+        group_active_bound: Some(0.03),
+        styles: Some(&styles),
+        n_styles,
+        style_bounds: Some(&style_bounds),
+        benchmark_weights: Some(&wb),
+        active_risk: true,
+        max_off_benchmark_weight: Some(0.08),
+        ..ResearchQpProblem::default()
+    };
+
+    let mut ws = AdmmWarmStart::default();
+    let sol_admm = solve_admm_qp(
+        &prob_lr,
+        &AdmmConfig {
+            fallback_to_clarabel: false,
+            ..AdmmConfig::default()
+        },
+        Some(&mut ws),
+    )
+    .unwrap();
+    assert!(!sol_admm.used_fallback);
+    assert!(sol_admm.max_constraint_residual < 1e-6);
+
+    let prob_dense = ResearchQpProblem {
+        covariance: ResearchQpCovariance::Dense(&dense_cov),
+        ..prob_lr.clone()
+    };
+    let sol_clar = solve_research_qp(&prob_dense).unwrap();
+    for (wa, wc) in sol_admm.weights.iter().zip(&sol_clar.weights) {
+        assert!((wa - wc).abs() < 1e-5);
+    }
+
+    // Hard SOCP TE bound on the exact same structural factor risk LowRankCovariance:
+    let prob_socp = ResearchQpProblem {
+        risk_aversion: 0.1,
+        max_ex_ante_te: Some(0.035),
+        ..prob_lr
+    };
+    let sol_socp = solve_research_qp(&prob_socp).unwrap();
+    assert!(sol_socp.max_constraint_residual <= 1e-7);
 }

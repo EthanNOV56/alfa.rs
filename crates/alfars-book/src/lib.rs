@@ -25,6 +25,7 @@
     )
 )]
 
+pub mod admm;
 pub mod book;
 pub mod controls;
 pub mod erc;
@@ -34,7 +35,9 @@ pub mod kkt;
 mod numerics;
 pub mod prep;
 pub mod qp;
+mod qp_socp;
 
+pub use admm::{AdmmConfig, AdmmSolution, AdmmWarmStart, solve_admm_qp};
 pub use book::{
     Book, BookId, BookSource, ConstraintDeclId, ConstraintSource, ConstraintViolation,
     NumericalQualityMarkers, RelaxCategory, RelaxEvent, RelaxStep, SolveStatus,

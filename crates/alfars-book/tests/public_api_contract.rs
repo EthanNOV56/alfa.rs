@@ -317,6 +317,7 @@ fn kkt_qp_and_erc_public_api_contract() {
         net_bounds: None,
         solver_tol: 1e-9,
         solver_max_iter: 400,
+        ..ResearchQpProblem::default()
     })
     .unwrap();
     assert_eq!(qp_none.status, "solved");
@@ -362,6 +363,7 @@ fn kkt_qp_and_erc_public_api_contract() {
         net_bounds: None,
         solver_tol: 1e-8,
         solver_max_iter: 400,
+        ..ResearchQpProblem::default()
     })
     .unwrap();
     assert_eq!(qp_dense.status, "solved");
